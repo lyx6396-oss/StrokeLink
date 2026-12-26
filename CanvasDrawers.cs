@@ -13,6 +13,16 @@ namespace StrokeController
             return ((Environment.TickCount / 530) % 2 == 0) || (DateTime.UtcNow - lastEditTick).TotalMilliseconds < 520;
         }
 
+        private Color SelectionFill()
+        {
+            if (!motionEnabled) return theme.Primary;
+            // Ease between two opaque blues. The selected text stays readable at both extremes.
+            double ms = (DateTime.UtcNow - lastEditTick).TotalMilliseconds;
+            float pulse = (float)(0.5 + 0.5 * Math.Cos(ms * 2.0 * Math.PI / 1800.0));
+            Color low = CanvasTheme.Blend(theme.Primary, theme.Field, theme.IsLight ? 0.12f : 0.19f);
+            return CanvasTheme.Blend(low, theme.PrimaryHover, pulse);
+        }
+
         private void DrawField(Graphics g, string id, RectangleF r, InputField field, bool editable, string insideLabel, bool invalid, float radius)
         {
             bool active = activeField == id;
@@ -39,21 +49,26 @@ namespace StrokeController
             }
             float valueRight = right - (unitW > 0f ? unitW + 2f : 0f);
             RectangleF vr = new RectangleF(left, r.Y, Math.Max(4f, valueRight - left), r.Height);
-            Font vf = r.Height >= 44f ? UiFonts.MonoValue : UiFonts.MonoValue;
+            Font vf = UiFonts.MonoValue;
             Color ink = editable ? theme.Text : theme.Disabled;
             string text = field.Text ?? "";
+            decimal mm;
+            if (field.Unit == "mm" && (!active || selectAll) && TryNumber(field, 0m, 500m, 3, out mm))
+                text = Mm(mm);
             SizeF ts = Dp.Measure(g, text, vf);
             float tx = valueRight - ts.Width;
             if (active && selectAll && text.Length > 0)
             {
                 float bw = Math.Min(vr.Width + 2f, ts.Width + 10f);
                 float bx = Math.Max(vr.X - 2f, valueRight - ts.Width - 5f);
-                Dp.FillRound(g, new RectangleF(bx, r.Y + 7f, bw, r.Height - 14f), 5f, theme.AccentSoft);
+                float inset = Math.Min(7f, Math.Max(3f, (r.Height - 20f) / 2f));
+                Dp.FillRound(g, new RectangleF(bx, r.Y + inset, bw, r.Height - 2f * inset), 5f, SelectionFill());
+                ink = theme.OnAction;
             }
             GraphicsState st = g.Save();
             g.SetClip(new RectangleF(vr.X - 1f, vr.Y + 2f, vr.Width + 2f, r.Height - 4f), CombineMode.Intersect);
             Dp.Text(g, text, vf, ink, new RectangleF(vr.X - 4f, vr.Y, vr.Width + 4f, vr.Height), Dp.RightMid);
-            if (active && !selectAll && CaretVisible())
+            if (active && (!selectAll || text.Length == 0) && paintedCaret)
             {
                 int cp = Math.Max(0, Math.Min(caretPos, text.Length));
                 float pw = Dp.Measure(g, text.Substring(0, cp), vf).Width;
@@ -86,6 +101,28 @@ namespace StrokeController
         }
 
         // ---------------- Right card ----------------
+        private int drawnDrawer = -1, drawnGroup, transitionStarted;
+        private bool drawnConfirmation, drawerAnimating;
+        private float tabOrigin, tabPosition;
+
+        private float AdvanceDrawerTransition()
+        {
+            if (drawnDrawer != drawerIndex || drawnConfirmation != confirmationActive ||
+                (drawerIndex == 1 && drawnGroup != settingsOpenGroup))
+            {
+                drawerAnimating = drawnDrawer >= 0 && motionEnabled;
+                tabOrigin = tabPosition;
+                transitionStarted = Environment.TickCount;
+                drawnDrawer = drawerIndex;
+                drawnGroup = settingsOpenGroup;
+                drawnConfirmation = confirmationActive;
+            }
+            float progress = drawerAnimating ? TransitionProgress(transitionStarted, 190) : 1f;
+            drawerAnimating = progress < 1f;
+            tabPosition = tabOrigin + (drawerIndex - tabOrigin) * progress;
+            return progress;
+        }
+
         private void PaintRightCard(Graphics g, RectangleF card)
         {
             DrawCard(g, card, 18f);
@@ -100,6 +137,10 @@ namespace StrokeController
             string[] tabIcons = { "ruler", "sliders", "terminal" };
             float stripPad = 3f, tabGap = 2f;
             float tabW = (tabStripRect.Width - stripPad * 2f - tabGap * 2f) / 3f;
+            float progress = AdvanceDrawerTransition();
+            RectangleF highlight = new RectangleF(tabStripRect.X + stripPad + tabPosition * (tabW + tabGap),
+                tabStripRect.Y + stripPad, tabW, tabStripRect.Height - stripPad * 2f);
+            Dp.FillRound(g, highlight, 11f, theme.AccentSoft);
             for (int i = 0; i < 3; i++)
             {
                 int idx = i;
@@ -112,6 +153,10 @@ namespace StrokeController
             else if (drawerIndex == 0) PaintCalibration(g, bodyRect);
             else if (drawerIndex == 1) PaintSettings(g, bodyRect);
             else PaintMonitor(g, bodyRect);
+            // Fade in the new page in place so its controls are immediately usable.
+            if (progress < 1f)
+                using (Brush veil = new SolidBrush(CanvasTheme.Alpha(theme.Panel, 0.42f * (1f - progress))))
+                    g.FillRectangle(veil, RectangleF.Inflate(bodyRect, 3f, 2f));
         }
 
         // ---------------- Calibration page ----------------
@@ -138,8 +183,8 @@ namespace StrokeController
 
             float inputY = topY + 91f;
             Dp.Text(g, "标定点录入", UiFonts.Strong, theme.Text, x, inputY, 160f, 28f, Dp.LeftMid);
-            RectangleF captureR = new RectangleF(x + W - 184f, inputY, 184f, 28f);
-            DrawButton(g, "captureAdc", captureR, "测量该位置 ADC（50次）", "activity", BtnTone.Outline, captureEnabled, MeasureCalibrationPoint,
+            RectangleF captureR = new RectangleF(x + W - 156f, inputY, 156f, 28f);
+            DrawButton(g, "captureAdc", captureR, pending != null && pending.Expected == "CAL_MEASURED" ? "正在测量…" : "测量该位置 ADC", "activity", BtnTone.PrimaryOutline, captureEnabled, MeasureCalibrationPoint,
                 999f, UiFonts.Small, false, null, false, null, theme.Panel);
 
             float fieldsY = topY + 126f;
@@ -149,13 +194,17 @@ namespace StrokeController
             RectangleF posR = new RectangleF(x, fieldsY, posW, 40f);
             RectangleF adcR = new RectangleF(posR.Right + gap, fieldsY, adcW, 40f);
             RectangleF addR = new RectangleF(x + W - addW, fieldsY, addW, 40f);
-            DrawField(g, "point", posR, pointBox, FieldEditable("point"), "位置", false, 14f);
-            DrawField(g, "pointRaw", adcR, pointRawBox, FieldEditable("pointRaw"), "ADC", false, 14f);
+            decimal temp;
+            bool badPosition = device != null && !TryNumber(pointBox, 0m, Distance.Mm(device.Span), 3, out temp);
+            bool badRaw = !TryNumber(pointRawBox, 0m, 4095m, 0, out temp);
+            DrawField(g, "point", posR, pointBox, FieldEditable("point"), "位置", badPosition, 12f);
+            DrawField(g, "pointRaw", adcR, pointRawBox, FieldEditable("pointRaw"), "ADC", badRaw, 12f);
             DrawButton(g, "addPoint", addR, "增加点位", "plus", BtnTone.Primary, addPointEnabled, AddCalibrationPointFromEditor,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
 
             float titleY = topY + 173f;
-            Dp.Text(g, "标定表", UiFonts.Strong, theme.Text, x, titleY, 160f, 22f, Dp.LeftMid);
+            Dp.Text(g, "标定表", UiFonts.Strong, theme.Text, x, titleY, 80f, 22f, Dp.LeftMid);
+            if (points.Count > 0) Dp.Text(g, "双击数值编辑", UiFonts.Small, theme.Muted, x + 52f, titleY, 150f, 22f, Dp.LeftMid);
             Dp.Text(g, calibrationText, UiFonts.Small, theme.Muted, x + W - 140f, titleY, 140f, 22f, Dp.RightMidEllipsis);
 
             const float bottomBarH = 62f;
@@ -185,11 +234,6 @@ namespace StrokeController
             calTableBodyRect = tableBody;
             GraphicsState ts = g.Save();
             g.SetClip(tableBody, CombineMode.Intersect);
-            if (points.Count == 0)
-            {
-                Dp.Text(g, Fresh ? "暂无标定点" : "连接设备后显示标定点", UiFonts.Small, theme.Muted,
-                    new RectangleF(table.X + 8f, tableBody.Y, table.Width - 16f, tableBody.Height), Dp.CenterMid);
-            }
             Color trashInk = theme.Disabled;
             Color trashHoverInk = Color.FromArgb(0xD9, 0x30, 0x25);
             float actionYOff = (27f - 26f) / 2f;
@@ -211,7 +255,7 @@ namespace StrokeController
                     Dp.FillRound(g, new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f), 7f, theme.RowHover);
 
                 bool editingRow = editTableRow == idx;
-                Dp.Text(g, Mm(pt.Position / 10m), UiFonts.MonoSmall, ink, new RectangleF(row.X + 10f, row.Y, col2 - row.X - 14f, 27f), Dp.LeftMidEllipsis);
+                Dp.Text(g, Mm(Distance.Mm(pt.Position)), UiFonts.MonoSmall, ink, new RectangleF(row.X + 10f, row.Y, col2 - row.X - 14f, 27f), Dp.LeftMidEllipsis);
                 Dp.Text(g, pt.Raw.ToString(CultureInfo.InvariantCulture), UiFonts.MonoSmall, ink, new RectangleF(col2, row.Y, col3 - col2 - 6f, 27f), Dp.LeftMidEllipsis);
                 string kind = pt.Position == 0 ? "缩回端" : device != null && pt.Position == device.Span ? "伸出端" : "中间点";
                 Dp.Text(g, kind, UiFonts.Small, kindInk, new RectangleF(col3, row.Y, Math.Max(10f, opLeft - col3 - 6f), 27f), Dp.LeftMidEllipsis);
@@ -226,11 +270,16 @@ namespace StrokeController
                                                         : new RectangleF(col2 + 2f, row.Y + 2f, col3 - col2 - 4f, 23f);
                     Dp.Round(g, cell, 6f, theme.Field, theme.Primary, 1.4f);
                     Font cf = UiFonts.MonoSmall;
-                    SizeF cs = Dp.Measure(g, activeInput.Text, cf);
+                    string cellText = activeInput.Text;
+                    decimal position;
+                    if (editTableCol == 0 && selectAll && TryNumber(activeInput, 0m, 500m, 3, out position))
+                        cellText = Mm(position);
+                    SizeF cs = Dp.Measure(g, cellText, cf);
                     float tx = cell.X + 5f;
-                    if (selectAll && activeInput.Text.Length > 0) Dp.FillRound(g, new RectangleF(tx - 2f, cell.Y + 3f, cs.Width + 4f, cell.Height - 6f), 4f, theme.AccentSoft);
-                    Dp.Text(g, activeInput.Text, cf, theme.Text, new RectangleF(tx, cell.Y, cell.Width - 8f, cell.Height), Dp.LeftMid);
-                    if (!selectAll && CaretVisible())
+                    if (selectAll && activeInput.Text.Length > 0)
+                        Dp.FillRound(g, new RectangleF(tx - 2f, cell.Y + 3f, Math.Min(cs.Width + 4f, cell.Width - 6f), cell.Height - 6f), 4f, SelectionFill());
+                    Dp.Text(g, cellText, cf, selectAll ? theme.OnAction : theme.Text, new RectangleF(tx, cell.Y, cell.Width - 8f, cell.Height), Dp.LeftMid);
+                    if ((!selectAll || activeInput.Text.Length == 0) && paintedCaret)
                     {
                         int cp = Math.Max(0, Math.Min(caretPos, activeInput.Text.Length));
                         float cx = tx + Dp.Measure(g, activeInput.Text.Substring(0, cp), cf).Width;
@@ -264,6 +313,9 @@ namespace StrokeController
                 if (idx < points.Count - 1)
                     Dp.Line(g, theme.TableRule, row.X + 10f, row.Bottom - 0.5f, row.Right - 10f, row.Bottom - 0.5f, 1f);
             }
+            if (points.Count == 0)
+                Dp.Text(g, !Fresh ? "连接设备或选择离线演示" : !listReceived ? "等待标定表" : "先采集缩回端和伸出端，再添加中间点",
+                    UiFonts.Body, theme.Muted, tableBody, Dp.CenterMidEllipsis);
             g.Restore(ts);
 
             // 仅表格数据行区域内部滚动条（默认 6 行无需滚动）。
@@ -298,20 +350,22 @@ namespace StrokeController
         private void DrawCalibrationIconButton(Graphics g, string id, RectangleF r, string icon, Color ink, Color fill, Color hoverInk, Color hoverFill, bool alwaysFill, Action onClick, bool enabled)
         {
             bool hover = enabled && hoverId == id;
+            GraphicsState zoom = BeginButtonHover(g, id, r, enabled);
             if (alwaysFill)
                 Dp.FillRound(g, r, 8f, hover ? CanvasTheme.Blend(fill, hoverFill, 0.35f) : fill);
             else if (hover)
                 Dp.FillRound(g, r, 8f, hoverFill);
             Dp.Icon(g, icon, r.X + 4f, r.Y + 4f, 18f, hover ? hoverInk : ink);
+            if (zoom != null) g.Restore(zoom);
             if (enabled && onClick != null) AddRegion(id, r, onClick, null, null, false);
         }
 
         private void PaintEndpointCard(Graphics g, RectangleF r, bool minimum, string title, string status, string buttonId, bool buttonEnabled)
         {
             Dp.Round(g, r, 14f, theme.Surface, Color.FromArgb(theme.IsLight ? 255 : 90, theme.Line), 1f);
-            Dp.Text(g, title, UiFonts.Strong, theme.Text, new RectangleF(r.X + 12f, r.Y + 6f, r.Width - 82f, 22f), Dp.LeftMid);
-            Dp.Text(g, status, UiFonts.Small, theme.Muted, new RectangleF(r.X + 12f, r.Y + 28f, r.Width - 82f, 21f), Dp.LeftMidEllipsis);
-            RectangleF br = new RectangleF(r.Right - 12f - 56f, r.Y + (r.Height - 28f) / 2f, 56f, 28f);
+            Dp.Text(g, title, UiFonts.Strong, theme.Text, new RectangleF(r.X + 10f, r.Y + 6f, r.Width - 70f, 22f), Dp.LeftMid);
+            Dp.Text(g, status, UiFonts.Small, theme.Muted, new RectangleF(r.X + 10f, r.Y + 27f, r.Width - 66f, 21f), Dp.LeftMidEllipsis);
+            RectangleF br = new RectangleF(r.Right - 54f, r.Y + (r.Height - 28f) / 2f, 46f, 28f);
             DrawButton(g, buttonId, br, "采集", null, BtnTone.Outline, buttonEnabled, delegate { CapturePoint(minimum ? "CAL_MIN" : "CAL_MAX"); }, 14f, UiFonts.Small, false, null, false, null, theme.Surface);
         }
 
@@ -349,7 +403,7 @@ namespace StrokeController
         private void PaintSettings(Graphics g, RectangleF body)
         {
             float x = body.X, W = body.Width, y = body.Y;
-            Dp.Text(g, "先“应用”下发并临时生效，再“保存到控制板”写入 Flash 掉电保留。", UiFonts.Small, theme.Muted, x, y, W, 24f, Dp.LeftMidEllipsis);
+            Dp.Text(g, "临时应用可试用参数，保存到控制板后断电保留。", UiFonts.Small, theme.Muted, x, y, W, 24f, Dp.LeftMidEllipsis);
             y += 30f;
             PaintSettingsHeader(g, x, y, W, 0, "位置参数");
             y += 36f;
@@ -387,8 +441,8 @@ namespace StrokeController
             bool hasDraft = HasDraft;
             BtnTone applyTone = applyEmphasized ? BtnTone.Primary : hasDraft ? BtnTone.PrimaryOutline : BtnTone.Inactive;
             DrawButton(g, "applySettings", applyR, "应用（临时生效）", null, applyTone, applyEnabled, ApplySettings, 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
-            BtnTone saveTone = settingsSaveEmphasized ? BtnTone.Primary : BtnTone.Inactive;
-            DrawButton(g, "saveSettings", saveR, "保存到控制板", null, saveTone, settingsSaveEnabled, delegate { StartCommands("保存到 Flash", new PendingCommand("SAVE", "SAVED")); }, 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            BtnTone saveTone = settingsSaveEmphasized ? BtnTone.Primary : hasDraft ? BtnTone.PrimaryOutline : BtnTone.Inactive;
+            DrawButton(g, "saveSettings", saveR, hasDraft ? "应用并保存" : "保存到控制板", null, saveTone, settingsSaveEnabled, SaveSettings, 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
             y += 46f;
             Dp.Text(g, draftHintText, UiFonts.Small, draftHintColor, x, y, W, 20f, Dp.LeftMidEllipsis);
         }
@@ -397,9 +451,11 @@ namespace StrokeController
             RectangleF hr = new RectangleF(x, y, W, 36f);
             string id = "settingsHeader" + index;
             bool hover = hoverId == id;
+            GraphicsState zoom = BeginButtonHover(g, id, hr, true);
             Dp.Round(g, hr, 12f, hover ? theme.ControlHover : theme.Surface, Color.FromArgb(theme.IsLight ? 255 : 110, theme.Line), 1f);
             Dp.Text(g, title, UiFonts.Strong, theme.Text, x + 12f, y, W - 48f, 36f, Dp.LeftMid);
             Dp.Icon(g, settingsOpenGroup == index ? "up" : "down", x + W - 27f, y + 10f, 15f, theme.Muted);
+            if (zoom != null) g.Restore(zoom);
             AddRegion(id, hr, delegate { ToggleSettingsGroup(index); });
         }
         private float PaintSettingRow(Graphics g, float x, float y, float W, string label, InputField field)
@@ -488,16 +544,16 @@ namespace StrokeController
                 Dp.Text(g, "采样范围", UiFonts.Small, theme.Muted, new RectangleF(res.X + 14f + half, res.Y + 8f, half, 18f), Dp.RightMid);
                 Dp.Text(g, ConfirmationRaw.ToString(CultureInfo.InvariantCulture), UiFonts.MeasureValue, theme.Primary, new RectangleF(res.X + 14f, res.Y + 25f, half, 36f), Dp.LeftMid);
                 Dp.Text(g, ConfirmationLow + " – " + ConfirmationHigh, UiFonts.MonoValue, theme.Text, new RectangleF(res.X + 14f + half, res.Y + 25f, half, 36f), Dp.RightMid);
-                Dp.Text(g, "50 次采样，去除一个最高值和最低值后取平均。", UiFonts.Small, theme.Muted, new RectangleF(res.X + 14f, res.Y + 63f, W - 28f, 18f), Dp.LeftMidEllipsis);
+                Dp.Text(g, "已去除最高值和最低值，取其余样本的平均值。", UiFonts.Small, theme.Muted, new RectangleF(res.X + 14f, res.Y + 63f, W - 28f, 18f), Dp.LeftMidEllipsis);
                 cy += 88f + 12f;
-                Dp.Text(g, "加入这个标定点？", UiFonts.Body, theme.Text, x, cy, W, 24f, Dp.LeftMid);
-                PaintConfirmButtons(g, body, cy + 28f);
+                PaintConfirmButtons(g, body, cy + 4f);
             }
             else
             {
-                RectangleF textR = new RectangleF(x, cy, W, Math.Max(50f, body.Bottom - cy - 50f));
-                Dp.Wrapped(g, ConfirmationText, UiFonts.Body, theme.Text, textR);
-                PaintConfirmButtons(g, body, body.Bottom - 38f);
+                RectangleF note = new RectangleF(x, cy, W, 88f);
+                Dp.Round(g, note, 12f, ConfirmationDanger ? theme.DangerTint : theme.Surface, theme.Line, 1f);
+                Dp.Wrapped(g, ConfirmationText, UiFonts.Body, theme.Text, RectangleF.Inflate(note, -14f, -14f));
+                PaintConfirmButtons(g, body, note.Bottom + 16f);
             }
         }
         private void PaintConfirmButtons(Graphics g, RectangleF body, float y)
@@ -510,7 +566,7 @@ namespace StrokeController
             RectangleF cancelR = new RectangleF(x0, y, cancelW, 38f);
             RectangleF confirmR = new RectangleF(x0 + cancelW + gap, y, confirmW, 38f);
             DrawButton(g, "confirmCancel", cancelR, "取消", null, BtnTone.Neutral, true, CancelCurrentDialog, 999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
-            DrawButton(g, "confirmOk", confirmR, ConfirmationVerb, null, ConfirmationDanger ? BtnTone.Danger : BtnTone.Primary, confirmEnabled, ConfirmCurrentDialog, 999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "confirmOk", confirmR, ConfirmationVerb, null, ConfirmationDanger ? BtnTone.Danger : BtnTone.Primary, confirmEnabled && (!ConfirmationIsMeasure || MeasurePositionValid), ConfirmCurrentDialog, 999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
         }
     }
 }

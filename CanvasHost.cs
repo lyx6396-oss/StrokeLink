@@ -19,6 +19,10 @@ namespace StrokeController
         private const int HTCLIENT = 1, HTCAPTION = 2, HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13,
             HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
         private const int ULW_ALPHA = 2, AC_SRC_OVER = 0, AC_SRC_ALPHA = 1;
+        private const int WM_SETTINGCHANGE = 0x001A, SPI_GETCLIENTAREAANIMATION = 0x1042;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool SystemParametersInfo(int action, int parameter, out int value, int flags);
 
         [StructLayout(LayoutKind.Sequential)] private struct NativePoint { public int X, Y; }
         [StructLayout(LayoutKind.Sequential)] private struct NativeSize { public int CX, CY; }
@@ -72,6 +76,8 @@ namespace StrokeController
                 if (hBitmap == IntPtr.Zero) { DeleteDC(hdc); hdc = IntPtr.Zero; return; }
                 oldBitmap = SelectObject(hdc, hBitmap);
                 bitmap = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, bits);
+                // ScaleTransform already handles window DPI. Keep font metrics in logical pixels.
+                bitmap.SetResolution(96f, 96f);
                 Width = width; Height = height;
             }
             internal Graphics BeginGraphics()
@@ -110,7 +116,7 @@ namespace StrokeController
         private bool wasMaximized, wasMinimized, restoringNormalBounds, hasShownOnce;
         private Timer restoreGuardTimer;
         private int restoreGuardTicks;
-        private bool snapshotMode;
+        private bool snapshotMode, motionEnabled, paintedCaret;
         private float startupDpiScale = 1f;
         private long lastPresentTicks;
         
@@ -128,6 +134,7 @@ namespace StrokeController
         private void InitializeHost(bool snapshot, bool demoMode)
         {
             snapshotMode = snapshot;
+            UpdateMotionPreference();
             Text = "StrokeLink";
             FormBorderStyle = FormBorderStyle.None;
             AutoScaleMode = AutoScaleMode.None;
@@ -174,7 +181,7 @@ namespace StrokeController
                 if (!wasMinimized && !wasMaximized) RequestFrame();
             };
             FormClosing += delegate { Shutdown(); };
-            Deactivate += delegate { jogHeld = false; pressedId = ""; StopJog(); };
+            Deactivate += delegate { jogHeld = false; pressedId = ""; SetHover(""); StopJog(); };
             Activated += delegate { RequestFrame(); };
             if (!snapshot) frameTimer.Start();
         }
@@ -187,6 +194,13 @@ namespace StrokeController
             surface.Dispose();
         }
 
+        private void UpdateMotionPreference()
+        {
+            int enabled;
+            motionEnabled = !snapshotMode && !SystemInformation.HighContrast &&
+                SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, out enabled, 0) && enabled != 0;
+            RequestFrame();
+        }
         private void RequestFrame() { frameDirty = true; }
         private void FrameTick()
         {
@@ -199,7 +213,9 @@ namespace StrokeController
         }
         private bool HasContinuousAnimation()
         {
-            return activeField != null || popupOpen || (Connected && !Fresh && !protocolMismatch && !serialError) ||
+            bool hasSelection = selectAll && activeInput != null && !String.IsNullOrEmpty(activeInput.Text);
+            bool editing = activeField != null && (hasSelection ? motionEnabled : paintedCaret != CaretVisible());
+            return editing || popupOpen || (Connected && !Fresh && !protocolMismatch && !serialError) ||
                    (toastUntil != DateTime.MinValue && DateTime.UtcNow < toastUntil) ||
                    (restoringNormalBounds);
         }
@@ -261,6 +277,7 @@ namespace StrokeController
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == WM_SETTINGCHANGE) UpdateMotionPreference();
             if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero) { m.Result = IntPtr.Zero; return; }
             if (m.Msg == WM_NCACTIVATE) { m.Result = (IntPtr)1; return; }
             if (m.Msg == WM_NCPAINT) { m.Result = IntPtr.Zero; return; }

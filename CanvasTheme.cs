@@ -67,19 +67,19 @@ namespace StrokeController
             return font;
         }
         public static Font Body { get { return Get("Microsoft YaHei UI", 9f); } }
-        public static Font Small { get { return Get("Microsoft YaHei UI", 8.25f); } }
-        public static Font SmallBold { get { return Get("Microsoft YaHei UI", 8.25f, FontStyle.Bold); } }
-        public static Font Strong { get { return Get("Microsoft YaHei UI", 9f, FontStyle.Bold); } }
+        public static Font Small { get { return Get("Microsoft YaHei UI", 9f); } }
+        public static Font SmallBold { get { return Get("Microsoft YaHei UI", 9f, FontStyle.Bold); } }
+        public static Font Strong { get { return Get("Microsoft YaHei UI", 10f, FontStyle.Bold); } }
         public static Font Title { get { return Get("Microsoft YaHei UI", 11f, FontStyle.Bold); } }
         public static Font Brand { get { return Get("Microsoft YaHei UI", 13f, FontStyle.Bold); } }
         public static Font Mono { get { return Get("Consolas", 9.5f); } }
-        public static Font MonoSmall { get { return Get("Consolas", 8.5f, FontStyle.Bold); } }
-        public static Font MonoValue { get { return Get("Consolas", 10f, FontStyle.Bold); } }
+        public static Font MonoSmall { get { return Get("Consolas", 9.5f, FontStyle.Bold); } }
+        public static Font MonoValue { get { return Get("Consolas", 11f, FontStyle.Bold); } }
         public static Font Position { get { return Get("Segoe UI", 37f, FontStyle.Bold); } }
         public static Font PositionUnit { get { return Get("Segoe UI", 14f, FontStyle.Regular); } }
         public static Font MeasureValue { get { return Get("Consolas", 18f, FontStyle.Bold); } }
         public static Font StatValue { get { return Get("Consolas", 9.5f, FontStyle.Bold); } }
-        public static Font GaugeLabel { get { return Get("Consolas", 8f); } }
+        public static Font GaugeLabel { get { return Get("Consolas", 9f); } }
     }
 
     internal static class Dp

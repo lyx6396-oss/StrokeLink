@@ -4,25 +4,38 @@ using System.Globalization;
 
 namespace StrokeController
 {
+    // V8 position fields in T, C and CAL_MEASURED are integer micrometres.
+    // Commands use decimal millimetres. Only round when painting the UI.
+    internal static class Distance
+    {
+        public const int UmPerMm = 1000;
+        public const int MaxSpan = 500 * UmPerMm;
+        public const int MinimumSpacing = UmPerMm / 2;
+        public static decimal Mm(int um) { return (decimal)um / UmPerMm; }
+        public static int Um(decimal mm) { return (int)Math.Round(mm * UmPerMm, MidpointRounding.AwayFromZero); }
+        public static string Exact(decimal mm) { return mm.ToString("0.00#", CultureInfo.InvariantCulture); }
+        public static string Display(decimal mm) { return mm.ToString("0.00", CultureInfo.InvariantCulture); }
+    }
+
     internal sealed class Telemetry
     {
-        public int Raw, Position, Target, Current, Mask, Span, Speed, Tolerance, Limit, Invert, Count, Dirty, Capacity, NearTargetTenth, NearTargetDuty, StartupDelayMs, OverCurrentConfirmMs;
+        public int Raw, Position, Target, Current, Mask, Span, Speed, Tolerance, Limit, Invert, Count, Dirty, Capacity, NearTargetUm, NearTargetDuty, StartupDelayMs, OverCurrentConfirmMs;
         public string State, Status, Fault;
         public bool PositionValid { get { return Raw >= 0 && Mask == 3 && Count >= 2 && Position >= 0 && Position <= Span && (Status == "OK" || Status == "TARGET_REACHED"); } }
         public static bool TryParse(string line, out Telemetry value)
         {
             value = null;
             string[] p = line.Split(',');
-            if (p.Length != 22 || p[0] != "T" || p[14] != "7") return false;
+            if (p.Length != 22 || p[0] != "T" || p[14] != "8") return false;
             int[] n = new int[17];
             int[] indexes = { 1, 2, 3, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21 };
             for (int i = 0; i < indexes.Length; i++)
                 if (!Int32.TryParse(p[indexes[i]], NumberStyles.Integer, CultureInfo.InvariantCulture, out n[i])) return false;
-            if (n[0] < -1 || n[0] > 4095 || n[1] < -1 || n[1] > 5000 || n[2] < -1 || n[2] > 5000 ||
-                n[4] < 0 || n[4] > 3 || n[5] < 10 || n[5] > 5000 || n[6] < 25 || n[6] > 100 ||
-                n[7] < 0 || n[7] > 50 || n[8] < 0 || n[8] > 1200 || n[9] < 0 || n[9] > 1 ||
+            if (n[0] < -1 || n[0] > 4095 || n[1] < -1 || n[1] > Distance.MaxSpan || n[2] < -1 || n[2] > Distance.MaxSpan ||
+                n[4] < 0 || n[4] > 3 || n[5] < Distance.UmPerMm || n[5] > Distance.MaxSpan || n[6] < 25 || n[6] > 100 ||
+                n[7] < 0 || n[7] > 5 * Distance.UmPerMm || n[8] < 0 || n[8] > 1200 || n[9] < 0 || n[9] > 1 ||
                 n[10] < 0 || n[10] > 249 || n[11] < 0 || n[11] > 1 || n[12] < 2 || n[12] > 249 ||
-                n[10] > n[12] || n[12] > 249 || n[13] < 1 || n[13] > 100 ||
+                n[10] > n[12] || n[13] < 1 || n[13] > 10 * Distance.UmPerMm ||
                 n[14] < 25 || n[14] > 100 || n[15] < 0 || n[15] > 2550 || n[15] % 10 != 0 ||
                 n[16] < 0 || n[16] > 2550 || n[16] % 10 != 0 ||
                 n[3] < 0 || n[1] > n[5] || n[2] > n[5]) return false;
@@ -34,7 +47,7 @@ namespace StrokeController
             {
                 Raw = n[0], Position = n[1], Target = n[2], Current = n[3], Mask = n[4], Span = n[5],
                 Speed = n[6], Tolerance = n[7], Limit = n[8], Invert = n[9], Count = n[10], Dirty = n[11], Capacity = n[12],
-                NearTargetTenth = n[13], NearTargetDuty = n[14], StartupDelayMs = n[15], OverCurrentConfirmMs = n[16],
+                NearTargetUm = n[13], NearTargetDuty = n[14], StartupDelayMs = n[15], OverCurrentConfirmMs = n[16],
                 State = p[4], Status = p[5], Fault = p[6]
             };
             return true;
@@ -57,7 +70,7 @@ namespace StrokeController
                 if (i > 0)
                 {
                     int delta = raw - points[i - 1].Raw;
-                    if (pos - points[i - 1].Position < 5 || Math.Abs(delta) < 8 || (sign != 0 && Math.Sign(delta) != sign)) return false;
+                    if (pos - points[i - 1].Position < Distance.MinimumSpacing || Math.Abs(delta) < 8 || (sign != 0 && Math.Sign(delta) != sign)) return false;
                     sign = Math.Sign(delta);
                 }
                 points.Add(new CalibrationPoint(pos, raw));
