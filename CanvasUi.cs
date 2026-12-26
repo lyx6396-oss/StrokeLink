@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Windows.Forms;
+
+namespace StrokeController
+{
+    internal sealed partial class MainForm
+    {
+        private CanvasTheme theme = CanvasTheme.Dark();
+        internal int settingsOpenGroup = 0;
+        internal bool SnapshotMaximized;
+        
+        private enum BtnTone { Neutral, Quiet, Primary, Danger, Stop, WindowClose, Outline, PrimaryOutline, DangerOutline, Tab, Inactive, Placeholder }
+
+        private sealed class HitZone
+        {
+            internal string Id;
+            internal RectangleF Rect;
+            internal Action OnDown, OnClick, OnUp;
+            internal bool IsField;
+        }
+
+        private readonly List<HitZone> regions = new List<HitZone>();
+        private readonly List<string> focusOrder = new List<string>();
+        private string hoverId = "", pressedId = "";
+        private bool jogHeld;
+        private string dragKind = "";
+                private PointF mouseLogical = new PointF(-1, -1);
+        private RectangleF regionClip;
+        private bool clipRegions;
+        private float hostPadPixels = 8f, hostScale = 1f;
+        private float winW = 1120f, winH = 680f;
+        private const float BaseW = 1120f, BaseH = 680f, OuterPadLogical = 8f, HeaderH = 62f, FooterH = 32f;
+        private readonly List<RectangleF> headerInteractiveRects = new List<RectangleF>();
+        private RectangleF headerRect, footerRect, leftCardRect, rightCardRect, bodyRect, tabStripRect;
+        private RectangleF portPickerRect, popupRect, gaugeHitRect, gaugeTrackRect, sparkRect;
+        private readonly RectangleF[] presetRects = new RectangleF[3];
+        private RectangleF targetFieldRect, moveButtonRect, jogRetractRect, jogExtendRect;
+        private int calVisibleRows = 1;
+        private RectangleF calBodyRect, calTableRect, calTableScrollTrack, calTableBodyRect;
+        private float calTableThumbY, calTableThumbH;
+        private float scrollDragOffset;
+        private int monitorScrollBack, monitorVisibleLines = 1, monitorMaxBack;
+        private RectangleF monitorFrameRect;
+        private RectangleF feedbackQualityPillRect = RectangleF.Empty;
+
+        public MainForm() : this(false) { }
+        public MainForm(bool demoMode) : this(demoMode, false) { }
+        internal MainForm(bool demoMode, bool snapshot)
+        {
+            theme = CanvasTheme.Dark();
+            InitializeHost(snapshot, demoMode);
+            InitializeCanvasInput();
+            InitializeLogic(demoMode);
+        }
+        internal CanvasTheme Theme { get { return theme; } }
+        internal void SetTheme(bool light)
+        {
+            theme = light ? CanvasTheme.Light() : CanvasTheme.Dark();
+            UpdateControls();
+            RequestFrame();
+        }
+        internal void SetSettingsGroup(int group) { settingsOpenGroup = group; }
+
+        private void InitializeCanvasInput()
+        {
+            MouseMove += OnCanvasMouseMove;
+            MouseDown += OnCanvasMouseDown;
+            MouseUp += OnCanvasMouseUp;
+            MouseWheel += OnCanvasMouseWheel;
+            MouseLeave += delegate { hoverId = ""; RequestFrame(); };
+            MouseCaptureChanged += delegate { if (!Capture && jogHeld) { jogHeld = false; StopJog(); pressedId = ""; RequestFrame(); } };
+            KeyDown += OnCanvasKeyDown;
+            KeyPress += OnCanvasKeyPress;
+        }
+
+        // ---------------- Geometry / input mapping ----------------
+        private void UpdateGeometry(int pixelW, int pixelH, bool maximized, bool forWindow)
+        {
+            float pad = maximized ? 0f : 8f;
+            float contentW = Math.Max(1f, pixelW - pad * 2f), contentH = Math.Max(1f, pixelH - pad * 2f);
+            float scale = Math.Max(0.78f, Math.Min(Math.Min(contentW / BaseW, contentH / BaseH), 2.6f));
+            float lw = contentW / scale, lh = contentH / scale;
+            winW = lw; winH = lh;
+            if (forWindow)
+            {
+                hostPadPixels = pad; hostScale = scale;
+            }
+        }
+        private PointF ToLogical(Point p)
+        {
+            float s = hostScale <= 0.01f ? 1f : hostScale;
+            return new PointF((p.X - hostPadPixels) / s, (p.Y - hostPadPixels) / s);
+        }
+        private PointF ToLogicalF(PointF p)
+        {
+            float s = hostScale <= 0.01f ? 1f : hostScale;
+            return new PointF((p.X - hostPadPixels) / s, (p.Y - hostPadPixels) / s);
+        }
+        private bool IsHeaderDragArea(PointF lp)
+        {
+            if (lp.Y < 0 || lp.Y > HeaderH || lp.X < 0 || lp.X > winW) return false;
+            for (int i = 0; i < headerInteractiveRects.Count; i++)
+                if (headerInteractiveRects[i].Contains(lp)) return false;
+            return true;
+        }
+        private HitZone HitRegion(PointF p)
+        {
+            for (int i = regions.Count - 1; i >= 0; i--)
+                if (regions[i].Rect.Contains(p)) return regions[i];
+            return null;
+        }
+        private HitZone AddRegion(string id, RectangleF rect, Action onClick, Action onDown = null, Action onUp = null, bool isField = false)
+        {
+            if (clipRegions)
+            {
+                RectangleF clipped = RectangleF.Intersect(rect, regionClip);
+                if (clipped.Width <= 0.5f || clipped.Height <= 0.5f) return null;
+                rect = clipped;
+            }
+            HitZone r = new HitZone { Id = id, Rect = rect, OnClick = onClick, OnDown = onDown, OnUp = onUp, IsField = isField };
+            regions.Add(r);
+            return r;
+        }
+        private bool RegionIsField(string id)
+        {
+            switch (id)
+            {
+                case "target": case "span": case "speed": case "nearDistance": case "nearPwm": case "tolerance":
+                case "limit": case "startupDelay": case "overCurrentConfirm": case "point": case "pointRaw":
+                case "measurePos": case "tableCell": return true;
+            }
+            return false;
+        }
+
+        private void OnCanvasMouseMove(object sender, MouseEventArgs e)
+        {
+            PointF p = ToLogical(e.Location); mouseLogical = p;
+            if (dragKind == "gauge") { UpdateGaugeFromLogical(p.X); return; }
+            if (dragKind == "tableScroll") { UpdateTableScrollDrag(p.Y); return; }
+            HitZone hit = popupOpen ? HitRegion(p) : HitRegion(p);
+            string next = hit != null ? hit.Id : "";
+            if (popupOpen && (hit == null || !hit.Id.StartsWith("popup", StringComparison.Ordinal))) next = "";
+            bool hand = hit != null && (hit.OnClick != null || hit.OnDown != null);
+            if (!hand && gaugeInteractive && gaugeHitRect.Contains(p) && gaugeValid && gaugeHasSpan) hand = true;
+            Cursor = hand ? Cursors.Hand : Cursors.Default;
+            if (next != hoverId) { hoverId = next; RequestFrame(); }
+        }
+        private void OnCanvasMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            PointF p = ToLogical(e.Location); mouseLogical = p;
+            HitZone hit = HitRegion(p);
+            if (popupOpen)
+            {
+                if (hit != null && hit.Id.StartsWith("popup", StringComparison.Ordinal) && hit.OnClick != null) hit.OnClick();
+                else popupOpen = false;
+                RequestFrame();
+                return;
+            }
+            if (activeField != null && (hit == null || !(hit.IsField && hit.Id == activeField)))
+            {
+                if (activeField == "tableCell" && hit != null && hit.Id.StartsWith("calRow", StringComparison.Ordinal))
+                {
+                    CommitCalibrationEdit();
+                }
+                else if (activeField == "tableCell") CommitCalibrationEdit();
+                else CancelField();
+                hit = HitRegion(p);
+            }
+            if (hit != null)
+            {
+                if (hit.OnDown != null)
+                {
+                    pressedId = hit.Id;
+                    hit.OnDown();
+                }
+                else if (hit.OnClick != null) pressedId = hit.Id;
+                RequestFrame();
+                return;
+            }
+            if (gaugeInteractive && gaugeValid && gaugeHasSpan && gaugeHitRect.Contains(p))
+            {
+                dragKind = "gauge";
+                UpdateGaugeFromLogical(p.X);
+            }
+        }
+        private void OnCanvasMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            PointF p = ToLogical(e.Location);
+            if (dragKind != "")
+            {
+                dragKind = ""; pressedId = ""; RequestFrame(); return;
+            }
+            if (jogHeld)
+            {
+                jogHeld = false; StopJog(); pressedId = ""; RequestFrame(); return;
+            }
+            string id = pressedId; pressedId = "";
+            if (id != "")
+            {
+                HitZone hit = HitRegion(p);
+                if (hit != null && hit.Id == id && hit.OnClick != null) hit.OnClick();
+                RequestFrame();
+            }
+        }
+        private void OnCanvasMouseWheel(object sender, MouseEventArgs e)
+        {
+            if (popupOpen || confirmationActive) return;
+            int notches = e.Delta / 120; if (notches == 0) notches = e.Delta > 0 ? 1 : -1;
+            if (drawerIndex == 2)
+            {
+                ScrollMonitor(-notches * 3);
+                return;
+            }
+            if (drawerIndex == 0)
+            {
+                // 标定页固定顶部录入区与底部操作栏，只允许在中间标定表数据行区域内部滚动。
+                PointF p = ToLogical(e.Location);
+                if (calTableBodyRect.Contains(p) || calTableRect.Contains(p))
+                {
+                    int maxFirst = Math.Max(0, points.Count - calVisibleRows);
+                    if (maxFirst > 0)
+                    {
+                        calFirstRow = Math.Max(0, Math.Min(maxFirst, calFirstRow - notches * 3));
+                        RequestFrame();
+                    }
+                }
+            }
+        }
+        private void UpdateGaugeFromLogical(float lx)
+        {
+            if (!gaugeInteractive || !gaugeHasSpan || confirmationActive || device == null) return;
+            float w = Math.Max(1f, gaugeTrackRect.Width);
+            float frac = Math.Max(0f, Math.Min(1f, (lx - gaugeTrackRect.X) / w));
+            decimal span = device.Span / 10m;
+            decimal value = Math.Round((decimal)frac * span, 1, MidpointRounding.AwayFromZero);
+            if (value < 0m) value = 0m; if (value > span) value = span;
+            targetBox.Text = Mm(value);
+            selectAll = false; caretPos = targetBox.Text.Length; lastEditTick = DateTime.UtcNow;
+            UpdateControls(); RequestFrame();
+        }
+        private void UpdateTableScrollDrag(float ly)
+        {
+            float trackY = calTableScrollTrack.Y, trackH = calTableScrollTrack.Height;
+            if (trackH <= 1f) return;
+            int maxFirst = Math.Max(0, points.Count - calVisibleRows);
+            float newThumbTop = ly - scrollDragOffset - trackY;
+            float range = Math.Max(1f, trackH - calTableThumbH);
+            int first = (int)Math.Round(Math.Max(0f, Math.Min(1f, newThumbTop / range)) * maxFirst);
+            if (first != calFirstRow) { calFirstRow = first; RequestFrame(); }
+        }
+        private void ScrollMonitor(int deltaLines)
+        {
+            monitorScrollBack = Math.Max(0, Math.Min(monitorMaxBack, monitorScrollBack + deltaLines));
+            if (monitorScrollBack > 0 && !monitorPaused) { monitorPaused = true; RefreshWireView(false); }
+            RequestFrame();
+        }
+        private void OnCanvasKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) { EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return; }
+            if (popupOpen)
+            {
+                if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) { e.Handled = true; e.SuppressKeyPress = true; return; }
+            }
+            if (e.KeyCode == Keys.Enter)
+            {
+                if (activeField == "tableCell") { CommitCalibrationEdit(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
+                if (activeField == "measurePos" && confirmationActive) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (activeField == "target") { MoveToTarget(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (activeField == "point" || activeField == "pointRaw") { AddCalibrationPointFromEditor(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (activeField != null) { CancelField(); e.Handled = true; e.SuppressKeyPress = true; return; }
+            }
+            if (e.KeyCode == Keys.Tab && activeField != null)
+            {
+                int ci = focusOrder.IndexOf(activeField);
+                if (ci >= 0 && focusOrder.Count > 0)
+                {
+                    int ni = (ci + (e.Shift ? -1 : 1) + focusOrder.Count) % focusOrder.Count;
+                    SetActiveField(focusOrder[ni]);
+                }
+                e.Handled = true; e.SuppressKeyPress = true; return;
+            }
+            if (activeField == null) return;
+            InputField current = activeField == "tableCell" ? activeInput : FieldById(activeField);
+            if (current == null) return;
+            if (e.KeyCode == Keys.Back)
+            {
+                if (!selectAll && caretPos > 0) { current.Text = current.Text.Remove(caretPos - 1, 1); caretPos--; }
+                else if (selectAll) { current.Text = ""; caretPos = 0; }
+                selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField != "tableCell") UpdateControls();
+                e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
+            }
+            if (e.KeyCode == Keys.Delete)
+            {
+                if (selectAll) { current.Text = ""; caretPos = 0; }
+                else if (caretPos < current.Text.Length) current.Text = current.Text.Remove(caretPos, 1);
+                selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField != "tableCell") UpdateControls();
+                e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
+            }
+            if (e.KeyCode == Keys.Left) { selectAll = false; caretPos = Math.Max(0, caretPos - 1); lastEditTick = DateTime.UtcNow; e.Handled = true; RequestFrame(); return; }
+            if (e.KeyCode == Keys.Right) { selectAll = false; caretPos = Math.Min(current.Text.Length, caretPos + 1); lastEditTick = DateTime.UtcNow; e.Handled = true; RequestFrame(); return; }
+            if (e.KeyCode == Keys.Home) { selectAll = false; caretPos = 0; lastEditTick = DateTime.UtcNow; e.Handled = true; RequestFrame(); return; }
+            if (e.KeyCode == Keys.End) { selectAll = false; caretPos = current.Text.Length; lastEditTick = DateTime.UtcNow; e.Handled = true; RequestFrame(); return; }
+            if (e.Control && e.KeyCode == Keys.A) { selectAll = true; caretPos = current.Text.Length; lastEditTick = DateTime.UtcNow; e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
+            if (e.Control && e.KeyCode == Keys.C)
+            {
+                if (selectAll && current.Text.Length > 0) { try { Clipboard.SetText(current.Text); } catch { } }
+                e.Handled = true; e.SuppressKeyPress = true; return;
+            }
+            if (e.Control && e.KeyCode == Keys.V)
+            {
+                string paste = "";
+                try { paste = Clipboard.GetText() ?? ""; } catch { }
+                paste = paste.Replace("\r", "").Replace("\n", "");
+                if (activeField != "tableCell")
+                {
+                    for (int i = 0; i < paste.Length; i++) if (!AllowedFieldChar(activeField, paste[i], current.Text)) { paste = paste.Substring(0, i); break; }
+                }
+                if (paste.Length == 0) { e.Handled = true; e.SuppressKeyPress = true; return; }
+                string baseText = selectAll ? "" : current.Text;
+                int baseCaret = selectAll ? 0 : Math.Min(caretPos, baseText.Length);
+                int room = Math.Max(0, current.MaxLength - baseText.Length);
+                if (paste.Length > room) paste = paste.Substring(0, room);
+                current.Text = baseText.Insert(baseCaret, paste); caretPos = baseCaret + paste.Length; selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField != "tableCell") UpdateControls();
+                e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
+            }
+        }
+        private bool IsDecimalField(string id)
+        {
+            return id == "target" || id == "span" || id == "nearDistance" || id == "tolerance" || id == "point" || id == "measurePos" ||
+                   (id == "tableCell" && editTableCol == 0);
+        }
+        private bool AllowedFieldChar(string id, char ch, string currentText)
+        {
+            if (ch >= '0' && ch <= '9') return true;
+            if (ch == '.' && IsDecimalField(id)) return currentText.IndexOf('.') < 0;
+            if (ch == '-' && currentText.Length == 0) return true;
+            return false;
+        }
+        private void OnCanvasKeyPress(object sender, KeyPressEventArgs e)
+        {
+            if (activeField == null) return;
+            char ch = e.KeyChar;
+            if (char.IsControl(ch)) return;
+            InputField current = activeField == "tableCell" ? activeInput : FieldById(activeField);
+            if (current == null) return;
+            if (activeField != "tableCell")
+            {
+                if (!AllowedFieldChar(activeField, ch, selectAll ? "" : current.Text)) { e.Handled = true; return; }
+            }
+            string baseText = selectAll ? "" : current.Text;
+            int baseCaret = selectAll ? 0 : Math.Max(0, Math.Min(caretPos, baseText.Length));
+            if (baseText.Length >= current.MaxLength) { e.Handled = true; return; }
+            if (activeField != "tableCell" && baseText.Length + 1 > current.MaxLength) { e.Handled = true; return; }
+            current.Text = baseText.Insert(baseCaret, ch.ToString());
+            caretPos = baseCaret + 1; selectAll = false; lastEditTick = DateTime.UtcNow;
+            if (activeField != "tableCell") UpdateControls();
+            e.Handled = true; RequestFrame();
+        }
+        internal void ToggleTheme() { SetTheme(!theme.IsLight); }
+        internal void ToggleSettingsGroup(int index)
+        {
+            if (settingsOpenGroup == index)
+            {
+                if (activeField != null && ActiveFieldInGroup(index)) CancelField();
+                settingsOpenGroup = -1;
+            }
+            else
+            {
+                settingsOpenGroup = index;
+                if (activeField != null && FieldById(activeField) != null && !ActiveFieldInGroup(index)) CancelField();
+            }
+            RequestFrame();
+        }
+        private bool ActiveFieldInGroup(int group)
+        {
+            if (group == 0) return activeField == "span" || activeField == "nearDistance" || activeField == "tolerance";
+            if (group == 1) return activeField == "speed" || activeField == "nearPwm";
+            if (group == 2) return activeField == "limit" || activeField == "startupDelay" || activeField == "overCurrentConfirm";
+            return false;
+        }
+        internal void ToggleInvert()
+        {
+            if (!settingsFieldsEnabled) return;
+            invertChecked = !invertChecked; UpdateControls(); RequestFrame();
+        }
+        internal void OpenPorts()
+        {
+            if (!portEnabled) return;
+            popupOpen = !popupOpen; RequestFrame();
+        }
+        private void BuildPopupItems(List<KeyValuePair<string, int>> items)
+        {
+            for (int i = 0; i < portNames.Count; i++) items.Add(new KeyValuePair<string, int>(portNames[i], i));
+            if (portNames.Count == 0) items.Add(new KeyValuePair<string, int>("未检测到串口", -1));
+            items.Add(new KeyValuePair<string, int>("", -2));
+            if (demo) items.Add(new KeyValuePair<string, int>("退出离线演示", -3));
+            else if (serial == null) items.Add(new KeyValuePair<string, int>("离线演示（不连接电机）", -4));
+        }
+        private void ClickPopupItem(int code)
+        {
+            popupOpen = false;
+            if (code >= 0) SelectPort(code);
+            else if (code == -3) { SetDemo(false); }
+            else if (code == -4) { SetDemo(true); }
+            RequestFrame();
+        }
+        private void ClickPreset(decimal value)
+        {
+            if (confirmationActive) return;
+            targetBox.Text = value.ToString("0.0", CultureInfo.InvariantCulture);
+            BeginField("target", targetBox.Text, true);
+            UpdateControls(); RequestFrame();
+        }
+
+        // ---------------- Snapshot API ----------------
+        internal Bitmap RenderSceneBitmap(int width, int height, bool maximized)
+        {
+            Bitmap bmp = new Bitmap(Math.Max(1, width), Math.Max(1, height), PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                SetGraphicsQuality(g);
+                regions.Clear(); focusOrder.Clear(); clipRegions = false; headerInteractiveRects.Clear();
+                PaintScene(g, width, height, maximized, false);
+            }
+            return bmp;
+        }
+        internal void SavePreview(string path, int width, int height, int drawer, bool light)
+        {
+            SetTheme(light);
+            drawerIndex = Math.Max(0, Math.Min(2, drawer));
+            popupOpen = false; confirmationActive = false; activeField = null; hoverId = ""; pressedId = "";
+            if (demo)
+            {
+                for (int i = 0; i < 28; i++) DemoTick();
+            }
+            if (drawerIndex == 2) RefreshWireView(true);
+            using (Bitmap bmp = RenderSceneBitmap(width, height, SnapshotMaximized))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                bmp.Save(path, ImageFormat.Png);
+            }
+        }
+    }
+}
