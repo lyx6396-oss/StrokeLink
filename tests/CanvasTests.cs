@@ -80,19 +80,19 @@ internal static class CanvasTests
     private static bool Near(decimal a, decimal b) { return Math.Abs(a - b) <= 0.0001m; }
 
     // ---------------- Telemetry & protocol helpers ----------------
-    private static string Frame(int raw, int pos, int target, string state, string status, string fault, int current, int mask, int span, int speed, int tol, int limit, int invert, int count, int dirty, int cap, int nearTenth, int nearDuty, int startup, int overConfirm)
+    private static string Frame(int raw, int pos, int target, string state, string status, string fault, int current, int mask, int span, int speed, int tol, int limit, int invert, int count, int dirty, int cap, int nearUm, int nearDuty, int startup, int overConfirm)
     {
-        return String.Format(CultureInfo.InvariantCulture, "T,{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},7,{13},{14},{15},{16},{17},{18},{19}",
-            raw, pos, target, state, status, fault, current, mask, span, speed, tol, limit, invert, count, dirty, cap, nearTenth, nearDuty, startup, overConfirm);
+        return String.Format(CultureInfo.InvariantCulture, "T,{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},8,{13},{14},{15},{16},{17},{18},{19}",
+            raw, pos, target, state, status, fault, current, mask, span, speed, tol, limit, invert, count, dirty, cap, nearUm, nearDuty, startup, overConfirm);
     }
     private static string IdleFrame(int speed, int dirty)
     {
-        return Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, speed, 5, 660, 0, 6, dirty, 249, 30, 75, 0, 80);
+        return Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, speed, 500, 660, 0, 6, dirty, 249, 3000, 75, 0, 80);
     }
     private static string IdleFrame() { return IdleFrame(90, 0); }
     private static string CalListLine()
     {
-        return "C,6,0,1390,100,1910,200,2370,300,2760,400,3090,500,3355";
+        return "C,6,0,1390,10000,1910,20000,2370,30000,2760,40000,3090,50000,3355";
     }
     private static void Feed(MainForm f, string line) { f.HandleLine(line); }
     private static void Refresh(MainForm f)
@@ -199,6 +199,8 @@ internal static class CanvasTests
             FieldTests();
             SettingsTests();
             CalibrationTests();
+            PrecisionTests();
+            CalibrationUpdateTests();
             FeedbackAndIconTests();
             SerialMonitorTests();
             PerformanceTests();
@@ -217,43 +219,43 @@ internal static class CanvasTests
     {
         Section("protocol");
         Telemetry t;
-        Check(Telemetry.TryParse(IdleFrame(), out t) && t.Raw == 2000 && t.Position == 284 && t.Target == 350 && t.Span == 500 && t.Speed == 90 && t.Mask == 3 && t.Count == 6 && t.Capacity == 249 && t.NearTargetTenth == 30 && t.NearTargetDuty == 75 && t.StartupDelayMs == 0 && t.OverCurrentConfirmMs == 80 && t.PositionValid, "valid 22-field V7 frame parses");
+        Check(Telemetry.TryParse(IdleFrame(), out t) && t.Raw == 2000 && t.Position == 28400 && t.Target == 35000 && t.Span == 50000 && t.Speed == 90 && t.Mask == 3 && t.Count == 6 && t.Capacity == 249 && t.NearTargetUm == 3000 && t.NearTargetDuty == 75 && t.StartupDelayMs == 0 && t.OverCurrentConfirmMs == 80 && t.PositionValid, "valid 22-field V8 frame parses");
         t = null;
-        Check(Telemetry.TryParse(Frame(1390, 0, -1, "IDLE", "UNCALIBRATED", "NONE", 0, 0, 500, 90, 5, 660, 0, 0, 0, 249, 30, 75, 0,80), out t) && !t.PositionValid && t.Fault == "NONE", "uncalibrated frame keeps fault=NONE");
+        Check(Telemetry.TryParse(Frame(1390, 0, -1, "IDLE", "UNCALIBRATED", "NONE", 0, 0, 50000, 90, 500, 660, 0, 0, 0, 249, 3000, 75, 0,80), out t) && !t.PositionValid && t.Fault == "NONE", "uncalibrated frame keeps fault=NONE");
 
         string[] bad = {
             "T,2000,284,350,IDLE,OK,NONE,0,3,500,90,5,660,0,6,0,7,249,30,75,0,80",
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 24, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 2, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "JUMP", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "WEIRD", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "FIRE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 250, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 15, 80),
-            Frame(-1, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 501, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 501, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 1, 0, 249, 30, 75, 0, 80),
-            Frame(2000, 284, 350, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 5, 30, 75, 0, 80)
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 24, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 2, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "JUMP", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "WEIRD", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "FIRE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 250, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 15, 80),
+            Frame(-1, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 50100, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 50100, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 1, 0, 249, 3000, 75, 0, 80),
+            Frame(2000, 28400, 35000, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 5, 3000, 75, 0, 80)
         };
         bool allRejected = true; int rejected = 0;
         for (int i = 0; i < bad.Length; i++) { Telemetry x; if (!Telemetry.TryParse(bad[i], out x)) rejected++; else allRejected = false; }
         Check(allRejected && rejected == bad.Length, "invalid telemetry frames rejected (" + rejected + "/" + bad.Length + ")");
-        Check(Telemetry.TryParse(Frame(2000, 284, 350, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80), out t) && t.PositionValid, "TARGET_REACHED accepted");
-        Check(Telemetry.TryParse(Frame(2000, 284, 350, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80), out t) && !t.PositionValid, "SENSOR_INVALID is not position-valid");
+        Check(Telemetry.TryParse(Frame(2000, 28400, 35000, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80), out t) && t.PositionValid, "TARGET_REACHED accepted");
+        Check(Telemetry.TryParse(Frame(2000, 28400, 35000, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80), out t) && !t.PositionValid, "SENSOR_INVALID is not position-valid");
 
         List<CalibrationPoint> pts;
-        Check(CalibrationPoint.TryParseList(CalListLine(), 500, 249, out pts) && pts.Count == 6 && pts[1].Position == 100 && pts[5].Raw == 3355, "valid calibration list parses");
+        Check(CalibrationPoint.TryParseList(CalListLine(), 50000, 249, out pts) && pts.Count == 6 && pts[1].Position == 10000 && pts[5].Raw == 3355, "valid calibration list parses");
         string[] badLists = {
-            "C,2,0,1390,100,1910,200,2370",
-            "C,3,0,1390,4,1910,100,2370",
-            "C,3,0,1390,100,1396,200,2370",
-            "C,3,0,1390,100,2500,200,2370",
-            "C,2,0,1500,500,1550",
-            "C,2,0,1390,501,3355"
+            "C,2,0,1390,10000,1910,20000,2370",
+            "C,3,0,1390,400,1910,10000,2370",
+            "C,3,0,1390,10000,1396,20000,2370",
+            "C,3,0,1390,10000,2500,20000,2370",
+            "C,2,0,1500,50000,1550",
+            "C,2,0,1390,50100,3355"
         };
         bool listsRejected = true; int listCount = 0;
-        for (int i = 0; i < badLists.Length; i++) if (!CalibrationPoint.TryParseList(badLists[i], 500, 249, out pts)) listCount++; else listsRejected = false;
+        for (int i = 0; i < badLists.Length; i++) if (!CalibrationPoint.TryParseList(badLists[i], 50000, 249, out pts)) listCount++; else listsRejected = false;
         Check(listsRejected && listCount == badLists.Length, "invalid calibration lists rejected (" + listCount + "/" + badLists.Length + ")");
     }
 
@@ -383,13 +385,13 @@ internal static class CanvasTests
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f);
-            Check(f.DemoMode && Str(f, "linkText") == "离线演示" && f.PointCount == 6 && Str(f, "positionValueText") == "28.4" && f.FieldById("target").Text == "35.0" && f.MoveEnabled && f.JogEnabled, "demo mode starts in a connected idle state with 28.4 mm feedback");
+            Check(f.DemoMode && Str(f, "linkText") == "离线演示" && f.PointCount == 6 && Str(f, "positionValueText") == "28.40" && f.FieldById("target").Text == "35.00" && f.MoveEnabled && f.JogEnabled, "demo mode starts in a connected idle state with 28.4 mm feedback");
             Render(f);
             Click(f, "preset1");
-            Check(f.FieldById("target").Text == "25.0" && Str(f, "activeField") == "target" && (bool)Get(f, "selectAll"), "clicking 25 mm quick preset fills target and focuses the field");
+            Check(f.FieldById("target").Text == "25.00" && Str(f, "activeField") == "target" && (bool)Get(f, "selectAll"), "clicking 25 mm quick preset fills target and focuses the field");
             KeyDown(f, Keys.Enter);
             for (int i = 0; i < 60; i++) Call(f, "DemoTick");
-            Check(Near((decimal)Get(f, "demoPosition"), 25.0m) && Str(f, "targetStatText") == "25.0 mm" && Str(f, "errorStatText") == "0.0 mm", "Enter moves to 25.0 mm in demo and live stats follow position");
+            Check(Near((decimal)Get(f, "demoPosition"), 25.0m) && Str(f, "targetStatText") == "25.00 mm" && Str(f, "errorStatText") == "0.00 mm", "Enter moves to 25.0 mm in demo and live stats follow position");
         }
 
         using (MainForm f = new MainForm(false, true))
@@ -398,8 +400,8 @@ internal static class CanvasTests
             Feed(f, IdleFrame());
             Set(f, "frameDirty", false);
             Check(!(bool)Get(f, "frameDirty"), "clearing frameDirty simulates a fully painted idle frame");
-            Feed(f, Frame(2150, 300, 350, "MOVE", "OK", "NONE", 120, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80));
-            Check((bool)Get(f, "frameDirty") && Str(f, "positionValueText") == "30.0", "new telemetry marks the frame dirty and updates the live position so the 33ms frame timer repaints");
+            Feed(f, Frame(2150, 30000, 35000, "MOVE", "OK", "NONE", 120, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Check((bool)Get(f, "frameDirty") && Str(f, "positionValueText") == "30.00", "new telemetry marks the frame dirty and updates the live position so the 33ms frame timer repaints");
         }
 
         using (MainForm f = new MainForm(true, true))
@@ -410,9 +412,9 @@ internal static class CanvasTests
             int x25 = (int)Math.Round(track.X + track.Width * 0.25f + 8f);
             int x50 = (int)Math.Round(track.X + track.Width * 0.5f + 8f);
             MouseDown(f, x25, y); MouseMove(f, x50, y); MouseUp(f, x50, y);
-            Check(f.FieldById("target").Text == "25.0" && Str(f, "dragKind") == "", "dragging the progress track maps pixels back to logical mm (25.0) and releases cleanly");
+            Check(f.FieldById("target").Text == "25.00" && Str(f, "dragKind") == "", "dragging the progress track maps pixels back to logical mm (25.0) and releases cleanly");
             MouseDown(f, (int)Math.Round(track.Right + 8f), y); MouseUp(f, (int)Math.Round(track.Right + 8f), y);
-            Check(f.FieldById("target").Text == "50.0", "clamped gauge drag reaches full span");
+            Check(f.FieldById("target").Text == "50.00", "clamped gauge drag reaches full span");
         }
 
         using (MainForm f = new MainForm(true, true))
@@ -432,6 +434,7 @@ internal static class CanvasTests
         {
             List<string> writes = new List<string>();
             Refresh(f); f.TestWrite = delegate(string cmd) { writes.Add(cmd); };
+            f.portNames.Clear(); f.portNames.Add("COM_TEST"); // deterministic, including machines without UARTs
             Render(f);
             Click(f, "portPicker"); Render(f);
             Click(f, "tab1"); // behind popup: should only close the popup and not switch tabs
@@ -482,7 +485,7 @@ internal static class CanvasTests
             Check(f.FieldById("target").Text == "42.", "Backspace edits at caret");
             KeyPress(f, '7');
             writes.Clear(); KeyDown(f, Keys.Enter);
-            Check(writes.Count == 1 && writes[0] == "MOVE 42.7", "Enter in target field sends MOVE 42.7");
+            Check(writes.Count == 1 && writes[0] == "MOVE 42.70", "Enter in target field sends MOVE 42.70");
         }
 
         using (MainForm f = NewConnected(out writes))
@@ -541,16 +544,8 @@ internal static class CanvasTests
             Check(writes.Count == 0 && Str(f, "toastText").Contains("运行 PWM") && (bool)Get(f, "feedbackError") && !(bool)Get(f, "applyEmphasized"), "invalid PWM 24 is rejected with notice and no command");
             SetText(f, "speed", "80"); Render(f);
             writes.Clear(); Click(f, "applySettings");
-            string[] expected = { "SPAN_SET", "SPEED_SET", "APPROACH_SET", "TOL_SET", "LIMIT_SET", "STARTUP_DELAY_SET", "OVERCURRENT_CONFIRM_SET", "INVERT_SET", "CAL_LIST" };
-            string[] prefixes = { "SET SPAN 50.0", "SET SPEED 80", "SET APPROACH 3.0 75", "SET TOL 0.5", "SET LIMIT 660", "SET STARTUP_DELAY 0", "SET OVERCURRENT_CONFIRM 80", "SET INVERT 0", "CAL_LIST" };
-            bool seqOk = true;
-            for (int i = 0; i < expected.Length; i++)
-            {
-                if (writes.Count != i + 1 || !writes[i].StartsWith(prefixes[i], StringComparison.Ordinal)) { seqOk = false; break; }
-                if (expected[i] == "CAL_LIST") Feed(f, CalListLine());
-                Feed(f, "A,OK," + expected[i]);
-            }
-            Check(seqOk && writes.Count == 9, "应用 serializes all 8 SET commands then CAL_LIST in order [" + string.Join(" | ", writes.ToArray()) + "]");
+            Check(writes.Count == 1 && writes[0] == "SET SPEED 80", "apply transmits only changed parameters, without reloading a calibration draft");
+            Feed(f, "A,OK,SPEED_SET");
             Check(Str(f, "feedbackText").Contains("应用设置完成") && !f.HasConfirmation, "apply sequence completes and reports success");
             Feed(f, IdleFrame(80, 1));
             Check(!(bool)Get(f, "applyEmphasized") && (bool)Get(f, "settingsSaveEmphasized") && (bool)Get(f, "saveEnabled") && Str(f, "draftHintText").Contains("尚未写入 Flash") && Str(f, "savedText") == "未保存", "after telemetry confirms applied speed: 保存 to 控制板 becomes emphasized, hint shows Flash unsaved");
@@ -559,7 +554,7 @@ internal static class CanvasTests
             Feed(f, "A,OK,SAVED"); Feed(f, IdleFrame(80, 0));
             Check(!(bool)Get(f, "settingsSaveEmphasized") && !(bool)Get(f, "applyEmphasized") && Str(f, "savedText") == "已保存" && Str(f, "draftHintText") == "参数与 Flash 一致。", "SAVED + clean telemetry returns both buttons to quiet state");
             SetText(f, "tolerance", "0.0"); SetText(f, "limit", "0"); Render(f); Click(f, "applySettings");
-            Check(Str(f, "toastText").Contains("容差为 0.0 mm") && Str(f, "toastText").Contains("阈值为 0 mA"), "applying zero tolerance/limit produces descriptive warning toast");
+            Check(Str(f, "toastText").Contains("容差为 0.00 mm") && Str(f, "toastText").Contains("阈值为 0 mA"), "applying zero tolerance/limit produces descriptive warning toast");
         }
     }
 
@@ -607,8 +602,8 @@ internal static class CanvasTests
             Set(f, "activeField", "tableCell");
             f.CommitCalibrationEdit();
             bool boardUntouched = true;
-            foreach (CalibrationPoint bp in (IList)Get(f, "demoBoard")) if (bp.Position == 150) boardUntouched = false;
-            Check(f.PointCount == 6 && HasPoint(f, 150, 1910) && f.HasCalibrationChanges && Str(f, "savedValueText") == "● 有未保存更改" && !(bool)Get(f, "feedbackError") && boardUntouched,
+            foreach (CalibrationPoint bp in (IList)Get(f, "demoBoard")) if (bp.Position == 15000) boardUntouched = false;
+            Check(f.PointCount == 6 && HasPoint(f, 15000, 1910) && f.HasCalibrationChanges && Str(f, "savedValueText") == "● 有未保存更改" && !(bool)Get(f, "feedbackError") && boardUntouched,
                 "inline position edit stages a local override and marks unsaved without writing the board");
             Render(f);
             Check(HasZone(f, "calRevert1") && HasZone(f, "calTrash1") && !HasZone(f, "calRevert0"), "modified row paints revert + trash actions");
@@ -621,7 +616,7 @@ internal static class CanvasTests
                     "dirty save button paints solid primary blue (" + c.ToString() + ")");
             }
             Render(f); Click(f, "calRevert1");
-            Check(HasPoint(f, 100, 1910) && !f.HasCalibrationChanges && Str(f, "savedValueText") == "已保存", "revert restores board original values and clears dirty state");
+            Check(HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges && Str(f, "savedValueText") == "已保存", "revert restores board original values and clears dirty state");
             Render(f);
             Check(!HasZone(f, "calRevert1") && HasZone(f, "calTrash1"), "revert icon disappears after row matches board baseline");
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
@@ -641,17 +636,17 @@ internal static class CanvasTests
             Check(f.Points[2].Raw == 2370 && !f.HasCalibrationChanges, "ADC override reverts to board value");
 
             f.BeginCalibrationEdit(0, 0);
-            Set(f, "activeInput", new InputField("tableCell", "0.01", "", 8));
+            Set(f, "activeInput", new InputField("tableCell", "0.0001", "", 8));
             Set(f, "activeField", "tableCell");
             f.CommitCalibrationEdit();
             Check(f.PointCount == 6 && f.Points[0].Position == 0 && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("位置须为") && !f.HasCalibrationChanges,
-                "two-decimal table position is rejected and leaves baseline untouched");
+                "four-decimal table position is rejected and leaves baseline untouched");
             Render(f);
             f.BeginCalibrationEdit(2, 0);
             Set(f, "activeInput", new InputField("tableCell", "1.0", "", 8));
             Set(f, "activeField", "tableCell");
             f.CommitCalibrationEdit();
-            Check(f.PointCount == 6 && f.Points[2].Position == 200 && Str(f, "feedbackText").Contains("标定点顺序或间距无效") && !f.HasCalibrationChanges,
+            Check(f.PointCount == 6 && f.Points[2].Position == 20000 && Str(f, "feedbackText").Contains("标定点顺序或间距无效") && !f.HasCalibrationChanges,
                 "out-of-order table edit is rejected locally by calibration validation");
             f.BeginCalibrationEdit(2, 1);
             Set(f, "activeInput", new InputField("tableCell", "9999", "", 6));
@@ -683,14 +678,14 @@ internal static class CanvasTests
             {
                 for (int i = 1; i <= 5; i++) if (!writes[i].StartsWith("CAL_SET ", StringComparison.Ordinal)) ordered = false;
             }
-            foreach (string w in writes) if (w == "CAL_SET 20.0 2370") omitted = false;
+            foreach (string w in writes) if (w == "CAL_SET 20.00 2370") omitted = false;
             Check(ordered && omitted, "save serializes CAL_CLEAR + 5 CAL_SET rows (soft-deleted 20.0 omitted) + SAVE [" + string.Join(" | ", writes.ToArray()) + "]");
             Check(f.PointCount == 6 && f.EffectivePointCount == 5 && f.IsCalibrationRowSoftDeleted(f.Points[2]) && f.HasCalibrationChanges
                 && Str(f, "savedValueText") == "● 有未保存更改" && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("本地标定修改仍保留") && (bool)Get(f, "saveCalEnabled"),
                 "failed SAVE keeps soft-deleted row and pending state ready for retry");
             Render(f); writes.Clear(); Click(f, "saveCal");
-            DriveCalibrationSave(f, writes, 0, "C,5,0,1390,100,1910,300,2760,400,3090,500,3355", false);
-            Check(writes.Count == 8 && writes[7] == "CAL_LIST" && f.PointCount == 5 && f.EffectivePointCount == 5 && HasPoint(f, 300, 2760)
+            DriveCalibrationSave(f, writes, 0, "C,5,0,1390,10000,1910,30000,2760,40000,3090,50000,3355", false);
+            Check(writes.Count == 8 && writes[7] == "CAL_LIST" && f.PointCount == 5 && f.EffectivePointCount == 5 && HasPoint(f, 30000, 2760)
                 && !f.HasCalibrationChanges && Str(f, "savedValueText") == "已保存" && Str(f, "calibrationText") == "5 / 249"
                 && Str(f, "feedbackText").Contains("保存标定到控制板完成"),
                 "successful save removes soft-deleted row, updates baseline and completes CAL_LIST sync");
@@ -723,17 +718,18 @@ internal static class CanvasTests
             Refresh(f); SetText(f, "point", "12.5"); f.FieldById("pointRaw").Text = "2200"; Update(f); Render(f);
             Check(HasZone(f, "addPoint"), "valid new point enables 增加点位");
             Click(f, "addPoint");
-            Check(f.PointCount == 7 && HasPoint(f, 125, 2200) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
+            Check(f.PointCount == 7 && HasPoint(f, 12500, 2200) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
                 "增加点位 appends a local draft row without writing the board");
             Render(f);
             int newRow = -1;
-            for (int i = 0; i < f.Points.Count; i++) if (f.Points[i].Position == 125) newRow = i;
+            for (int i = 0; i < f.Points.Count; i++) if (f.Points[i].Position == 12500) newRow = i;
             Check(newRow >= 0 && HasZone(f, "calRevert" + newRow) && HasZone(f, "calTrash" + newRow), "new draft row exposes revert + trash actions");
             if (newRow >= 0) Click(f, "calRevert" + newRow);
             Check(f.PointCount == 6 && !f.HasCalibrationChanges, "revert on a new draft row discards it");
             SetText(f, "point", "12.5"); Render(f); Click(f, "addPoint");
             Render(f); Click(f, "addPoint");
-            Check(f.PointCount == 7 && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("已有标定点"), "duplicate position is rejected locally");
+            Check(f.PointCount == 7 && f.HasConfirmation && f.ConfirmationTitle.Contains("更新标定点"), "a duplicate asks for confirmation");
+            f.CancelCurrentDialog();
             SetText(f, "point", "60.0"); Render(f);
             Check(!(bool)Get(f, "addPointEnabled") && !HasZone(f, "addPoint"), "out-of-range point disables 增加点位");
         }
@@ -743,18 +739,22 @@ internal static class CanvasTests
             Refresh(f); SetText(f, "point", "10.0"); Render(f);
             Click(f, "captureAdc");
             Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.ConfirmationTitle == "确认标定点" && Str(f, "activeField") == "measurePos",
-                "测量该位置 ADC (50次) opens inline confirmation with editable position");
+                "测量该位置 ADC opens inline confirmation with editable position");
             Check(f.ConfirmationRaw > 0 && f.ConfirmationLow <= f.ConfirmationRaw && f.ConfirmationHigh >= f.ConfirmationRaw,
                 "confirmation carries raw and min/max sample range");
             bool hintErr; f.MeasureHintText(out hintErr);
-            Check(hintErr && Str(f, "measurePositionBox") != "", "duplicate position 10.0 is flagged in measure hint");
+            Check(!hintErr && f.FieldById("measurePos").Text == "28.397", "averaged ADC is interpolated independently of the editor");
+            SetText(f, "measurePos", "10.0");
+            Check(f.MeasureHintText(out hintErr).Contains("更新") && !hintErr, "a duplicate can proceed to update confirmation");
             SetText(f, "measurePos", "12.34"); f.MeasureHintText(out hintErr);
-            Check(hintErr, "measure hint rejects 2-decimal position");
+            Check(!hintErr, "measure hint accepts 2-decimal position");
+            SetText(f, "measurePos", "12.3456"); f.MeasureHintText(out hintErr);
+            Check(hintErr, "measure hint rejects 4-decimal position");
             SetText(f, "measurePos", "60.0"); f.MeasureHintText(out hintErr);
             Check(hintErr, "measure hint rejects position over span");
             decimal dummy;
             string errText = f.MeasurePositionError(out dummy);
-            Check(errText != null && errText.Contains("0.0–50.0 mm"), "measure error text documents valid mm range");
+            Check(errText != null && errText.Contains("0.00–50.00 mm"), "measure error text documents valid mm range");
             SetText(f, "measurePos", "12.3"); f.MeasureHintText(out hintErr);
             Check(!hintErr, "measure hint accepts 12.3");
             f.CancelCurrentDialog();
@@ -763,7 +763,7 @@ internal static class CanvasTests
             Check(f.HasConfirmation && f.ConfirmationIsMeasure, "valid measured position reopens confirmation");
             int measuredRaw = f.ConfirmationRaw;
             f.ConfirmCurrentDialog();
-            Check(!f.HasConfirmation && f.PointCount == 7 && HasPoint(f, 284, measuredRaw) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
+            Check(!f.HasConfirmation && f.PointCount == 7 && HasPoint(f, 28397, measuredRaw) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
                 "confirming measured point stages it locally without sending CAL_SET");
         }
 
@@ -807,12 +807,144 @@ internal static class CanvasTests
             List<string> log = new List<string>();
             f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
             Feed(f, IdleFrame());
-            Feed(f, "A,OK,READY_3PIN_V7");
-            Check((bool)Get(f, "needList"), "serial handshake ACK READY_3PIN_V7 arms automatic board calibration read");
+            Feed(f, "A,OK,READY_3PIN_V8");
+            Check((bool)Get(f, "needList"), "serial handshake ACK READY_3PIN_V8 arms automatic board calibration read");
             Call(f, "PollSerial", f, EventArgs.Empty);
             Check(log.Count == 1 && log[0] == "CAL_LIST" && !(bool)Get(f, "needList"), "next poll automatically sends CAL_LIST without any manual button");
         }
     }
+
+    private static void PrecisionTests()
+    {
+        Section("micrometre protocol / live presets / display rounding");
+        Telemetry t;
+        string maxFrame = Frame(4095, 499999, 500000, "IDLE", "OK", "NONE", 0, 3, 500000, 35, 1, 660, 0, 2, 0, 249, 1, 60, 0, 80);
+        Check(Telemetry.TryParse(maxFrame, out t) && t.Position == 499999 && t.Tolerance == 1 && t.NearTargetUm == 1, "full travel and 1 um parameters fit V8");
+        Check(!Telemetry.TryParse(maxFrame.Replace("500000", "500001"), out t), "span above 500 mm rejected");
+        List<CalibrationPoint> points;
+        Check(CalibrationPoint.TryParseList("C,3,0,0,499500,4050,500000,4095", 500000, 249, out points) &&
+            !CalibrationPoint.TryParseList("C,3,0,0,499501,4050,500000,4095", 500000, 249, out points), "physical minimum calibration spacing stays at 500 um");
+        List<string> writes;
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, "A,OK,READY_3PIN_V7");
+            Check(!f.MoveEnabled && !f.JogEnabled && !f.canEditPoints && (bool)Get(f, "protocolMismatch"), "V7 handshake blocks operation before telemetry");
+            Feed(f, IdleFrame().Replace(",8,6,0,249,", ",7,6,0,249,"));
+            Check(!f.MoveEnabled && !f.canEditPoints && (bool)Get(f, "protocolMismatch"), "V7 telemetry with plausible distances cannot be mistaken for V8");
+        }
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SwitchDrawer(1); SetText(f, "tolerance", "0.001"); Render(f); Click(f, "saveSettings");
+            Feed(f, "A,ERR,TOL_RANGE_0_TO_5_MM");
+            Check(writes.Count == 1 && writes[0] == "SET TOL 0.001" && f.feedbackError && !writes.Contains("SAVE"), "a rejected setting cancels persistence");
+            f.SwitchDrawer(0); Render(f); Click(f, "captureAdc");
+            Feed(f, "A,OK,CAL_MEASURED,5555,2000,1999,2001");
+            Check(!f.HasConfirmation && f.feedbackError && f.PointCount == 6, "an unrelated measurement tag is rejected");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            writes = new List<string>(); f.TestWrite = delegate(string cmd) { writes.Add(cmd); }; f.TestConnected = true;
+            Feed(f, Frame(1555, 28126, 32543, "IDLE", "OK", "NONE", 0, 3, 73125, 90, 123, 660, 0, 2, 0, 249, 2345, 75, 0, 80));
+            Feed(f, "C,2,0,0,73125,4000");
+            Render(f);
+            Check(f.Text == "StrokeLink" && f.positionValueText == "28.13" && f.targetStatText == "32.54 mm" && f.errorStatText == "+4.42 mm",
+                "window brand and all feedback use two decimals, with error computed before rounding");
+            Check(!Is(f, "HasDraft") && f.FieldById("span").Text == "73.125" && f.FieldById("nearDistance").Text == "2.345" && f.FieldById("tolerance").Text == "0.123", "rendering the two-place UI preserves all three digits");
+            Click(f, "preset0"); Check(f.FieldById("target").Text == "0.00", "preset start");
+            Click(f, "preset2"); Check(f.FieldById("target").Text == "73.125", "preset end equals applied travel");
+            Click(f, "preset1"); Check(f.FieldById("target").Text == "36.563" && writes.Count == 0, "odd-micrometre midpoint rounds up without moving");
+            KeyDown(f, Keys.Enter);
+            Check(writes.Count == 1 && writes[0] == "MOVE 36.563", "MOVE preserves preset micrometres");
+            Feed(f, "A,OK,MOVE_ACCEPTED");
+            SetText(f, "target", "73.126"); Check(!f.MoveEnabled, "1 um over span blocks movement");
+            SetText(f, "target", "1.0001"); Check(!f.MoveEnabled, "fractional micrometres rejected");
+            SetText(f, "target", "0.001"); Check(f.MoveEnabled, "one micrometre accepted");
+            f.SwitchDrawer(1); SetText(f, "nearDistance", "0.001"); SetText(f, "tolerance", "0.002"); Render(f);
+            writes.Clear(); Click(f, "saveSettings");
+            Check(writes.Count == 1 && writes[0] == "SET APPROACH 0.001 75", "single-click settings save starts with changed approach");
+            Feed(f, "A,OK,APPROACH_SET");
+            Check(writes.Count == 2 && writes[1] == "SET TOL 0.002", "third digit of tolerance preserved");
+            Feed(f, "A,OK,TOL_SET");
+            Check(writes.Count == 3 && writes[2] == "SAVE", "persist follows successful parameter ACKs only");
+        }
+        using (MainForm f = new MainForm(true, true))
+        {
+            f.SwitchDrawer(1); SetText(f, "span", "17.333"); Render(f); Click(f, "applySettings");
+            Check(f.HasConfirmation && f.ConfirmationDanger && f.PointCount == 6, "span change requires consent to clear calibrations");
+            f.CancelCurrentDialog(); Render(f); Click(f, "saveSettings"); f.ConfirmCurrentDialog(); Refresh(f);
+            f.SwitchDrawer(0); Render(f); Click(f, "preset1");
+            Check(f.PointCount == 0 && f.FieldById("target").Text == "8.667" && !f.MoveEnabled && f.gaugeSpan == 17.333m, "applied span updates all presets before re-calibration and keeps MOVE locked");
+            Click(f, "preset2"); Check(f.FieldById("target").Text == "17.333", "new end follows changed travel");
+        }
+        using (MainForm f = NewConnected(out writes))
+        {
+            SetText(f, "point", "12.345"); SetText(f, "pointRaw", "2150"); Render(f); Click(f, "addPoint");
+            f.BeginCalibrationEdit(2, 0); f.CommitCalibrationEdit();
+            Check(HasPoint(f, 12345, 2150), "reopening a two-place cell never truncates its stored value");
+            f.SaveCalibrationToBoard();
+            DriveCalibrationSave(f, writes, 0, "C,7,0,1390,10000,1910,12345,2150,20000,2370,30000,2760,40000,3090,50000,3355", false);
+            Check(writes.Contains("CAL_SET 12.345 2150") && HasPoint(f, 12345, 2150) && !f.HasCalibrationChanges, "a micrometre point survives serialize and readback");
+            SetText(f, "point", "12.35"); SetText(f, "pointRaw", "2151"); Render(f); Click(f, "addPoint");
+            Check(f.HasConfirmation && f.ConfirmationText.Contains("2150"), "re-entering displayed hundredths asks about the original point");
+            f.ConfirmCurrentDialog();
+            Check(HasPoint(f, 12345, 2151) && f.PointCount == 7, "updating the displayed row preserves its precise position");
+        }
+    }
+
+    private static void CalibrationUpdateTests()
+    {
+        Section("ADC estimation and duplicate confirmation");
+        List<string> writes;
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, Frame(1800, 20000, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 6, 3000, 75, 0, 80));
+            SetText(f, "point", "10"); SetText(f, "pointRaw", "1950"); Render(f); Click(f, "addPoint");
+            Check(f.HasConfirmation && f.ConfirmationText.Contains("1910") && f.ConfirmationText.Contains("1950") && HasPoint(f, 10000, 1910), "full table allows update and shows old/new ADC without changing it");
+            f.CancelCurrentDialog();
+            Check(!f.HasCalibrationChanges && HasPoint(f, 10000, 1910), "cancel is side-effect free");
+            Render(f); Click(f, "addPoint"); f.ConfirmCurrentDialog();
+            Check(HasPoint(f, 10000, 1950) && f.PointCount == 6 && f.HasCalibrationChanges && writes.Count == 0, "manual update stays local and preserves capacity");
+            f.RevertCalibrationPoint(1);
+            SetText(f, "pointRaw", "3900"); Render(f); Click(f, "addPoint"); f.ConfirmCurrentDialog();
+            Check(HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges && f.feedbackError, "non-monotone update rolls back cleanly");
+            SetText(f, "point", ""); Render(f); Click(f, "captureAdc");
+            Check(writes.Count == 1 && writes[0].StartsWith("CAL_MEASURE "), "no position entry is required to take a measurement");
+            Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
+            Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.FieldById("measurePos").Text == "13.74", "measurement estimate uses returned ADC instead of the command tag or live sample");
+            SetText(f, "measurePos", "10.00"); f.ConfirmCurrentDialog();
+            Check(f.HasConfirmation && !f.ConfirmationIsMeasure && HasPoint(f, 10000, 1910), "measured duplicate requires a separate consent");
+            f.CancelCurrentDialog(); Check(!f.HasCalibrationChanges, "cancelling the measured update preserves the original");
+            Render(f); Click(f, "captureAdc"); Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
+            SetText(f, "measurePos", "10"); f.ConfirmCurrentDialog(); f.ConfirmCurrentDialog();
+            Check(HasPoint(f, 10000, 1930) && f.PointCount == 6 && writes.Count == 2 && f.HasCalibrationChanges, "measured update reuses row and never auto-saves");
+            f.RevertCalibrationPoint(1); f.SoftDeleteCalibrationPoint(1);
+            SetText(f, "point", "10"); SetText(f, "pointRaw", "1935"); Render(f); Click(f, "addPoint");
+            Check(f.PointCount == 6 && f.EffectivePointCount == 6 && HasPoint(f, 10000, 1935), "re-adding a deleted location reuses its baseline");
+        }
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, "C,2,0,4000,50000,0");
+            Check((int)Call(f, "EstimatePositionUm", 1000) == 37500 && (int)Call(f, "EstimatePositionUm", 4095) == 0, "descending endpoints including ADC zero and clamping");
+            f.SoftDeleteCalibrationPoint(1); Render(f); Click(f, "captureAdc"); Feed(f, "A,OK,CAL_MEASURED,0,1900,1899,1901");
+            Check(f.FieldById("measurePos").Text == "0.00", "missing or soft-deleted endpoint defaults to zero");
+            f.CancelCurrentDialog(); f.RestoreCalibrationRow(1);
+            f.BeginCalibrationEdit(0, 1); Set(f, "activeInput", new InputField("tableCell", "3000", "", 6)); f.CommitCalibrationEdit();
+            Check((int)Call(f, "EstimatePositionUm", 1500) == 25000, "draft endpoints participate before saving");
+            f.SwitchDrawer(1); SetText(f, "speed", "76"); Render(f); Click(f, "applySettings"); Feed(f, "A,OK,SPEED_SET");
+            Check(writes.Count == 2 && f.HasCalibrationChanges && f.Points[0].Raw == 3000, "unrelated parameter edits preserve the calibration draft");
+        }
+        using (MainForm f = new MainForm(true, true))
+        {
+            Render(f); RectangleF before = Zone(f, "move"); Set(f, "motionEnabled", true);
+            Call(f, "SetHover", "move"); Set(f, "hoverStarted", Environment.TickCount - 300); Render(f);
+            Check((float)Call(f, "HoverAmount", "move") == 1f && Zone(f, "move") == before, "hover zoom never changes the hit region");
+            f.SwitchDrawer(1); Render(f); Set(f, "transitionStarted", Environment.TickCount - 400); Render(f);
+            Check(Near((float)Get(f, "tabPosition"), 1f) && !(bool)Get(f, "drawerAnimating"), "tab animation finishes at the selected page");
+            Set(f, "motionEnabled", false); f.SwitchDrawer(0); Render(f);
+            Check(Near((float)Get(f, "tabPosition"), 0f) && !(bool)Get(f, "drawerAnimating"), "reduced motion skips transitions");
+        }
+    }
+
 
     private static void FeedbackAndIconTests()
     {
@@ -828,7 +960,7 @@ internal static class CanvasTests
             f.TestConnected = true; Feed(f, IdleFrame()); Render(f);
             Check(Str(f, "feedbackQualityText") == "" && ((RectangleF)Get(f, "feedbackQualityPillRect")) == RectangleF.Empty,
                 "normal connected feedback hides quality label completely");
-            Feed(f, Frame(2000, 284, 350, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80));
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Render(f);
             RectangleF pill = (RectangleF)Get(f, "feedbackQualityPillRect");
             Check(Str(f, "feedbackQualityText") == "位置反馈无效" && pill.Width > 80f && pill.Height >= 22f,
@@ -842,7 +974,7 @@ internal static class CanvasTests
         using (MainForm f = new MainForm(false, true))
         {
             f.SetTheme(true); f.TestConnected = true; Feed(f, IdleFrame());
-            Feed(f, Frame(2000, 284, 350, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80));
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "SENSOR_INVALID", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Render(f);
             RectangleF pill = (RectangleF)Get(f, "feedbackQualityPillRect");
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
@@ -865,7 +997,7 @@ internal static class CanvasTests
             Check(moon != null && moon.IsStatic && lit > 120, "moon icon is drawn via exact two-circle intersection DrawCrescentMoon (no estimated AddArc)");
         }
         Version ver = typeof(MainForm).Assembly.GetName().Version;
-        Check(ver != null && ver.Major == 1 && ver.Minor == 0 && ver.Build == 0, "assembly version is 1.0.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
+        Check(ver != null && ver.Major == 1 && ver.Minor == 1 && ver.Build == 0, "assembly version is 1.1.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
     }
 
     private static void SerialMonitorTests()
@@ -874,17 +1006,17 @@ internal static class CanvasTests
         List<string> writes;
         using (MainForm f = NewConnected(out writes))
         {
-            Check(Str(f, "linkText") == "界面模拟" && f.MoveEnabled && Str(f, "positionValueText") == "28.4" && Str(f, "stateText") == "待机" && Str(f, "calibrationText") == "6 / 249", "valid telemetry renders simulated-connection state, stats and calibration count");
+            Check(Str(f, "linkText") == "界面模拟" && f.MoveEnabled && Str(f, "positionValueText") == "28.40" && Str(f, "stateText") == "待机" && Str(f, "calibrationText") == "6 / 249", "valid telemetry renders simulated-connection state, stats and calibration count");
             f.ProcessSerialInput(IdleFrame().Substring(0, 18));
             f.ProcessSerialInput(IdleFrame().Substring(18) + "\r\n");
-            Check(Near((decimal)Get(f, "gaugePosition"), 28.4m) && Str(f, "positionValueText") == "28.4", "fragmented serial chunks + CRLF assemble exactly one telemetry frame");
+            Check(Near((decimal)Get(f, "gaugePosition"), 28.4m) && Str(f, "positionValueText") == "28.40", "fragmented serial chunks + CRLF assemble exactly one telemetry frame");
             string huge = new string('X', 4500) + "\n";
             f.ProcessSerialInput(huge);
-            f.ProcessSerialInput(Frame(2000, 300, 350, "MOVE", "OK", "NONE", 238, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80) + "\n");
-            Check(Str(f, "positionValueText") == "30.0" && Str(f, "targetStatText") == "35.0 mm" && Str(f, "errorStatText") == "+5.0 mm" && Str(f, "currentStatText") == "238 mA" && Str(f, "percentText") == "60.0%" && Str(f, "stateText") == "正在伸出", "telemetry updates position/target/error/ADC/current/percent/motion state");
+            f.ProcessSerialInput(Frame(2000, 30000, 35000, "MOVE", "OK", "NONE", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80) + "\n");
+            Check(Str(f, "positionValueText") == "30.00" && Str(f, "targetStatText") == "35.00 mm" && Str(f, "errorStatText") == "+5.00 mm" && Str(f, "currentStatText") == "238 mA" && Str(f, "percentText") == "60.0%" && Str(f, "stateText") == "正在伸出", "telemetry updates position/target/error/ADC/current/percent/motion state");
             Check(f.SparkSamples.Count >= 2 && Near(f.SparkSpan, 50f) && f.SparkLimit == 660, "sparkline keeps bounded samples and span/limit");
             int before = writes.Count;
-            Feed(f, Frame(1, 2, 3, "IDLE", "OK", "NONE", 0, 3, 500, 90, 5, 660, 0, 6, 0, 5, 30, 75, 0, 80));
+            Feed(f, Frame(1, 200, 300, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 5, 3000, 75, 0, 80));
             Check(writes.Count == before + 1 && writes[writes.Count - 1] == "STOP" && Str(f, "feedbackText").Contains("遥测内容无效"), "invalid T-frame drops device and requests STOP");
         }
 
@@ -895,9 +1027,9 @@ internal static class CanvasTests
             Feed(f, "T,2000,284,350,IDLE,OK,NONE,0,3,500,90,5,660,0");
             Check((bool)Get(f, "protocolMismatch") && Str(f, "linkText") == "版本不匹配" && !f.MoveEnabled && Str(f, "feedbackText").Contains("固件版本不匹配"), "old 14-field firmware is detected and blocks motion");
             Feed(f, IdleFrame());
-            Check(!(bool)Get(f, "protocolMismatch") && Str(f, "linkText") == "界面模拟" && f.MoveEnabled, "valid V7 frame recovers from protocol mismatch");
+            Check(!(bool)Get(f, "protocolMismatch") && Str(f, "linkText") == "界面模拟" && f.MoveEnabled, "valid V8 frame recovers from protocol mismatch");
             SetText(f, "target", "30.0"); Render(f); log.Clear(); Click(f, "move");
-            Check(log.Count == 1 && log[0] == "MOVE 30.0" && (bool)Get(f, "moveAckPending") && !f.MoveEnabled, "MOVE sends once and waits for MOVE_ACCEPTED before another move");
+            Check(log.Count == 1 && log[0] == "MOVE 30.00" && (bool)Get(f, "moveAckPending") && !f.MoveEnabled, "MOVE sends once and waits for MOVE_ACCEPTED before another move");
             Feed(f, "A,OK,MOVE_ACCEPTED");
             Check(!(bool)Get(f, "moveAckPending") && Str(f, "feedbackText").Contains("目标已接受"), "MOVE_ACCEPTED clears wait");
             log.Clear(); Render(f); Click(f, "move");
@@ -910,7 +1042,7 @@ internal static class CanvasTests
             Check((bool)Get(f, "staleStopSent") && log.Contains("STOP") && Str(f, "feedbackText").Contains("超过 1.2 秒") && !f.MoveEnabled, "stale telemetry sends STOP and blocks motion");
             Feed(f, IdleFrame());
             Check(!(bool)Get(f, "staleStopSent") && f.MoveEnabled, "fresh telemetry restores motion permission");
-            Feed(f, Frame(2000, 284, 350, "IDLE", "OK", "OVERCURRENT", 238, 3, 500, 90, 5, 660, 0, 6, 0, 249, 30, 75, 0, 80));
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Check(!f.MoveEnabled && (bool)Get(f, "clearFaultDanger"), "fault frame blocks motion and highlights 清除故障");
             Render(f); log.Clear(); Click(f, "clearFault");
             Check(log.Count == 2 && log[0] == "STOP" && log[1] == "CLEAR_FAULT" && (bool)Get(f, "clearFaultPending"), "clearing fault sends STOP + CLEAR_FAULT and waits for ack");

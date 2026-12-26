@@ -30,9 +30,12 @@ namespace StrokeController
         private readonly List<HitZone> regions = new List<HitZone>();
         private readonly List<string> focusOrder = new List<string>();
         private string hoverId = "", pressedId = "";
+        private string previousHoverId = "";
+        private int hoverStarted;
+        private float hoverFrom, previousHoverFrom;
         private bool jogHeld;
         private string dragKind = "";
-                private PointF mouseLogical = new PointF(-1, -1);
+        private PointF mouseLogical = new PointF(-1, -1);
         private RectangleF regionClip;
         private bool clipRegions;
         private float hostPadPixels = 8f, hostScale = 1f;
@@ -75,7 +78,7 @@ namespace StrokeController
             MouseDown += OnCanvasMouseDown;
             MouseUp += OnCanvasMouseUp;
             MouseWheel += OnCanvasMouseWheel;
-            MouseLeave += delegate { hoverId = ""; RequestFrame(); };
+            MouseLeave += delegate { SetHover(""); };
             MouseCaptureChanged += delegate { if (!Capture && jogHeld) { jogHeld = false; StopJog(); pressedId = ""; RequestFrame(); } };
             KeyDown += OnCanvasKeyDown;
             KeyPress += OnCanvasKeyPress;
@@ -140,18 +143,43 @@ namespace StrokeController
             return false;
         }
 
+        // Reuse the frame timer and always request the final frame of a transition.
+        private float TransitionProgress(int started, int durationMs)
+        {
+            uint elapsed = unchecked((uint)(Environment.TickCount - started));
+            if (!motionEnabled || elapsed >= durationMs) return 1f;
+            RequestFrame();
+            float remaining = 1f - (float)elapsed / durationMs;
+            return 1f - remaining * remaining;
+        }
+        private float HoverAmount(string id)
+        {
+            if (!motionEnabled || id == "") return 0f;
+            if (id == hoverId) return hoverFrom + (1f - hoverFrom) * TransitionProgress(hoverStarted, 150);
+            if (id == previousHoverId) return previousHoverFrom * (1f - TransitionProgress(hoverStarted, 150));
+            return 0f;
+        }
+        private void SetHover(string next)
+        {
+            if (next == hoverId) return;
+            float outgoing = HoverAmount(hoverId);
+            hoverFrom = HoverAmount(next);
+            previousHoverId = hoverId; previousHoverFrom = outgoing;
+            hoverId = next; hoverStarted = Environment.TickCount;
+            RequestFrame();
+        }
         private void OnCanvasMouseMove(object sender, MouseEventArgs e)
         {
             PointF p = ToLogical(e.Location); mouseLogical = p;
             if (dragKind == "gauge") { UpdateGaugeFromLogical(p.X); return; }
             if (dragKind == "tableScroll") { UpdateTableScrollDrag(p.Y); return; }
-            HitZone hit = popupOpen ? HitRegion(p) : HitRegion(p);
+            HitZone hit = HitRegion(p);
             string next = hit != null ? hit.Id : "";
             if (popupOpen && (hit == null || !hit.Id.StartsWith("popup", StringComparison.Ordinal))) next = "";
             bool hand = hit != null && (hit.OnClick != null || hit.OnDown != null);
             if (!hand && gaugeInteractive && gaugeHitRect.Contains(p) && gaugeValid && gaugeHasSpan) hand = true;
             Cursor = hand ? Cursors.Hand : Cursors.Default;
-            if (next != hoverId) { hoverId = next; RequestFrame(); }
+            SetHover(next);
         }
         private void OnCanvasMouseDown(object sender, MouseEventArgs e)
         {
@@ -241,10 +269,15 @@ namespace StrokeController
             if (!gaugeInteractive || !gaugeHasSpan || confirmationActive || device == null) return;
             float w = Math.Max(1f, gaugeTrackRect.Width);
             float frac = Math.Max(0f, Math.Min(1f, (lx - gaugeTrackRect.X) / w));
-            decimal span = device.Span / 10m;
-            decimal value = Math.Round((decimal)frac * span, 1, MidpointRounding.AwayFromZero);
+            // Include the nearest physical pixel of each landmark at fractional DPI.
+            float halfPixel = 0.51f / Math.Max(0.01f, hostScale);
+            if (lx <= gaugeTrackRect.Left + halfPixel) frac = 0f;
+            else if (lx >= gaugeTrackRect.Right - halfPixel) frac = 1f;
+            else if (Math.Abs(lx - gaugeTrackRect.Left - w / 2f) <= halfPixel) frac = 0.5f;
+            decimal span = Distance.Mm(device.Span);
+            decimal value = Math.Round((decimal)frac * span, 3, MidpointRounding.AwayFromZero);
             if (value < 0m) value = 0m; if (value > span) value = span;
-            targetBox.Text = Mm(value);
+            targetBox.Text = Distance.Exact(value);
             selectAll = false; caretPos = targetBox.Text.Length; lastEditTick = DateTime.UtcNow;
             UpdateControls(); RequestFrame();
         }
@@ -323,15 +356,16 @@ namespace StrokeController
                 string paste = "";
                 try { paste = Clipboard.GetText() ?? ""; } catch { }
                 paste = paste.Replace("\r", "").Replace("\n", "");
-                if (activeField != "tableCell")
-                {
-                    for (int i = 0; i < paste.Length; i++) if (!AllowedFieldChar(activeField, paste[i], current.Text)) { paste = paste.Substring(0, i); break; }
-                }
-                if (paste.Length == 0) { e.Handled = true; e.SuppressKeyPress = true; return; }
                 string baseText = selectAll ? "" : current.Text;
                 int baseCaret = selectAll ? 0 : Math.Min(caretPos, baseText.Length);
-                int room = Math.Max(0, current.MaxLength - baseText.Length);
-                if (paste.Length > room) paste = paste.Substring(0, room);
+                string check = baseText;
+                e.Handled = true; e.SuppressKeyPress = true;
+                if (paste.Length == 0 || paste.Length + baseText.Length > current.MaxLength) return;
+                foreach (char ch in paste)
+                {
+                    if (!AllowedFieldChar(activeField, ch, check)) return;
+                    check += ch;
+                }
                 current.Text = baseText.Insert(baseCaret, paste); caretPos = baseCaret + paste.Length; selectAll = false; lastEditTick = DateTime.UtcNow;
                 if (activeField != "tableCell") UpdateControls();
                 e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
@@ -417,10 +451,15 @@ namespace StrokeController
             else if (code == -4) { SetDemo(true); }
             RequestFrame();
         }
-        private void ClickPreset(decimal value)
+        private decimal PresetPosition(int index)
         {
-            if (confirmationActive) return;
-            targetBox.Text = value.ToString("0.0", CultureInfo.InvariantCulture);
+            // Round half a micrometre upwards for odd spans, exactly as for gauge drags.
+            return Distance.Mm(index == 0 ? 0 : index == 1 ? (device.Span + 1) / 2 : device.Span);
+        }
+        private void ClickPreset(int index)
+        {
+            if (!Fresh || confirmationActive) return;
+            targetBox.Text = Distance.Exact(PresetPosition(index));
             BeginField("target", targetBox.Text, true);
             UpdateControls(); RequestFrame();
         }
@@ -429,6 +468,7 @@ namespace StrokeController
         internal Bitmap RenderSceneBitmap(int width, int height, bool maximized)
         {
             Bitmap bmp = new Bitmap(Math.Max(1, width), Math.Max(1, height), PixelFormat.Format32bppPArgb);
+            bmp.SetResolution(96f, 96f);
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 SetGraphicsQuality(g);

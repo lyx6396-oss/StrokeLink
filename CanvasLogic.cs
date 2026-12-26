@@ -26,7 +26,7 @@ namespace StrokeController
     internal sealed partial class MainForm : Form
     {
         private const int DemoCalibrationCapacity = (1024 - 28) / 4;
-        private readonly InputField targetBox = new InputField("target", "0.0", "mm", 8);
+        private readonly InputField targetBox = new InputField("target", "0.00", "mm", 8);
         private readonly InputField spanBox = new InputField("span", "50", "mm", 8);
         private readonly InputField speedBox = new InputField("speed", "90", "%", 5);
         private readonly InputField nearDistanceBox = new InputField("nearDistance", "3", "mm", 8);
@@ -35,10 +35,11 @@ namespace StrokeController
         private readonly InputField limitBox = new InputField("limit", "660", "mA", 6);
         private readonly InputField startupDelayBox = new InputField("startupDelay", "0", "ms", 6);
         private readonly InputField overCurrentConfirmBox = new InputField("overCurrentConfirm", "80", "ms", 6);
-        private readonly InputField pointBox = new InputField("point", "10", "mm", 8);
-        private readonly InputField pointRawBox = new InputField("pointRaw", "2000", "", 6);
+        private readonly InputField pointBox = new InputField("point", "0.00", "mm", 8);
+        private readonly InputField pointRawBox = new InputField("pointRaw", "0", "", 6);
         private readonly InputField measurePositionBox = new InputField("measurePos", "", "mm", 8);
         private bool invertChecked;
+        private string suggestedPoint = "0.00", suggestedRaw = "0";
 
         private readonly Timer pollTimer = new Timer(), jogTimer = new Timer();
         private readonly StringBuilder receiveBuffer = new StringBuilder();
@@ -63,7 +64,6 @@ namespace StrokeController
         private string demoState = "IDLE";
         private DateTime demoSettleAt;
         internal Action<string> TestWrite = null;
-        internal Func<string, DialogResult> TestCalibrationConfirm = null;
         internal bool TestConnected;
 
         // Port selection (canvas popup replaces the native ComboBox).
@@ -86,7 +86,7 @@ namespace StrokeController
         internal Color linkColor = Color.Gray, linkPillFill = Color.Gray;
         internal string positionValueText = "—", targetStatText = "— mm", errorStatText = "— mm", rawStatText = "—", currentStatText = "— mA";
         internal string stateText = "未连接", feedbackQualityText = "", statusText = " ", calibrationText = "等待控制板标定表", savedText = "保存状态未知";
-        internal string percentText = "—", serialSummaryText = "串口未连接", trafficText = "", sessionBadgeText = "三端协议 V7";
+        internal string percentText = "—", serialSummaryText = "串口未连接", trafficText = "", sessionBadgeText = "三端协议 V8";
         internal string draftHintText = "等待控制板参数。", connectionHintText = "等待设备", endpointMinText = "等待板上标定", endpointMaxText = "等待板上标定";
         internal string moveText = "移动到目标位置", connectText = "连接实机", feedbackText = "", savedValueText = "保存状态未知";
         internal Color motionColor = Color.Gray, stateColor = Color.Gray, qualityColor = Color.Gray, statusColor = Color.Gray;
@@ -133,7 +133,7 @@ namespace StrokeController
         private bool Fresh { get { return Connected && device != null && !protocolMismatch && (DateTime.UtcNow - lastTelemetryAt).TotalMilliseconds < 1200; } }
         private bool Idle { get { return Fresh && device.State == "IDLE"; } }
         private bool Busy { get { return pending != null || commandQueue.Count > 0; } }
-        private bool SpanMatches { get { decimal span; return device != null && TryNumber(spanBox, 1m, 500m, 1, out span) && span == device.Span / 10m; } }
+        private bool SpanMatches { get { decimal span; return device != null && TryNumber(spanBox, 1m, 500m, 3, out span) && span == Distance.Mm(device.Span); } }
         private bool HasDraft
         {
             get
@@ -141,31 +141,30 @@ namespace StrokeController
                 if (device == null) return false;
                 decimal span, speed, tolerance, limit, nearDistance, nearPwm;
                 decimal startupDelay, overCurrentConfirm;
-                return !TryNumber(spanBox, 1m, 500m, 1, out span) ||
+                return !TryNumber(spanBox, 1m, 500m, 3, out span) ||
                        !TryNumber(speedBox, 25m, 100m, 0, out speed) ||
-                       !TryNumber(toleranceBox, 0m, 5m, 1, out tolerance) ||
+                       !TryNumber(toleranceBox, 0m, 5m, 3, out tolerance) ||
                        !TryNumber(limitBox, 0m, 1200m, 0, out limit) ||
-                       !TryNumber(nearDistanceBox, 0.1m, 10m, 1, out nearDistance) ||
+                       !TryNumber(nearDistanceBox, 0.001m, 10m, 3, out nearDistance) ||
                        !TryNumber(nearPwmBox, 25m, 100m, 0, out nearPwm) ||
                        !TryStartupDelay(startupDelayBox, out startupDelay) ||
                        !TryStartupDelay(overCurrentConfirmBox, out overCurrentConfirm) ||
-                       span != device.Span / 10m || speed != device.Speed ||
-                       tolerance != device.Tolerance / 10m || limit != device.Limit ||
-                       nearDistance != device.NearTargetTenth / 10m || nearPwm != device.NearTargetDuty ||
+                       span != Distance.Mm(device.Span) || speed != device.Speed ||
+                       tolerance != Distance.Mm(device.Tolerance) || limit != device.Limit ||
+                       nearDistance != Distance.Mm(device.NearTargetUm) || nearPwm != device.NearTargetDuty ||
                        startupDelay != device.StartupDelayMs ||
                        overCurrentConfirm != device.OverCurrentConfirmMs ||
                        invertChecked != (device.Invert == 1);
             }
         }
-        private static string Mm(decimal value) { return value.ToString("0.0", CultureInfo.InvariantCulture); }
+        private static string Mm(decimal value) { return Distance.Display(value); }
         private static bool TryNumber(InputField box, decimal minimum, decimal maximum, int decimals, out decimal value)
         {
             value = 0m;
             if (box == null || !Decimal.TryParse(box.Text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value) ||
                 value < minimum || value > maximum) return false;
-            decimal scale = 1m;
-            for (int i = 0; i < decimals; i++) scale *= 10m;
-            return value * scale == Decimal.Truncate(value * scale);
+            int dot = box.Text.IndexOf('.');
+            return dot < 0 || box.Text.Length - dot - 1 <= decimals;
         }
         private static bool TryStartupDelay(InputField box, out decimal value)
         {
@@ -252,6 +251,7 @@ namespace StrokeController
             CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false; needList = false;
             moveAckPending = false; clearFaultPending = false;
             receiveBuffer.Length = 0; discardLine = false;
+            pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
             points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); demoBoard.Clear(); listReceived = false; RenderPoints();
             sparkline.Clear(); gaugeValid = false; gaugeHasSpan = false; gaugeTarget = -1m; gaugePosition = 0m;
             editTableRow = editTableCol = -1;
@@ -270,21 +270,28 @@ namespace StrokeController
             bool noFault = ready && device.Fault == "NONE";
             bool sampleValid = ready && device.Raw >= 0 && device.Raw <= 4095 &&
                 device.Status != "ADC_ERROR" && device.Status != "SENSOR_INVALID";
-            decimal targetValueMm, spanValueMm, addPositionMm, addRawValue, nearDistanceValue, nearPwmValue, startupDelayValue, overCurrentConfirmValue;
-            bool targetValid = TryNumber(targetBox, 0m, device == null ? 500m : device.Span / 10m, 1, out targetValueMm);
+            decimal targetValueMm, spanValueMm, addPositionMm = 0m, addRawValue, nearDistanceValue, nearPwmValue, startupDelayValue, overCurrentConfirmValue;
+            bool targetValid = TryNumber(targetBox, 0m, device == null ? 500m : Distance.Mm(device.Span), 3, out targetValueMm);
             targetError = !targetValid;
-            bool spanValid = TryNumber(spanBox, 1m, 500m, 1, out spanValueMm);
+            bool spanValid = TryNumber(spanBox, 1m, 500m, 3, out spanValueMm);
             decimal speedValue, toleranceValue, limitValue;
             bool settingsValid = spanValid &&
                 TryNumber(speedBox, 25m, 100m, 0, out speedValue) &&
-                TryNumber(nearDistanceBox, 0.1m, 10m, 1, out nearDistanceValue) &&
+                TryNumber(nearDistanceBox, 0.001m, 10m, 3, out nearDistanceValue) &&
                 TryNumber(nearPwmBox, 25m, 100m, 0, out nearPwmValue) &&
-                TryNumber(toleranceBox, 0m, 5m, 1, out toleranceValue) &&
+                TryNumber(toleranceBox, 0m, 5m, 3, out toleranceValue) &&
                 TryNumber(limitBox, 0m, 1200m, 0, out limitValue) &&
                 TryStartupDelay(startupDelayBox, out startupDelayValue) &&
                 TryStartupDelay(overCurrentConfirmBox, out overCurrentConfirmValue);
+            // Follow the live sample until the user starts entering a manual pair.
+            if (sampleValid && activeField != "point" && activeField != "pointRaw" &&
+                pointBox.Text == suggestedPoint && pointRawBox.Text == suggestedRaw)
+            {
+                pointBox.Text = suggestedPoint = Distance.Exact(Distance.Mm(EstimatePositionUm(device.Raw)));
+                pointRawBox.Text = suggestedRaw = device.Raw.ToString(CultureInfo.InvariantCulture);
+            }
             bool addPointValid = device != null &&
-                TryNumber(pointBox, 0m, device.Span / 10m, 1, out addPositionMm) &&
+                TryNumber(pointBox, 0m, Distance.Mm(device.Span), 3, out addPositionMm) &&
                 TryNumber(pointRawBox, 0m, 4095m, 0, out addRawValue);
             portEnabled = !Connected || demo;
             refreshEnabled = !Connected;
@@ -300,21 +307,19 @@ namespace StrokeController
             moveText = moveAckPending ? "等待控制板确认…" :
                 ready && !device.PositionValid && device.Status == "SENSOR_INVALID" ? "位置反馈无效，无法定位" :
                 ready && device.State == "MOVE" ? "更新目标位置" : "移动到目标位置";
-            bool canCapture = idle && noFault && free && sampleValid && SpanMatches;
-            calMinEnabled = calMaxEnabled = canCapture && !confirmationActive;
-            bool canEditPointsNow = ready && idle && noFault && free && SpanMatches;
-            canEditPoints = canEditPointsNow && !confirmationActive;
-            int effectiveCount = 0;
-            if (device != null) effectiveCount = EffectivePoints().Count;
-            addPointEnabled = canEditPoints && addPointValid && device != null && effectiveCount < device.Capacity;
-            captureEnabled = canEditPoints && sampleValid &&
-                TryNumber(pointBox, 0m, device == null ? 0m : device.Span / 10m, 1, out addPositionMm);
+            canEditPoints = idle && noFault && free && SpanMatches && listReceived && !moveAckPending && !confirmationActive;
+            calMinEnabled = calMaxEnabled = canEditPoints && sampleValid;
+            int effectiveCount = points.Count - calSoftDeleted.Count;
+            addPointEnabled = canEditPoints && addPointValid &&
+                (effectiveCount < device.Capacity || PointForUpdate(Distance.Um(addPositionMm)) != null);
+            captureEnabled = canEditPoints && sampleValid;
             clearCalEnabled = canEditPoints && points.Count > 0 && calSoftDeleted.Count < points.Count;
             saveCalEnabled = canEditPoints;
             applyEnabled = idle && free;
             applyEmphasized = HasDraft && settingsValid;
             settingsSaveEmphasized = device != null && device.Dirty == 1 && !HasDraft;
-            saveEnabled = settingsSaveEnabled = idle && free && !HasDraft;
+            saveEnabled = idle && free && !HasDraft;
+            settingsSaveEnabled = idle && free && settingsValid && !HasCalibrationChanges && (HasDraft || device.Dirty == 1);
             clearFaultEnabled = Connected && !clearFaultPending;
             clearFaultDanger = Connected && device != null && device.Fault != "NONE";
             settingsFieldsEnabled = !Busy && (!Connected || idle);
@@ -328,7 +333,7 @@ namespace StrokeController
                 positionValueText = "—"; targetStatText = "— mm"; errorStatText = "— mm"; rawStatText = "—"; currentStatText = "— mA";
                 stateText = protocolMismatch ? "固件不匹配" : Connected ? "等待数据" : "未连接";
                 feedbackQualityText = "";
-                statusText = protocolMismatch ? "需要三端 V7 固件。" : " ";
+                statusText = protocolMismatch ? "需要三端 V8 固件。" : " ";
                 calibrationText = "等待控制板标定表"; savedText = "保存状态未知"; savedValueText = "保存状态未知";
                 gaugeValid = false; gaugeHasSpan = false; gaugeTarget = -1m;
             }
@@ -338,7 +343,7 @@ namespace StrokeController
                 bool calDirty = HasCalibrationChanges;
                 savedValueText = calDirty ? "● 有未保存更改" : "已保存";
                 savedColor = calDirty ? theme.Warning : theme.Muted;
-                int shownCount = (listReceived || calDirty) ? points.Count : device.Count;
+                int shownCount = (listReceived || calDirty) ? effectiveCount : device.Count;
                 calibrationText = shownCount + " / " + device.Capacity;
             }
             else
@@ -363,28 +368,27 @@ namespace StrokeController
             statusColor = !ready || motionColor == theme.Success ? theme.Muted : motionColor;
             savedColor = ready && device.Dirty == 1 ? theme.Warning : theme.Muted;
             gaugeHasSpan = ready;
-            decimal typed; bool typedValid = TryNumber(targetBox, 0m, device == null ? 500m : device.Span / 10m, 1, out typed);
-            decimal boardTarget = device == null || device.Target < 0 ? -1m : device.Target / 10m;
+            decimal typed; bool typedValid = TryNumber(targetBox, 0m, device == null ? 500m : Distance.Mm(device.Span), 3, out typed);
+            decimal boardTarget = device == null || device.Target < 0 ? -1m : Distance.Mm(device.Target);
             bool active = device != null && (device.State == "MOVE" || device.State == "SETTLE");
             gaugeTarget = active && boardTarget >= 0 ? boardTarget : typedValid ? typed : boardTarget;
             percentText = gaugeValid && ready ? (gaugePosition / Math.Max(1m, gaugeSpan) * 100m).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "—";
             bool noSerial = demo || TestConnected || !(Connected && serial != null);
-            serialSummaryText = demo || TestConnected ? "未连接 · 115200 8N1" : Connected && serial != null ? serial.PortName + " · 115200 8N1" : "串口未连接";
+            serialSummaryText = demo || TestConnected ? "串口未连接" : Connected && serial != null ? serial.PortName + " · 115200 8N1" : "串口未连接";
             trafficText = noSerial ? "" : "RX " + rxFrames + "  TX " + txFrames;
-            sessionBadgeText = ready ? "V7 · " + lastTelemetryAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) : Connected ? "等待有效遥测" : "三端协议 V7";
+            sessionBadgeText = ready ? "V8 · " + lastTelemetryAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) : Connected ? "等待有效遥测" : "三端协议 V8";
             bool hasDraft = HasDraft, dirty = device != null && device.Dirty == 1;
-            draftHintText = hasDraft ? "界面有未应用的修改；点“应用（临时生效）”下发。" :
+            draftHintText = HasCalibrationChanges ? "标定表还有草稿。请先保存或撤销标定修改，再保存参数。" :
+                hasDraft ? "有未应用的修改，可临时试用或直接保存。" :
                 dirty ? "已应用到控制板内存，尚未写入 Flash；点“保存到控制板”。" :
                 device != null ? "参数与 Flash 一致。" : "等待控制板参数。";
             draftHintColor = hasDraft || dirty ? theme.Warning : theme.Muted;
             feedbackColor = feedbackError ? theme.DangerText : theme.Muted;
-            int ends = ready ? (device.Mask & 1) + ((device.Mask >> 1) & 1) : 0;
-            connectionHintText = ready ? "已采集 " + ends + " / 2" : "等待设备";
-            CalibrationPoint first = ready && points.Count > 0 ? points[0] : null, last = ready && points.Count > 0 ? points[points.Count - 1] : null;
-            endpointMinText = first != null && first.Position == 0 && (device.Mask & 1) != 0 ? "0.0 mm · " + first.Raw + " ADC" :
-                ready ? (device.Mask & 1) != 0 ? "已采集 · 等待读取 ADC" : "尚未采集" : "等待板上标定";
-            endpointMaxText = last != null && last.Position == device.Span && (device.Mask & 2) != 0 ? Mm(device.Span / 10m) + " mm · " + last.Raw + " ADC" :
-                ready ? (device.Mask & 2) != 0 ? "已采集 · 等待读取 ADC" : Mm(device.Span / 10m) + " mm · 尚未采集" : "等待板上标定";
+            CalibrationPoint first = ready ? PointAt(0) : null, last = ready ? PointAt(device.Span) : null;
+            int ends = (first == null ? 0 : 1) + (last == null ? 0 : 1);
+            connectionHintText = !ready ? "等待设备" : !listReceived ? "正在读取标定表" : "已采集 " + ends + " / 2";
+            endpointMinText = !ready ? "等待板上标定" : "0.00 mm · " + (first == null ? "未采集" : "ADC " + first.Raw);
+            endpointMaxText = !ready ? "等待板上标定" : Mm(Distance.Mm(device.Span)) + " mm · " + (last == null ? "未采集" : "ADC " + last.Raw);
             RefreshWireView(false);
             if (confirmationActive)
             {
@@ -408,149 +412,154 @@ namespace StrokeController
         private void StartCommands(string title, params PendingCommand[] commands)
         {
             if (!Idle || Busy) { Feedback("请先停止推杆，并等待当前请求完成。", true); return; }
-            operation = title; listReceived = false; foreach (PendingCommand c in commands) commandQueue.Enqueue(c); SendNext();
+            operation = title; foreach (PendingCommand c in commands) commandQueue.Enqueue(c); SendNext();
         }
         private void SendNext()
         {
             if (commandQueue.Count == 0)
             {
                 pending = null; Feedback(operation + "完成。" + (operation == "应用设置" ? "需要保存到控制板才能掉电保留。" : ""), false);
-                if (operation == "应用设置") syncedSettings = false; UpdateControls(); return;
+                if (operation == "应用设置" || operation == "应用并保存设置") syncedSettings = false;
+                UpdateControls(); return;
             }
             pending = commandQueue.Dequeue(); pendingAt = DateTime.UtcNow;
             if (pending.Text == "CAL_LIST") listReceived = false;
             Feedback(operation + "：等待控制板确认…", false); WriteCommand(pending.Text, true); UpdateControls();
         }
         private void CancelCommands() { pending = null; commandQueue.Clear(); operation = null; }
+        private static int CompareCalibrationPoints(CalibrationPoint a, CalibrationPoint b) { return a.Position.CompareTo(b.Position); }
+
+        private CalibrationPoint PointAt(int position)
+        {
+            return points.Find(delegate(CalibrationPoint p) { return p.Position == position && !calSoftDeleted.Contains(p); });
+        }
+        private CalibrationPoint PointForUpdate(int position)
+        {
+            // Retyping the displayed hundredths should retain the existing hidden micrometres.
+            // The 500 um spacing rule makes a displayed position unique.
+            if (position % 10 != 0) return PointAt(position);
+            return points.Find(delegate(CalibrationPoint p)
+            {
+                return (p.Position + 5) / 10 == position / 10 && !calSoftDeleted.Contains(p);
+            });
+        }
+        private bool HaveEndpoints
+        {
+            get { return device != null && PointAt(0) != null && PointAt(device.Span) != null; }
+        }
+        // Use the two effective endpoints, including unsaved captures. The ADC may decrease with travel.
+        private int EstimatePositionUm(int raw)
+        {
+            if (device == null) return 0;
+            CalibrationPoint first = PointAt(0), last = PointAt(device.Span);
+            if (first == null || last == null || first.Raw == last.Raw) return 0;
+            decimal position = (decimal)(raw - first.Raw) * device.Span / (last.Raw - first.Raw);
+            return (int)Math.Round(Math.Max(0m, Math.Min(device.Span, position)), MidpointRounding.AwayFromZero);
+        }
         private void CapturePoint(string command)
         {
-            if (!Idle || Busy || !SpanMatches || device == null || device.Fault != "NONE") return;
+            if (!canEditPoints || !Idle || Busy || !SpanMatches || device.Fault != "NONE") return;
             if (device.Raw < 0 || device.Raw > 4095 || device.Status == "ADC_ERROR" || device.Status == "SENSOR_INVALID")
-            { Feedback("ADC 采样尚无效，无法采集端点。", true); return; }
+            { Feedback("ADC 采样无效，无法采集端点。", true); return; }
             bool minimum = command != "CAL_MAX";
             int position = minimum ? 0 : device.Span;
-            int raw = device.Raw;
-            CalibrationPoint existing = points.Find(delegate(CalibrationPoint p) { return p.Position == position; });
-            bool isNew = existing == null;
-            bool wasDeleted = existing != null && calSoftDeleted.Contains(existing);
-            int oldRaw = existing == null ? 0 : existing.Raw;
-            if (isNew)
+            StagePoint(position, device.Raw, PointAt(position), minimum ? "已采集缩回端" : "已采集伸出端");
+        }
+        private void AddCalibrationPointFromEditor()
+        {
+            if (!canEditPoints || !Idle || Busy || !SpanMatches || device.Fault != "NONE") return;
+            decimal positionValue, rawValue;
+            if (!TryNumber(pointBox, 0m, Distance.Mm(device.Span), 3, out positionValue))
+            { ShowInputNotice(pointBox, "位置须在行程范围内，最多 3 位小数。"); return; }
+            if (!TryNumber(pointRawBox, 0m, 4095m, 0, out rawValue))
+            { ShowInputNotice(pointRawBox, "ADC 须为 0 到 4095 的整数。"); return; }
+            RequestPoint(Distance.Um(positionValue), (int)rawValue);
+        }
+        // Both manual entry and measured samples come through this confirmation.
+        private void RequestPoint(int position, int raw)
+        {
+            if (!Idle || Busy || !SpanMatches || device.Fault != "NONE" || confirmationActive) return;
+            CalibrationPoint existing = PointForUpdate(position);
+            if (existing == null)
             {
-                existing = new CalibrationPoint(position, raw);
-                points.Add(existing);
+                StagePoint(position, raw, null, "已添加标定点");
+                return;
             }
-            else
+            position = existing.Position;
+            int originalRaw = existing.Raw;
+            int originalSpan = device.Span;
+            string message = Mm(Distance.Mm(position)) + " mm 已有标定点。将 ADC 从 " + originalRaw +
+                " 更新为 " + raw + "？\n\n确认后只更新本地草稿，保存后才写入控制板。";
+            AskInDrawer("更新标定点？", message, "确认更新", false, delegate(DialogResult answer)
             {
-                existing.Raw = raw;
-                calSoftDeleted.Remove(existing);
-            }
+                if (answer != DialogResult.OK) { Feedback("已取消更新，原标定点未改变。", false); return; }
+                if (device == null || device.Span != originalSpan || existing.Raw != originalRaw || PointAt(position) != existing)
+                { Feedback("标定表已变化，请重新选择标定点。", true); return; }
+                StagePoint(position, raw, existing, "已更新标定点");
+            });
+        }
+        private void StagePoint(int position, int raw, CalibrationPoint existing, string success)
+        {
+            if (!Idle || Busy || !SpanMatches || device.Fault != "NONE" || !listReceived || confirmationActive) return;
+            if (existing == null && points.Count - calSoftDeleted.Count >= device.Capacity)
+            { Feedback("标定表已满，请先删除一个点。", true); return; }
+            // Reuse a deleted row at the same position to keep its original baseline and undo action.
+            CalibrationPoint point = existing ?? points.Find(delegate(CalibrationPoint p) { return p.Position == position; });
+            bool added = point == null;
+            if (added) { point = new CalibrationPoint(position, raw); points.Add(point); }
+            int oldRaw = point.Raw;
+            bool wasDeleted = calSoftDeleted.Remove(point);
+            point.Raw = raw;
             if (!ValidateEffectiveCalibration())
             {
-                if (isNew) points.Remove(existing);
-                else
-                {
-                    existing.Raw = oldRaw;
-                    if (wasDeleted) calSoftDeleted.Add(existing);
-                }
-                Feedback("端点 ADC 与当前标定顺序冲突，采集已撤销。", true);
+                if (added) points.Remove(point);
+                else { point.Raw = oldRaw; if (wasDeleted) calSoftDeleted.Add(point); }
+                Feedback("请检查标定顺序。相邻位置至少相隔 0.50 mm，ADC 差至少 8 码，两端至少相差 100 码。", true);
                 UpdateControls(); RequestFrame(); return;
             }
             points.Sort(CompareCalibrationPoints);
-            selectedPoint = points.IndexOf(existing);
+            selectedPoint = points.IndexOf(point);
+            calFirstRow = Math.Max(0, Math.Min(selectedPoint, Math.Max(calFirstRow, selectedPoint - calVisibleRows + 1)));
             CancelTableEdit();
-            Feedback((minimum ? "已采集缩回端" : "已采集伸出端") + "；点击“保存到控制板”写入控制板。", false);
-            UpdateControls(); RequestFrame();
-        }
-        private static int CompareCalibrationPoints(CalibrationPoint a, CalibrationPoint b) { return a.Position.CompareTo(b.Position); }
-
-        private void AddCalibrationPointFromEditor()
-        {
-            if (!Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return;
-            decimal positionValue, rawValue;
-            if (!TryNumber(pointBox, 0m, device.Span / 10m, 1, out positionValue) ||
-                !TryNumber(pointRawBox, 0m, 4095m, 0, out rawValue))
-            { Feedback("检查新增点数值", true); return; }
-            int position = (int)(positionValue * 10m);
-            int raw = (int)rawValue;
-            if (EffectivePoints().Exists(delegate(CalibrationPoint p) { return p.Position == position; }))
-            { Feedback("该位置已有标定点", true); return; }
-            if (EffectivePoints().Count >= device.Capacity)
-            { Feedback("标定表已满", true); return; }
-            CalibrationPoint added = new CalibrationPoint(position, raw);
-            points.Add(added);
-            if (!ValidateEffectiveCalibration())
-            {
-                points.Remove(added);
-                Feedback("标定点顺序或间距无效", true);
-                return;
-            }
-            points.Sort(CompareCalibrationPoints);
-            selectedPoint = points.IndexOf(added);
-            CancelTableEdit();
-            Feedback("已添加标定点；点击“保存到控制板”写入控制板。", false);
-            UpdateControls(); RequestFrame();
-        }
-        private void StageMeasuredPoint(int position, int raw)
-        {
-            if (device == null) return;
-            if (EffectivePoints().Exists(delegate(CalibrationPoint p) { return p.Position == position; }))
-            { Feedback("该位置已有标定点", true); UpdateControls(); RequestFrame(); return; }
-            if (EffectivePoints().Count >= device.Capacity)
-            { Feedback("标定表已满", true); UpdateControls(); RequestFrame(); return; }
-            CalibrationPoint added = new CalibrationPoint(position, raw);
-            points.Add(added);
-            if (!ValidateEffectiveCalibration())
-            {
-                points.Remove(added);
-                Feedback("标定点顺序或间距无效", true); UpdateControls(); RequestFrame(); return;
-            }
-            points.Sort(CompareCalibrationPoints);
-            selectedPoint = points.IndexOf(added);
-            CancelTableEdit();
-            Feedback("已添加测量点；点击“保存到控制板”写入控制板。", false);
+            Feedback(HasCalibrationChanges ? success + "，保存后写入控制板。" : "标定点与板上数据一致。", false);
             UpdateControls(); RequestFrame();
         }
         private void MeasureCalibrationPoint()
         {
-            if (!Idle || Busy || !SpanMatches || device == null || device.Fault != "NONE") return;
-            decimal position;
-            if (!TryNumber(pointBox, 0m, device.Span / 10m, 1, out position))
-            {
-                ShowInputNotice(pointBox, "位置须在 0.0 mm 与总行程之间。");
-                return;
-            }
-            StartCommands("测量点位 ADC", new PendingCommand("CAL_MEASURE " + Mm(position), "CAL_MEASURED"));
+            if (!captureEnabled || !Idle || Busy || !SpanMatches || device.Fault != "NONE") return;
+            // The command only tags the sample. Recompute from the returned average before confirmation.
+            string estimate = Distance.Exact(Distance.Mm(EstimatePositionUm(device.Raw)));
+            StartCommands("测量点位 ADC", new PendingCommand("CAL_MEASURE " + estimate, "CAL_MEASURED"));
         }
         internal void BeginCalibrationEdit(int row, int col)
         {
             if (row < 0 || row >= points.Count || (col != 0 && col != 1)) return;
             if (!canEditPoints || calSoftDeleted.Contains(points[row])) return;
             editTableRow = row; editTableCol = col;
-            string text = col == 0 ? Mm(points[row].Position / 10m) : points[row].Raw.ToString(CultureInfo.InvariantCulture);
-            BeginField("tableCell", text, true);
+            string text = col == 0 ? Distance.Exact(Distance.Mm(points[row].Position)) : points[row].Raw.ToString(CultureInfo.InvariantCulture);
             if (col == 0) activeInput = new InputField("tableCell", text, "", 8);
             else activeInput = new InputField("tableCell", text, "", 6);
-            activeField = "tableCell"; selectAll = true;
+            activeField = "tableCell"; selectAll = true; caretPos = text.Length; lastEditTick = DateTime.UtcNow;
             RequestFrame();
         }
         internal void CommitCalibrationEdit()
         {
             if (editTableRow < 0 || editTableRow >= points.Count) { CancelTableEdit(); return; }
             int row = editTableRow, col = editTableCol;
-            string text = activeField == "tableCell" ? activeInput.Text.Trim() : "";
+            InputField edited = activeField == "tableCell" ? activeInput : null;
+            string text = edited == null ? "" : edited.Text.Trim();
             CancelTableEdit();
             if (!Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return;
             CalibrationPoint point = points[row];
             if (calSoftDeleted.Contains(point)) { UpdateControls(); RequestFrame(); return; }
             int oldPosition = point.Position, oldRaw = point.Raw;
-            decimal oldPositionMm = oldPosition / 10m;
+            decimal oldPositionMm = Distance.Mm(oldPosition);
             decimal newPosition = oldPositionMm;
             int raw = oldRaw;
             if (col == 0)
             {
-                if (!Decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out newPosition) ||
-                    newPosition < 0m || newPosition > device.Span / 10m || newPosition * 10m != Decimal.Truncate(newPosition * 10m))
-                { Feedback("位置须为0.0到行程上限", true); RenderPoints(); UpdateControls(); RequestFrame(); return; }
+                if (!TryNumber(edited, 0m, Distance.Mm(device.Span), 3, out newPosition))
+                { Feedback("位置须为 0.00 mm 到行程上限，最多 3 位小数", true); RenderPoints(); UpdateControls(); RequestFrame(); return; }
             }
             else
             {
@@ -558,7 +567,7 @@ namespace StrokeController
                 { Feedback("ADC须为0到4095", true); RenderPoints(); UpdateControls(); RequestFrame(); return; }
             }
             if (newPosition == oldPositionMm && raw == oldRaw) { UpdateControls(); RequestFrame(); return; }
-            point.Position = (int)(newPosition * 10m); point.Raw = raw;
+            point.Position = Distance.Um(newPosition); point.Raw = raw;
             points.Sort(CompareCalibrationPoints);
             if (!ValidateEffectiveCalibration())
             {
@@ -573,7 +582,7 @@ namespace StrokeController
         internal void CancelTableEdit()
         {
             editTableRow = editTableCol = -1;
-            if (activeField == "tableCell") { activeField = null; selectAll = false; }
+            if (activeField == "tableCell") { activeField = null; activeInput = null; selectAll = false; }
         }
         internal void SoftDeleteCalibrationPoint(int row)
         {
@@ -591,6 +600,11 @@ namespace StrokeController
             if (!canEditPoints || row < 0 || row >= points.Count) return;
             CalibrationPoint point = points[row];
             if (!calSoftDeleted.Remove(point)) return;
+            if (!ValidateEffectiveCalibration())
+            {
+                calSoftDeleted.Add(point);
+                Feedback("无法撤销删除，请先检查标定间距或表容量。", true); RequestFrame(); return;
+            }
             selectedPoint = row;
             Feedback("已撤销删除，该点将在保存时按当前值保留。", false);
             UpdateControls(); RequestFrame();
@@ -718,25 +732,32 @@ namespace StrokeController
             List<PendingCommand> commands = new List<PendingCommand>();
             commands.Add(new PendingCommand("CAL_CLEAR", "CAL_CLEARED"));
             foreach (CalibrationPoint p in effective)
-                commands.Add(new PendingCommand("CAL_SET " + Mm(p.Position / 10m) + " " + p.Raw.ToString(CultureInfo.InvariantCulture), "CAL_SET"));
+                commands.Add(new PendingCommand("CAL_SET " + Distance.Exact(Distance.Mm(p.Position)) + " " + p.Raw.ToString(CultureInfo.InvariantCulture), "CAL_SET"));
             commands.Add(new PendingCommand("SAVE", "SAVED"));
             commands.Add(new PendingCommand("CAL_LIST", "CAL_LIST"));
             StartCommands("保存标定到控制板", commands.ToArray());
         }
-        private void ApplySettings()
+        private void ApplySettings() { SendSettings(false); }
+        private void SaveSettings()
+        {
+            if (!settingsSaveEnabled || HasCalibrationChanges) return;
+            if (HasDraft) SendSettings(true);
+            else StartCommands("保存到 Flash", new PendingCommand("SAVE", "SAVED"));
+        }
+        private void SendSettings(bool persist)
         {
             if (!Idle || Busy) return;
             decimal span, speed, tolerance, limit, nearDistance, nearPwm;
-            if (!TryNumber(spanBox, 1m, 500m, 1, out span))
-            { ShowInputNotice(spanBox, "总行程范围为 1.0–500.0 mm。"); return; }
+            if (!TryNumber(spanBox, 1m, 500m, 3, out span))
+            { ShowInputNotice(spanBox, "总行程范围为 1.00–500.00 mm，最多 3 位小数。"); return; }
             if (!TryNumber(speedBox, 25m, 100m, 0, out speed))
             { ShowInputNotice(speedBox, "运行 PWM 范围为 25–100%。"); return; }
-            if (!TryNumber(nearDistanceBox, 0.1m, 10m, 1, out nearDistance))
-            { ShowInputNotice(nearDistanceBox, "接近距离范围为 0.1–10.0 mm。"); return; }
+            if (!TryNumber(nearDistanceBox, 0.001m, 10m, 3, out nearDistance))
+            { ShowInputNotice(nearDistanceBox, "接近距离须大于 0 且不超过 10.00 mm，最多 3 位小数。"); return; }
             if (!TryNumber(nearPwmBox, 25m, 100m, 0, out nearPwm))
             { ShowInputNotice(nearPwmBox, "接近 PWM 范围为 25–100%。"); return; }
-            if (!TryNumber(toleranceBox, 0m, 5m, 1, out tolerance))
-            { ShowInputNotice(toleranceBox, "到位容差范围为 0.0–5.0 mm，精度为 0.1 mm；不能输入 0.01 mm。"); return; }
+            if (!TryNumber(toleranceBox, 0m, 5m, 3, out tolerance))
+            { ShowInputNotice(toleranceBox, "到位容差范围为 0.00–5.00 mm，最多 3 位小数。"); return; }
             if (!TryNumber(limitBox, 0m, 1200m, 0, out limit))
             { ShowInputNotice(limitBox, "电流保护阈值范围为 0–1200 mA。"); return; }
             decimal startupDelay;
@@ -746,7 +767,7 @@ namespace StrokeController
             if (!TryStartupDelay(overCurrentConfirmBox, out overCurrentConfirm))
             { ShowInputNotice(overCurrentConfirmBox, "过流确认时间范围为 0–2550 ms，按 10 ms 步进；0 表示首个过流采样即触发。"); return; }
             StringBuilder zeroWarnings = new StringBuilder();
-            if (tolerance == 0m) zeroWarnings.Append("容差为 0.0 mm 时，位置必须精确到目标值才会判定到位。");
+            if (tolerance == 0m) zeroWarnings.Append("容差为 0.00 mm 时，位置必须精确到目标值才会判定到位。");
             if (limit == 0m)
             {
                 if (zeroWarnings.Length > 0) zeroWarnings.Append(" ");
@@ -758,24 +779,33 @@ namespace StrokeController
                 Feedback("设置没有变化。", false);
                 return;
             }
-            PendingCommand[] changes = { new PendingCommand("SET SPAN " + Mm(span), "SPAN_SET|SPAN_SET_CAL_CLEARED"),
-                new PendingCommand("SET SPEED " + speed.ToString("0", CultureInfo.InvariantCulture), "SPEED_SET"),
-                new PendingCommand("SET APPROACH " + Mm(nearDistance) + " " + nearPwm.ToString("0", CultureInfo.InvariantCulture), "APPROACH_SET"),
-                new PendingCommand("SET TOL " + Mm(tolerance), "TOL_SET"),
-                new PendingCommand("SET LIMIT " + limit.ToString("0", CultureInfo.InvariantCulture), "LIMIT_SET"),
-                new PendingCommand("SET STARTUP_DELAY " + startupDelay.ToString("0", CultureInfo.InvariantCulture), "STARTUP_DELAY_SET"),
-                new PendingCommand("SET OVERCURRENT_CONFIRM " + overCurrentConfirm.ToString("0", CultureInfo.InvariantCulture), "OVERCURRENT_CONFIRM_SET"),
-                new PendingCommand("SET INVERT " + (invertChecked ? "1" : "0"), "INVERT_SET"), new PendingCommand("CAL_LIST", "CAL_LIST") };
-            if (TestWrite == null && !demo && device != null && span != device.Span / 10m)
+            // Only touch changed parameters. Reloading an unchanged calibration table would erase local edits.
+            bool newSpan = Distance.Um(span) != device.Span;
+            List<PendingCommand> changes = new List<PendingCommand>();
+            if (newSpan) changes.Add(new PendingCommand("SET SPAN " + Distance.Exact(span), "SPAN_SET|SPAN_SET_CAL_CLEARED"));
+            if (speed != device.Speed) changes.Add(new PendingCommand("SET SPEED " + speed.ToString("0", CultureInfo.InvariantCulture), "SPEED_SET"));
+            if (Distance.Um(nearDistance) != device.NearTargetUm || nearPwm != device.NearTargetDuty)
+                changes.Add(new PendingCommand("SET APPROACH " + Distance.Exact(nearDistance) + " " + nearPwm.ToString("0", CultureInfo.InvariantCulture), "APPROACH_SET"));
+            if (Distance.Um(tolerance) != device.Tolerance) changes.Add(new PendingCommand("SET TOL " + Distance.Exact(tolerance), "TOL_SET"));
+            if (limit != device.Limit) changes.Add(new PendingCommand("SET LIMIT " + limit.ToString("0", CultureInfo.InvariantCulture), "LIMIT_SET"));
+            if (startupDelay != device.StartupDelayMs) changes.Add(new PendingCommand("SET STARTUP_DELAY " + startupDelay.ToString("0", CultureInfo.InvariantCulture), "STARTUP_DELAY_SET"));
+            if (overCurrentConfirm != device.OverCurrentConfirmMs) changes.Add(new PendingCommand("SET OVERCURRENT_CONFIRM " + overCurrentConfirm.ToString("0", CultureInfo.InvariantCulture), "OVERCURRENT_CONFIRM_SET"));
+            if (invertChecked != (device.Invert == 1)) changes.Add(new PendingCommand("SET INVERT " + (invertChecked ? "1" : "0"), "INVERT_SET"));
+            if (newSpan) changes.Add(new PendingCommand("CAL_LIST", "CAL_LIST"));
+            if (persist) changes.Add(new PendingCommand("SAVE", "SAVED"));
+            string title = persist ? "应用并保存设置" : "应用设置";
+            if (newSpan && (device.Count > 0 || points.Count > 0 || !listReceived))
             {
                 int originalSpan = device.Span;
-                AskInDrawer("改变行程", "新行程为 " + Mm(span) + " mm。改变行程会清除标定点。继续应用？", "应用并清除", true,
+                string warning = "行程将改为 " + Mm(span) + " mm，并清空当前标定表和本地标定草稿。" +
+                    (persist ? "保存后原标定将从控制板永久删除。继续吗？" : "重新标定后才能定位。继续应用吗？");
+                AskInDrawer("改变行程", warning, persist ? "清空并保存" : "应用并清除", true,
                     delegate(DialogResult answer) {
-                        if (answer == DialogResult.OK && Idle && device.Span == originalSpan) StartCommands("应用设置", changes);
+                        if (answer == DialogResult.OK && Idle && device.Span == originalSpan) StartCommands(title, changes.ToArray());
                     });
                 return;
             }
-            StartCommands("应用设置", changes);
+            StartCommands(title, changes.ToArray());
         }
         private void ShowInputNotice(InputField control, string text)
         {
@@ -802,11 +832,11 @@ namespace StrokeController
         private void MoveToTarget()
         {
             if (!moveEnabled || !Fresh) return;
-            string target = Mm(NumberValue(targetBox, 0m, device.Span / 10m, 1));
+            string target = Distance.Exact(NumberValue(targetBox, 0m, Distance.Mm(device.Span), 3));
             moveAckPending = true; moveCommandAt = DateTime.UtcNow;
             if (!WriteCommand("MOVE " + target, true)) { moveAckPending = false; return; }
             if (moveAckPending)
-                Feedback(demo ? "离线模拟：位置变化仅供界面演示，不驱动电机。" : "已发送 MOVE " + target + " mm，等待控制板确认…", false);
+                Feedback(demo ? "离线模拟：位置变化仅供界面演示，不驱动电机。" : "目标已发送，等待控制板确认…", false);
             UpdateControls();
         }
         private void BeginJog(string command)
@@ -916,16 +946,16 @@ namespace StrokeController
                 { moveAckPending = false; Feedback("控制板已进入目标运动流程，正在根据位置反馈闭环控制。", false); }
                 if (!syncedSettings)
                 {
-                    syncedSettings = true; spanBox.Text = Mm(next.Span / 10m); speedBox.Text = next.Speed.ToString(CultureInfo.InvariantCulture);
-                    nearDistanceBox.Text = Mm(next.NearTargetTenth / 10m); nearPwmBox.Text = next.NearTargetDuty.ToString(CultureInfo.InvariantCulture);
-                    toleranceBox.Text = Mm(next.Tolerance / 10m); limitBox.Text = next.Limit.ToString(CultureInfo.InvariantCulture);
+                    syncedSettings = true; spanBox.Text = Distance.Exact(Distance.Mm(next.Span)); speedBox.Text = next.Speed.ToString(CultureInfo.InvariantCulture);
+                    nearDistanceBox.Text = Distance.Exact(Distance.Mm(next.NearTargetUm)); nearPwmBox.Text = next.NearTargetDuty.ToString(CultureInfo.InvariantCulture);
+                    toleranceBox.Text = Distance.Exact(Distance.Mm(next.Tolerance)); limitBox.Text = next.Limit.ToString(CultureInfo.InvariantCulture);
                     startupDelayBox.Text = next.StartupDelayMs.ToString(CultureInfo.InvariantCulture);
                     overCurrentConfirmBox.Text = next.OverCurrentConfirmMs.ToString(CultureInfo.InvariantCulture);
                     invertChecked = next.Invert == 1;
                 }
-                positionValueText = next.PositionValid ? Mm(next.Position / 10m) : "—";
-                targetStatText = next.Target >= 0 ? Mm(next.Target / 10m) + " mm" : "— mm";
-                errorStatText = (next.Target >= 0 && next.PositionValid ? ((next.Target - next.Position) / 10m).ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) : "—") + " mm";
+                positionValueText = next.PositionValid ? Mm(Distance.Mm(next.Position)) : "—";
+                targetStatText = next.Target >= 0 ? Mm(Distance.Mm(next.Target)) + " mm" : "— mm";
+                errorStatText = (next.Target >= 0 && next.PositionValid ? Distance.Mm(next.Target - next.Position).ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) : "—") + " mm";
                 rawStatText = next.Raw >= 0 ? next.Raw.ToString(CultureInfo.InvariantCulture) : "—";
                 currentStatText = next.Current + " mA";
                 stateText = StateText(next);
@@ -941,13 +971,14 @@ namespace StrokeController
                 if (status == "位置反馈有效") status = "";
                 statusText = status;
                 savedText = next.Dirty == 1 ? "未保存" : "已保存";
-                gaugePosition = next.Position / 10m; gaugeTarget = next.Target < 0 ? -1m : next.Target / 10m;
-                gaugeSpan = next.Span / 10m; gaugeValid = next.PositionValid;
-                PushSpark(next.PositionValid ? (float)(next.Position / 10m) : Single.NaN, next.Current, next.PositionValid, next.Span / 10f, Math.Max(1, next.Limit));
+                gaugePosition = Distance.Mm(next.Position); gaugeTarget = next.Target < 0 ? -1m : Distance.Mm(next.Target);
+                gaugeSpan = Distance.Mm(next.Span); gaugeValid = next.PositionValid;
+                PushSpark(next.PositionValid ? (float)(Distance.Mm(next.Position)) : Single.NaN, next.Current, next.PositionValid, (float)Distance.Mm(next.Span), Math.Max(1, next.Limit));
                 UpdateControls(); return;
             }
             if (line.StartsWith("C,", StringComparison.Ordinal))
             {
+                if (protocolMismatch || (HasCalibrationChanges && (pending == null || pending.Text != "CAL_LIST"))) return;
                 List<CalibrationPoint> parsed;
                 if (device != null && CalibrationPoint.TryParseList(line, device.Span, device.Capacity, out parsed))
                 { listReceived = true; ApplyBoardCalibrationList(parsed); }
@@ -956,7 +987,7 @@ namespace StrokeController
             }
             if (line.StartsWith("A,", StringComparison.Ordinal)) { HandleAck(line); return; }
             if (IsOlderFirmwareTelemetry(line) || line.StartsWith("POS_ADC_RAW=", StringComparison.Ordinal) || line.StartsWith("BOOT,SERIAL_TEST", StringComparison.Ordinal))
-            { protocolMismatch = true; CancelCommands(); StopJog(); Feedback("固件版本不匹配：需要三端 V7 固件。", true); UpdateControls(); return; }
+            { protocolMismatch = true; CancelCommands(); StopJog(); Feedback("固件版本不匹配：需要三端 V8 固件。", true); UpdateControls(); return; }
             if (line.StartsWith("T,", StringComparison.Ordinal))
             {
                 device = null; CancelCommands(); jogTimer.Stop(); jogCommand = null;
@@ -970,7 +1001,7 @@ namespace StrokeController
         {
             if (!line.StartsWith("T,", StringComparison.Ordinal)) return false;
             string[] fields = line.Split(',');
-            return fields.Length == 14 || (fields.Length > 14 && fields[14] != "7");
+            return fields.Length == 14 || (fields.Length > 14 && fields[14] != "8");
         }
         private void HandleAck(string line)
         {
@@ -985,7 +1016,12 @@ namespace StrokeController
                 UpdateControls(); return;
             }
             if (result != "OK") return;
-            if (detail == "READY_3PIN_V7") { needList = true; UpdateControls(); return; }
+            if (detail == "READY_3PIN_V8") { needList = !HasCalibrationChanges; UpdateControls(); return; }
+            if (detail.StartsWith("READY_", StringComparison.Ordinal))
+            {
+                protocolMismatch = true; needList = false; CancelCommands(); StopJog();
+                Feedback("固件版本不匹配，请使用三端 V8 固件。", true); UpdateControls(); return;
+            }
             if (detail == "STOPPED") { moveAckPending = false; Feedback("控制板已确认停止。", false); }
             if (detail == "FAULT_CLEARED")
             {
@@ -997,12 +1033,14 @@ namespace StrokeController
             if (detail == "CAL_MEASURED")
             {
                 int position, raw, low, high;
-                if (pending == null || !pending.Text.StartsWith("CAL_MEASURE ", StringComparison.Ordinal) ||
-                    p.Length != 7 ||
+                if (pending == null || !pending.Text.StartsWith("CAL_MEASURE ", StringComparison.Ordinal)) return;
+                if (p.Length != 7 ||
                     !Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out position) ||
                     !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out raw) ||
                     !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out low) ||
                     !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out high) ||
+                    device == null || position < 0 || position > device.Span ||
+                    position != Distance.Um(Decimal.Parse(pending.Text.Substring(12), CultureInfo.InvariantCulture)) ||
                     raw < 0 || raw > 4095 || low < 0 || high > 4095 || low > raw || raw > high)
                 {
                     CancelCommands();
@@ -1012,21 +1050,12 @@ namespace StrokeController
                 }
                 pending = null;
                 operation = null;
-                string message = String.Format(CultureInfo.InvariantCulture,
-                    "位置：{0} mm\n50 次采样，去除一个最高值和最低值后取平均。\n结果：ADC {1}\n采样范围：{2}–{3}\n\n加入这个标定点？",
-                    Mm(position / 10m), raw, low, high);
-                Action<decimal> addPoint = delegate(decimal positionMm)
-                {
-                    StageMeasuredPoint((int)(positionMm * 10m), raw);
-                };
-                if (TestCalibrationConfirm != null)
-                {
-                    if (TestCalibrationConfirm(message) == DialogResult.OK && Idle && !Busy) addPoint(position / 10m);
-                    else { Feedback("已取消加入标定点。", false); UpdateControls(); }
-                }
-                else AskMeasurementConfirmation(position, raw, low, high, delegate(DialogResult answer, decimal positionMm) {
-                    if (answer == DialogResult.OK && Idle && !Busy) addPoint(positionMm);
-                    else { Feedback("已取消加入标定点。", false); UpdateControls(); }
+                int originalSpan = device.Span;
+                Feedback("测量完成，请核对标定位置。", false);
+                AskMeasurementConfirmation(EstimatePositionUm(raw), raw, low, high, delegate(DialogResult answer, decimal positionMm) {
+                    if (answer == DialogResult.OK && Idle && !Busy && device.Span == originalSpan)
+                        RequestPoint(Distance.Um(positionMm), raw);
+                    else Feedback("已取消加入标定点。", false);
                 });
                 return;
             }
@@ -1040,12 +1069,19 @@ namespace StrokeController
             if (pending == null || Array.IndexOf(pending.Expected.Split('|'), detail) < 0) return;
             if (detail == "CAL_LIST" && !listReceived) { CancelCommands(); Feedback("收到确认但未取得完整标定表，请重新连接后再试。", true); UpdateControls(); return; }
             if (pending.Text.StartsWith("SET SPAN ", StringComparison.Ordinal) && device != null)
-                device.Span = (int)(Decimal.Parse(pending.Text.Substring(9), CultureInfo.InvariantCulture) * 10m);
+                device.Span = Distance.Um(Decimal.Parse(pending.Text.Substring(9), CultureInfo.InvariantCulture));
             if (pending.Text.StartsWith("SET STARTUP_DELAY ", StringComparison.Ordinal) && device != null)
                 device.StartupDelayMs = Int32.Parse(pending.Text.Substring(18), CultureInfo.InvariantCulture);
             if (pending.Text.StartsWith("SET OVERCURRENT_CONFIRM ", StringComparison.Ordinal) && device != null)
                 device.OverCurrentConfirmMs = Int32.Parse(pending.Text.Substring(24), CultureInfo.InvariantCulture);
-            if (detail == "SPAN_SET_CAL_CLEARED") { points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); listReceived = false; RenderPoints(); UpdateControls(); }
+            if (detail == "SPAN_SET_CAL_CLEARED")
+            {
+                pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
+                points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); listReceived = false;
+                // Do not re-enable moves on the previous calibration while awaiting the next T frame.
+                device.Mask = device.Count = 0; gaugeValid = false; gaugeSpan = Distance.Mm(device.Span);
+                sparkline.Clear(); RenderPoints(); UpdateControls();
+            }
             bool saved = detail == "SAVED";
             if (saved && operation == "保存标定到控制板") FinalizeCalibrationSave();
             string completedOperation = operation;
@@ -1082,7 +1118,7 @@ namespace StrokeController
         {
             if (demo) return "离线演示只模拟位置，不连接串口或驱动电机。";
             if (!Connected) return "请先连接控制板。";
-            if (!ready) return protocolMismatch ? "固件协议不匹配，请使用三端 V7 固件。" : "等待控制板数据。";
+            if (!ready) return protocolMismatch ? "固件协议不匹配，请使用三端 V8 固件。" : "等待控制板数据。";
             if (!noFault) return "控制板处于保护故障；先检查原因并清除故障。";
             if (!SpanMatches) return "界面行程与控制板参数不一致；先应用并保存行程。";
             if (device.Mask != 3 || device.Count < 2) return "需要有效的缩回端、伸出端及标定数据。";
@@ -1126,10 +1162,10 @@ namespace StrokeController
                 case "UART_RX_OVERFLOW": return "串口接收拥塞；请停止连续发送，重新读取控制板状态后重试。";
                 case "LINE_TOO_LONG": return "命令长度超限；请检查串口指令格式后重试。";
                 case "ADC_ERROR": return "ADC 采样错误；停止运行并检查传感器连接。";
-                case "SPAN_RANGE_1_TO_500_MM": return "实际总行程应在 1.0–500.0 mm 范围内。";
+                case "SPAN_RANGE_1_TO_500_MM": return "实际总行程应在 1.00–500.00 mm 范围内。";
                 case "SPEED_RANGE_25_TO_100": return "PWM 速度应在 25–100% 范围内。";
-                case "APPROACH_RANGE_0_1_TO_10_MM_PWM_25_TO_100": return "接近距离应为 0.1–10 mm，接近 PWM 应为 25–100%。";
-                case "TOL_RANGE_0_TO_5_MM": return "到位容差应在 0.0–5.0 mm 范围内。";
+                case "APPROACH_RANGE_0_001_TO_10_MM_PWM_25_TO_100": return "接近距离须大于 0 且不超过 10.00 mm，接近 PWM 应为 25–100%。";
+                case "TOL_RANGE_0_TO_5_MM": return "到位容差应在 0.00–5.00 mm 范围内。";
                 case "LIMIT_RANGE_0_TO_1200_MA": return "电流保护阈值应在 0–1200 mA 范围内；0 会导致任何电流采样都触发保护。";
                 case "STARTUP_DELAY_RANGE_0_TO_2550_STEP_10_MS": return "启动过流延时应为0–2550ms，且以10ms为步进。";
                 case "OVERCURRENT_CONFIRM_RANGE_0_TO_2550_STEP_10_MS": return "过流确认时间应为0–2550ms，且以10ms为步进。";
@@ -1170,9 +1206,9 @@ namespace StrokeController
             demo = true; demoDirty = 0; demoPosition = 28.4m; demoTarget = -1m; demoState = "IDLE";
             syncedSettings = false; listReceived = false;
             demoBoard.Clear();
-            demoBoard.Add(new CalibrationPoint(0, 1390)); demoBoard.Add(new CalibrationPoint(100, 1910)); demoBoard.Add(new CalibrationPoint(200, 2370));
-            demoBoard.Add(new CalibrationPoint(300, 2760)); demoBoard.Add(new CalibrationPoint(400, 3090)); demoBoard.Add(new CalibrationPoint(500, 3355));
-            targetBox.Text = "35.0";
+            demoBoard.Add(new CalibrationPoint(0, 1390)); demoBoard.Add(new CalibrationPoint(10000, 1910)); demoBoard.Add(new CalibrationPoint(20000, 2370));
+            demoBoard.Add(new CalibrationPoint(30000, 2760)); demoBoard.Add(new CalibrationPoint(40000, 3090)); demoBoard.Add(new CalibrationPoint(50000, 3355));
+            targetBox.Text = "35.00";
             DemoTelemetry(); RenderPoints();
             // 离线演示初始化同样走一次自动读取板上标定，确保列表与基线来自“板载”快照。
             if (Idle && !Busy) StartCommands("读取标定表", new PendingCommand("CAL_LIST", "CAL_LIST"));
@@ -1190,23 +1226,23 @@ namespace StrokeController
                 else demoPosition += Math.Sign(delta) * Math.Min(0.10m, Math.Abs(delta));
             }
             else if (demoState == "SETTLE" && (DateTime.UtcNow - demoSettleAt).TotalMilliseconds >= 350) demoState = "IDLE";
-            else if (demoState == "JOG_EXT") demoPosition = Math.Min((device == null ? 50 : device.Span / 10m), demoPosition + 0.06m);
+            else if (demoState == "JOG_EXT") demoPosition = Math.Min((device == null ? 50 : Distance.Mm(device.Span)), demoPosition + 0.06m);
             else if (demoState == "JOG_RET") demoPosition = Math.Max(0, demoPosition - 0.06m);
             DemoTelemetry();
         }
         private void DemoTelemetry()
         {
-            int span = device == null ? 500 : device.Span, speed = device == null ? 90 : device.Speed;
-            int tolerance = device == null ? 5 : device.Tolerance, limit = device == null ? 660 : device.Limit, invert = device == null ? 0 : device.Invert;
+            int span = device == null ? 50000 : device.Span, speed = device == null ? 90 : device.Speed;
+            int tolerance = device == null ? 500 : device.Tolerance, limit = device == null ? 660 : device.Limit, invert = device == null ? 0 : device.Invert;
             int startupDelay = device == null ? 0 : device.StartupDelayMs;
             int overCurrentConfirm = device == null ? 80 : device.OverCurrentConfirmMs;
-            int nearTargetTenth = device == null ? 30 : device.NearTargetTenth;
+            int nearTargetUm = device == null ? 3000 : device.NearTargetUm;
             int nearTargetDuty = device == null ? 75 : device.NearTargetDuty;
             bool min = demoBoard.Exists(delegate(CalibrationPoint p) { return p.Position == 0; }), max = demoBoard.Exists(delegate(CalibrationPoint p) { return p.Position == span; });
             int mask = (min ? 1 : 0) | (max ? 2 : 0); string status = mask != 3 ? "UNCALIBRATED" : demoTarget >= 0 && demoState == "IDLE" ? "TARGET_REACHED" : "OK";
-            string frame = String.Format(CultureInfo.InvariantCulture, "T,{0},{1},{2},{3},{4},NONE,{5},{6},{7},{8},{9},{10},{11},7,{12},{13},{14},{15},{16},{17},{18}",
-                (int)(1390 + demoPosition * 1965 / (span / 10m)), mask == 3 ? (int)(demoPosition * 10) : -1, demoTarget < 0 ? -1 : (int)(demoTarget * 10), demoState,
-                status, demoState == "MOVE" || demoState.StartsWith("JOG", StringComparison.Ordinal) ? 238 : 0, mask, span, speed, tolerance, limit, invert, demoBoard.Count, demoDirty, DemoCalibrationCapacity, nearTargetTenth, nearTargetDuty, startupDelay, overCurrentConfirm);
+            string frame = String.Format(CultureInfo.InvariantCulture, "T,{0},{1},{2},{3},{4},NONE,{5},{6},{7},{8},{9},{10},{11},8,{12},{13},{14},{15},{16},{17},{18}",
+                (int)(1390 + demoPosition * 1965 / (Distance.Mm(span))), mask == 3 ? Distance.Um(demoPosition) : -1, demoTarget < 0 ? -1 : Distance.Um(demoTarget), demoState,
+                status, demoState == "MOVE" || demoState.StartsWith("JOG", StringComparison.Ordinal) ? 238 : 0, mask, span, speed, tolerance, limit, invert, demoBoard.Count, demoDirty, DemoCalibrationCapacity, nearTargetUm, nearTargetDuty, startupDelay, overCurrentConfirm);
             Telemetry parsed;
             if (!Telemetry.TryParse(frame, out parsed)) Log("离线模拟遥测无效：" + frame);
             HandleLine(frame);
@@ -1226,20 +1262,20 @@ namespace StrokeController
             else if (command == "CLEAR_FAULT") ack = "FAULT_CLEARED";
             else if (command.StartsWith("CAL_MEASURE ", StringComparison.Ordinal))
             {
-                int positionTenth = (int)(Decimal.Parse(command.Substring(12), CultureInfo.InvariantCulture) * 10m);
+                int positionUm = Distance.Um(Decimal.Parse(command.Substring(12), CultureInfo.InvariantCulture));
                 int raw = device == null ? 2000 : device.Raw;
                 HandleLine(String.Format(CultureInfo.InvariantCulture, "A,OK,CAL_MEASURED,{0},{1},{2},{3}",
-                    positionTenth, raw, Math.Max(0, raw - 2), Math.Min(4095, raw + 2)));
+                    positionUm, raw, Math.Max(0, raw - 2), Math.Min(4095, raw + 2)));
                 return;
             }
             else if (command == "CAL_CLEAR") { demoBoard.Clear(); demoDirty = 1; ack = "CAL_CLEARED"; }
             else if (command.StartsWith("SET ", StringComparison.Ordinal))
             {
                 string[] parts = command.Split(' '); number = Decimal.Parse(parts[2], CultureInfo.InvariantCulture);
-                if (parts[1] == "SPAN") { int span = (int)(number * 10); bool changed = device.Span != span; device.Span = span; if (changed) { demoBoard.Clear(); demoPosition = Math.Min(demoPosition, number); } ack = changed ? "SPAN_SET_CAL_CLEARED" : "SPAN_SET"; }
+                if (parts[1] == "SPAN") { int span = Distance.Um(number); bool changed = device.Span != span; device.Span = span; if (changed) { demoBoard.Clear(); demoPosition = Math.Min(demoPosition, number); demoTarget = -1m; } ack = changed ? "SPAN_SET_CAL_CLEARED" : "SPAN_SET"; }
                 if (parts[1] == "SPEED") { device.Speed = (int)number; ack = "SPEED_SET"; }
-                if (parts[1] == "APPROACH") { device.NearTargetTenth = (int)(number * 10); device.NearTargetDuty = Int32.Parse(parts[3], CultureInfo.InvariantCulture); ack = "APPROACH_SET"; }
-                if (parts[1] == "TOL") { device.Tolerance = (int)(number * 10); ack = "TOL_SET"; }
+                if (parts[1] == "APPROACH") { device.NearTargetUm = Distance.Um(number); device.NearTargetDuty = Int32.Parse(parts[3], CultureInfo.InvariantCulture); ack = "APPROACH_SET"; }
+                if (parts[1] == "TOL") { device.Tolerance = Distance.Um(number); ack = "TOL_SET"; }
                 if (parts[1] == "LIMIT") { device.Limit = (int)number; ack = "LIMIT_SET"; }
                 if (parts[1] == "STARTUP_DELAY") { device.StartupDelayMs = (int)number; ack = "STARTUP_DELAY_SET"; }
                 if (parts[1] == "OVERCURRENT_CONFIRM") { device.OverCurrentConfirmMs = (int)number; ack = "OVERCURRENT_CONFIRM_SET"; }
@@ -1253,9 +1289,9 @@ namespace StrokeController
                 bool delete = command.StartsWith("CAL_DELETE ", StringComparison.Ordinal);
                 bool edit = command.StartsWith("CAL_EDIT ", StringComparison.Ordinal);
                 bool set = command.StartsWith("CAL_SET ", StringComparison.Ordinal);
-                int oldPosition = edit ? (int)(Decimal.Parse(args[1], CultureInfo.InvariantCulture) * 10) : 0;
+                int oldPosition = edit ? Distance.Um(Decimal.Parse(args[1], CultureInfo.InvariantCulture)) : 0;
                 int pos = command == "CAL_MIN" ? 0 : command == "CAL_MAX" ? device.Span :
-                    (int)(Decimal.Parse(args[delete || set ? 1 : edit ? 2 : 1], CultureInfo.InvariantCulture) * 10);
+                    Distance.Um(Decimal.Parse(args[delete || set ? 1 : edit ? 2 : 1], CultureInfo.InvariantCulture));
                 int raw = set ? Int32.Parse(args[2], CultureInfo.InvariantCulture) :
                     edit ? Int32.Parse(args[3], CultureInfo.InvariantCulture) : device.Raw;
                 List<CalibrationPoint> candidate = new List<CalibrationPoint>(demoBoard);
@@ -1269,7 +1305,7 @@ namespace StrokeController
                 ack = delete ? "CAL_DELETED" : edit ? "CAL_EDITED" : set ? "CAL_SET" :
                     command.StartsWith("CAL_POINT", StringComparison.Ordinal) ? "CAL_POINT" : command;
             }
-            else if (command == "PING" || command == "STATUS") ack = "READY_3PIN_V7";
+            else if (command == "PING" || command == "STATUS") ack = "READY_3PIN_V8";
             DemoTelemetry(); if (ack.Length > 0) HandleLine("A,OK," + ack);
         }
 
@@ -1331,16 +1367,16 @@ namespace StrokeController
             if (activeField != null) CancelField();
             UpdateControls(); RequestFrame();
         }
-        private void AskMeasurementConfirmation(int measuredTenth, int raw, int low, int high, Action<DialogResult, decimal> answer)
+        private void AskMeasurementConfirmation(int measuredUm, int raw, int low, int high, Action<DialogResult, decimal> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
             confirmationActive = true;
             confirmationTitle = "确认标定点"; confirmationText = ""; confirmationVerb = "加入标定点"; confirmationDanger = false;
             confirmationMeasureRaw = raw; confirmationMeasureLow = low; confirmationMeasureHigh = high;
-            confirmationMeasureMaxMm = device == null ? 500m : device.Span / 10m;
-            confirmationMeasureValue = measuredTenth / 10m;
+            confirmationMeasureMaxMm = device == null ? 500m : Distance.Mm(device.Span);
+            confirmationMeasureValue = Distance.Mm(measuredUm);
             confirmationMeasureActive = true;
-            measurePositionBox.Text = Mm(measuredTenth / 10m);
+            measurePositionBox.Text = Distance.Exact(confirmationMeasureValue);
             confirmationAnswer = null;
             confirmationMeasureAnswer = answer;
             BeginField("measurePos", measurePositionBox.Text, true);
@@ -1369,17 +1405,17 @@ namespace StrokeController
             string text = measurePositionBox == null ? "" : (measurePositionBox.Text ?? "").Trim();
             if (!Decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value))
                 return "请输入数字，例如 12.5。";
-            if (value * 10m != Decimal.Truncate(value * 10m)) return "位置最多保留 1 位小数。";
-            if (value < 0m || value > confirmationMeasureMaxMm) return "位置范围为 0.0–" + Mm(confirmationMeasureMaxMm) + " mm。";
-            int tenths = (int)(value * 10m);
-            if (EffectivePoints().Exists(delegate(CalibrationPoint p) { return p.Position == tenths; })) return "该位置已有标定点，请手动键入其他位置。";
+            if (text.IndexOf('.') >= 0 && text.Length - text.IndexOf('.') - 1 > 3) return "位置最多保留 3 位小数。";
+            if (value < 0m || value > confirmationMeasureMaxMm) return "位置范围为 0.00–" + Mm(confirmationMeasureMaxMm) + " mm。";
             return null;
         }
         internal string MeasureHintText(out bool error)
         {
             decimal value; string err = MeasurePositionError(out value);
             error = err != null;
-            return err ?? "可手动键入位置 · 范围 0.0–" + Mm(confirmationMeasureMaxMm) + " mm，最多 1 位小数";
+            if (error) return err;
+            if (PointForUpdate(Distance.Um(value)) != null) return "该位置已有标定点，下一步将确认是否更新。";
+            return HaveEndpoints ? "已按两端 ADC 估算位置，可直接输入实测值。" : "尚未标定两端，默认 0.00 mm。可输入实测值。";
         }
         internal bool HasConfirmation { get { return confirmationActive; } }
         internal bool ConfirmationIsMeasure { get { return confirmationMeasureActive; } }

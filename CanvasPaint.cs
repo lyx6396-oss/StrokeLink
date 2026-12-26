@@ -23,6 +23,7 @@ namespace StrokeController
         private void PaintScene(Graphics g, int pixelW, int pixelH, bool maximized, bool forWindow)
         {
             SetGraphicsQuality(g);
+            paintedCaret = CaretVisible();
             UpdateGeometry(pixelW, pixelH, maximized, forWindow);
             if (forWindow)
             {
@@ -110,7 +111,8 @@ namespace StrokeController
                 case BtnTone.PrimaryOutline: fill = Color.Transparent; ink = theme.Primary; line = theme.Primary; break;
                 case BtnTone.DangerOutline: fill = Color.Transparent; ink = theme.DangerText; line = theme.Danger; break;
                 case BtnTone.Tab:
-                    fill = selected ? theme.AccentSoft : Color.Transparent; ink = selected ? theme.Primary : theme.Muted; line = Color.Transparent; break;
+                    // The moving selection background is painted once under the tab strip.
+                    ink = selected ? theme.Primary : theme.Muted; break;
                 case BtnTone.Inactive:
                     fill = Color.Transparent; ink = CanvasTheme.Blend(backdrop, theme.Muted, 0.62f);
                     line = CanvasTheme.Blend(backdrop, theme.ControlLine, 0.42f); break;
@@ -130,6 +132,18 @@ namespace StrokeController
             }
         }
 
+        private GraphicsState BeginButtonHover(Graphics g, string id, RectangleF r, bool enabled, float maxGrowth = 5f)
+        {
+            if (!enabled || pressedId == id) return null;
+            float amount = HoverAmount(id);
+            if (amount <= 0f) return null;
+            // Only the artwork scales. Layout and mouse targets stay fixed, including jog/stop.
+            float extra = Math.Min(0.04f, maxGrowth / Math.Max(r.Width, r.Height)) * amount;
+            GraphicsState state = g.Save();
+            g.TranslateTransform(-(r.X + r.Width / 2f) * extra, -(r.Y + r.Height / 2f) * extra);
+            g.ScaleTransform(1f + extra, 1f + extra);
+            return state;
+        }
         private void DrawButton(Graphics g, string id, RectangleF r, string text, string icon, BtnTone tone, bool enabled, Action onClick,
             float radius = 14f, Font font = null, bool stack = false, Action onDown = null, bool selected = false, Color? iconColor = null, Color? backdrop = null,
             bool hold = false, bool alignLeft = false)
@@ -154,6 +168,7 @@ namespace StrokeController
                 else if (tone == BtnTone.Tab && !selected) { fill = theme.ControlHover; ink = theme.Text; }
             }
             if (press) fill = fill.A == 0 ? CanvasTheme.Blend(bg, theme.ControlHover, 0.65f) : CanvasTheme.Blend(fill, Color.Black, 0.14f);
+            GraphicsState zoom = BeginButtonHover(g, id, r, enabled, tone == BtnTone.Tab ? 2f : 5f);
             Dp.Round(g, r, Math.Min(radius, r.Height / 2f), fill, line, 1f);
             Color ic = iconColor ?? ink;
             float padX = 10f;
@@ -181,6 +196,7 @@ namespace StrokeController
                 else
                     Dp.Text(g, text, f, ink, new RectangleF(r.X + 4f, r.Y, r.Width - 8f, r.Height), Dp.CenterMidEllipsis);
             }
+            if (zoom != null) g.Restore(zoom);
             if (enabled && (onClick != null || onDown != null))
             {
                 AddRegion(id, r, onClick, onDown, null, false);
@@ -196,8 +212,8 @@ namespace StrokeController
             Dp.Round(g, mark, 9f, theme.AccentSoft, CanvasTheme.Alpha(theme.Primary, 0.24f), 1f);
             Dp.Icon(g, "sliders", mark.X + 6f, mark.Y + 6f, 16f, theme.Primary);
             float titleX = mark.Right + 8f;
-            Dp.Text(g, "StrokeLink", UiFonts.Brand, theme.Text, titleX, 0f, 240f, HeaderH, Dp.LeftMid);
-            float titleW = Dp.Measure(g, "StrokeLink", UiFonts.Brand).Width;
+            Dp.Text(g, Text, UiFonts.Brand, theme.Text, titleX, 0f, 240f, HeaderH, Dp.LeftMid);
+            float titleW = Dp.Measure(g, Text, UiFonts.Brand).Width;
             SizeF lw = Dp.Measure(g, linkText, UiFonts.SmallBold);
             float pillW = 10f + 8f + lw.Width + 11f;
             RectangleF pill = new RectangleF(titleX + titleW + 12f, cy - 12f, pillW, 24f);
@@ -224,7 +240,7 @@ namespace StrokeController
             float sepX1 = minR.X - 8f;
             Dp.Line(g, theme.Line, sepX1, cy - 9f, sepX1, cy + 9f, 1f);
             RectangleF themeR = new RectangleF(sepX1 - 8f - 34f, btnY, 34f, btnH);
-            float stopW = 96f;
+            float stopW = 106f;
             RectangleF stopR = new RectangleF(themeR.X - 8f - stopW, btnY, stopW, btnH);
             float sepX2 = stopR.X - 10f;
             Dp.Line(g, theme.Line, sepX2, cy - 9f, sepX2, cy + 9f, 1f);
@@ -240,10 +256,12 @@ namespace StrokeController
             Color pFill, pInk, pLine;
             StyleButton(BtnTone.Neutral, false, portEnabled, theme.Window, out pFill, out pInk, out pLine);
             if (portHover) pFill = theme.ControlHover;
+            GraphicsState portZoom = BeginButtonHover(g, "portPicker", portPickerRect, portEnabled);
             Dp.Round(g, portPickerRect, 14f, pFill, pLine, 1f);
-            Dp.Text(g, SelectedPortName ?? "选择串口", UiFonts.SmallBold, portEnabled ? theme.Text : theme.Disabled,
+            Dp.Text(g, demo ? "离线演示" : SelectedPortName ?? "选择串口", UiFonts.SmallBold, portEnabled ? theme.Text : theme.Disabled,
                 new RectangleF(portPickerRect.X + 12f, portPickerRect.Y, portPickerRect.Width - 34f, portPickerRect.Height), Dp.LeftMidEllipsis);
             Dp.Icon(g, "chevron", portPickerRect.Right - 23f, portPickerRect.Y + (btnH - 13f) / 2f, 13f, portEnabled ? theme.Muted : theme.Disabled);
+            if (portZoom != null) g.Restore(portZoom);
             if (portEnabled) AddRegion("portPicker", portPickerRect, OpenPorts);
             headerInteractiveRects.Add(portPickerRect);
 
@@ -304,7 +322,7 @@ namespace StrokeController
                 feedbackQualityPillRect = pill;
                 qX = pill.X;
             }
-            float clearW = 84f, clearH = 26f;
+            float clearW = 100f, clearH = 26f;
             float clearX = qX - 8f - clearW;
             DrawButton(g, "clearFault", new RectangleF(clearX, y + 2f, clearW, clearH), "清除故障", "shield",
                 clearFaultDanger ? BtnTone.DangerOutline : BtnTone.Placeholder, clearFaultEnabled, ClearFaultNow, 13f, UiFonts.Small, false, null, false, null, theme.Panel);
@@ -342,14 +360,15 @@ namespace StrokeController
 
             // Motion block: all rows share the same 4-column math grid.
             Dp.Text(g, "运动控制", UiFonts.Strong, theme.Text, inner.X, rowY, inner.Width, 22f, Dp.LeftMid);
+            Dp.Text(g, "按住点动，松开停止", UiFonts.Small, theme.Muted, inner.X, rowY, inner.Width, 22f, Dp.RightMid);
             rowY += 22f + gap5;
 
             RectangleF jogL = GridCell(inner, gap, rowY, 48f, 0, 2);
             RectangleF jogR = GridCell(inner, gap, rowY, 48f, 2, 2);
             jogRetractRect = jogL; jogExtendRect = jogR;
-            DrawButton(g, "jogRetract", jogL, "缩回", "left", BtnTone.Neutral, jogRetractEnabled, null, 14f, UiFonts.SmallBold, true,
+            DrawButton(g, "jogRetract", jogL, "缩回", "left", BtnTone.Neutral, jogRetractEnabled, null, 14f, UiFonts.Strong, false,
                 delegate { jogHeld = true; BeginJog("JOG RETRACT"); }, false, null, theme.Panel, true);
-            DrawButton(g, "jogExtend", jogR, "伸出", "right", BtnTone.Neutral, jogExtendEnabled, null, 14f, UiFonts.SmallBold, true,
+            DrawButton(g, "jogExtend", jogR, "伸出", "right", BtnTone.Neutral, jogExtendEnabled, null, 14f, UiFonts.Strong, false,
                 delegate { jogHeld = true; BeginJog("JOG EXTEND"); }, false, null, theme.Panel, true);
             rowY += 48f + gap6;
 
@@ -361,30 +380,33 @@ namespace StrokeController
 
             RectangleF presetLabel = GridCell(inner, gap, rowY, 28f, 0, 1);
             Dp.Text(g, "快捷点位", UiFonts.Small, theme.Muted, presetLabel, Dp.LeftMidEllipsis);
-            string[] presetTexts = { "0 mm", "25 mm", "50 mm" };
-            decimal[] presetVals = { 0m, 25m, 50m };
+            string[] presetNames = { "起点", "中点", "终点" };
             for (int i = 0; i < 3; i++)
             {
-                decimal val = presetVals[i];
+                int preset = i;
+                string label = presetNames[i];
+                if (gaugeHasSpan) label += "  " + Mm(PresetPosition(i)) + " mm";
                 RectangleF pr = GridCell(inner, gap, rowY, 28f, i + 1, 1);
                 presetRects[i] = pr;
                 string pid = "preset" + i;
-                bool en = !confirmationActive;
-                DrawButton(g, pid, pr, presetTexts[i], null, BtnTone.Neutral, en, delegate { ClickPreset(val); }, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
+                bool en = gaugeHasSpan && !confirmationActive;
+                DrawButton(g, pid, pr, label, null, BtnTone.Neutral, en, delegate { ClickPreset(preset); }, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             }
             rowY += 28f + gap8;
 
             RectangleF statusRect = new RectangleF(inner.X, Math.Min(rowY, inner.Bottom - 18f), inner.Width, 18f);
-            Dp.Text(g, statusText, UiFonts.Small, statusColor, statusRect, Dp.LeftMidEllipsis);
+            string hint = targetError && gaugeHasSpan ? "目标须在 0.00 到 " + Mm(gaugeSpan) + " mm 之间，最多 3 位小数。" : "";
+            bool showHint = hint.Length > 0 && (device == null || device.Fault == "NONE");
+            Dp.Text(g, showHint ? hint : statusText, UiFonts.Small, showHint ? theme.DangerText : statusColor, statusRect, Dp.LeftMidEllipsis);
         }
 
         private void PaintPositionRow(Graphics g, RectangleF row, RectangleF inner)
         {
-            float leftW = Math.Min(196f, Math.Max(150f, row.Width * 0.32f));
+            float leftW = Math.Max(204f, row.Width * 0.35f);
             float valueH = row.Height;
             SizeF vs = Dp.Measure(g, positionValueText, UiFonts.Position);
             Dp.Text(g, positionValueText, UiFonts.Position, theme.Text, row.X - 2f, row.Y, leftW, valueH, Dp.LeftMidEllipsis);
-            float unitX = row.X + Math.Min(leftW - 34f, vs.Width + 2f);
+            float unitX = row.X + Math.Min(leftW - 34f, vs.Width + 4f);
             Dp.Text(g, "mm", UiFonts.PositionUnit, theme.Muted, new RectangleF(unitX, row.Y + valueH * 0.18f, 48f, valueH * 0.62f), Dp.LeftMid);
             sparkRect = new RectangleF(row.X + leftW + 10f, row.Y, row.Width - leftW - 10f, row.Height);
             PaintSparkline(g, sparkRect);
@@ -402,7 +424,7 @@ namespace StrokeController
             Dp.Text(g, "电流", UiFonts.Small, theme.Muted, lx + 8f, r.Y + 4f, 42f, 20f, Dp.LeftMid);
             float topPad = r.Height > 80f ? 26f : 20f;
             float bottomPad = r.Height > 80f ? 20f : 15f;
-            RectangleF plot = new RectangleF(r.X + 11f, r.Y + topPad, r.Width - 48f, Math.Max(8f, r.Height - topPad - bottomPad));
+            RectangleF plot = new RectangleF(r.X + 11f, r.Y + topPad, r.Width - 62f, Math.Max(8f, r.Height - topPad - bottomPad));
             Color grid = CanvasTheme.Alpha(theme.Line, 0.7f);
             Dp.Line(g, grid, plot.X, plot.Y, plot.Right, plot.Y, 1f);
             Dp.Line(g, grid, plot.X, plot.Y + plot.Height / 2f, plot.Right, plot.Y + plot.Height / 2f, 1f);
@@ -410,9 +432,9 @@ namespace StrokeController
             Dp.Line(g, grid, plot.X, plot.Y, plot.X, plot.Bottom, 1f);
             Dp.Line(g, grid, plot.X + plot.Width / 2f, plot.Y, plot.X + plot.Width / 2f, plot.Bottom, 1f);
             Dp.Line(g, grid, plot.Right, plot.Y, plot.Right, plot.Bottom, 1f);
-            string maxLabel = Mm(gaugeSpan);
-            Dp.Text(g, maxLabel, UiFonts.GaugeLabel, theme.Muted, new RectangleF(plot.Right + 5f, plot.Y - 7f, 34f, 14f), Dp.LeftMid);
-            Dp.Text(g, "0.0", UiFonts.GaugeLabel, theme.Muted, new RectangleF(plot.Right + 5f, plot.Bottom - 7f, 34f, 14f), Dp.LeftMid);
+            string maxLabel = gaugeHasSpan ? Mm(gaugeSpan) : "—";
+            Dp.Text(g, maxLabel, UiFonts.GaugeLabel, theme.Muted, new RectangleF(plot.Right + 5f, plot.Y - 7f, 46f, 14f), Dp.LeftMid);
+            Dp.Text(g, "0.00", UiFonts.GaugeLabel, theme.Muted, new RectangleF(plot.Right + 5f, plot.Bottom - 7f, 46f, 14f), Dp.LeftMid);
             int n = sparkline.Count;
             if (n == 0) return;
             float span = Math.Max(0.1f, sparkSpan), limit = Math.Max(1f, sparkLimit);
@@ -496,8 +518,8 @@ namespace StrokeController
                 using (Brush b = new SolidBrush(gaugeInteractive ? theme.Primary : theme.Disabled)) g.FillEllipse(b, px - 6f, trackY - 6f, 12f, 12f);
                 using (Brush b = new SolidBrush(theme.Panel)) g.FillEllipse(b, px - 2.2f, trackY - 2.2f, 4.4f, 4.4f);
             }
-            Dp.Text(g, "0.0 mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.X, trackY + 10f, 70f, 16f), Dp.LeftMid);
-            Dp.Text(g, Mm(gaugeSpan) + " mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.Right - 70f, trackY + 10f, 70f, 16f), Dp.RightMid);
+            Dp.Text(g, "0.00 mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.X, trackY + 10f, 70f, 16f), Dp.LeftMid);
+            Dp.Text(g, gaugeHasSpan ? Mm(gaugeSpan) + " mm" : "— mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.Right - 70f, trackY + 10f, 70f, 16f), Dp.RightMid);
             gaugeHitRect = new RectangleF(gaugeTrackRect.X - 8f, trackY - 14f, gaugeTrackRect.Width + 16f, 42f);
             if (gaugeInteractive && gaugeHasSpan && gaugeValid && !confirmationActive)
             {

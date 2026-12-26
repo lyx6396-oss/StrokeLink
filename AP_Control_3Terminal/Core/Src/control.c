@@ -8,7 +8,7 @@
 #include <string.h>
 
 #define PARAM_MAGIC          0x33504F53UL
-#define PARAM_VERSION        4U
+#define PARAM_VERSION        5U
 #ifndef PARAM_FLASH_ADDRESS
 #define PARAM_FLASH_ADDRESS  0x08003C00UL
 #endif
@@ -25,11 +25,19 @@
    values affect the analog loading, not the ADC-raw-to-mm mapping. */
 #define SENSOR_RAW_MIN       0U
 #define SENSOR_RAW_MAX       4095U
-#define SENSOR_CAL_MARGIN    180U
-/* Header + checksum + alignment consume 24 bytes of the parameter page. */
+#define SENSOR_CAL_MARGIN    180
+/* All V8 distances use integer micrometres (um), including telemetry.
+   The 24-byte V5 header and 4-byte trailer leave 249 point slots. */
+#define UM_PER_MM            1000
+#define UM_PER_LEGACY_TENTH  100
+#define SPAN_MIN_UM          1000
+#define SPAN_MAX_UM          500000
+#define TOLERANCE_MAX_UM     5000
+#define JOG_END_MARGIN_UM    200
+#define SETTLE_HYSTERESIS_UM 200U
 #define CAL_MAX_POINTS       ((PARAM_PAGE_SIZE - 28U) / 4U)
 #define CAL_MIN_RAW_GAP      8
-#define CAL_MIN_POSITION_GAP 5U
+#define CAL_MIN_POSITION_GAP_UM 500
 #define CAPTURE_SAMPLE_COUNT 50U
 #define CAPTURE_MAX_SPREAD   24U
 #define DIRECTION_PAUSE_MS   80U
@@ -37,17 +45,59 @@
 #define MOVE_TIMEOUT_MS      60000U
 #define MAX_CORRECTIONS      8U
 #define POSITION_NO_PROGRESS_MS 1500U
-#define DEFAULT_NEAR_TARGET_TENTH 30U
+#define DEFAULT_NEAR_TARGET_UM    3000U
 #define DEFAULT_NEAR_TARGET_DUTY  60U
-#define NEAR_TARGET_MIN_TENTH     1U
-#define NEAR_TARGET_MAX_TENTH     100U
+#define NEAR_TARGET_MIN_UM        1
+#define NEAR_TARGET_MAX_UM        10000
 #define DEFAULT_OVERCURRENT_CONFIRM_10MS 8U
 
+/* Explicit packing avoids compiler-dependent bit-field order. Bits 0..18
+   hold 0..500000 um, 19..30 hold 0..4095 ADC and bit 31 must stay zero. */
+typedef uint32_t CalibrationPoint;
+
+static CalibrationPoint PackPoint(int32_t positionUm, uint16_t raw)
+{
+  return ((uint32_t)raw << 19) | (uint32_t)positionUm;
+}
+
+static int32_t PointPosition(CalibrationPoint point)
+{
+  return (int32_t)(point & 0x7FFFFU);
+}
+
+static uint16_t PointRaw(CalibrationPoint point)
+{
+  /* Keep the reserved bit in the result so validation detects it. */
+  return (uint16_t)(point >> 19);
+}
+
+typedef struct
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t toleranceUm;
+  int32_t spanUm;
+  uint16_t currentLimitMa;
+  uint16_t nearTargetUm;
+  uint8_t speedPercent;
+  uint8_t nearTargetDutyPercent;
+  uint8_t invertDirection;
+  uint8_t calibrationMask;
+  uint8_t pointCount;
+  uint8_t startupProtectDelay10Ms;
+  uint8_t overCurrentConfirm10Ms;
+  uint8_t reserved;
+  CalibrationPoint points[CAL_MAX_POINTS];
+  uint16_t padding;
+  uint16_t checksum;
+} ControlParameters;
+
+/* On-flash layouts for the previous three-terminal firmware. */
 typedef struct
 {
   uint16_t positionTenth;
   uint16_t raw;
-} CalibrationPoint;
+} LegacyCalibrationPoint;
 
 typedef struct
 {
@@ -66,9 +116,9 @@ typedef struct
   uint8_t pointCount;
   uint8_t startupProtectDelay10Ms;
   uint8_t overCurrentConfirm10Ms;
-  CalibrationPoint points[CAL_MAX_POINTS];
+  LegacyCalibrationPoint points[249];
   uint16_t checksum;
-} ControlParameters;
+} LegacyV4ControlParameters;
 typedef struct
 {
   uint32_t magic;
@@ -85,7 +135,7 @@ typedef struct
   uint8_t calibrationMask;
   uint8_t pointCount;
   uint8_t startupProtectDelay10Ms;
-  CalibrationPoint points[249];
+  LegacyCalibrationPoint points[249];
   uint16_t checksum;
 } LegacyV3ControlParameters;
 typedef struct
@@ -102,7 +152,7 @@ typedef struct
   uint8_t calibrationMask;
   uint8_t pointCount;
   uint8_t reserved;
-  CalibrationPoint points[250];
+  LegacyCalibrationPoint points[250];
   uint16_t checksum;
 } LegacyV1ControlParameters;
 
@@ -136,12 +186,16 @@ typedef struct
   uint8_t calibrationMask;
   uint8_t pointCount;
   uint8_t reserved;
-  CalibrationPoint points[11];
+  LegacyCalibrationPoint points[11];
   uint16_t checksum;
 } LegacyV2Parameters;
 
 typedef char ParametersFitFlashPage[(sizeof(ControlParameters) == PARAM_PAGE_SIZE &&
-                                     CAL_MAX_POINTS < 255U) ? 1 : -1];
+                                     offsetof(ControlParameters, points) == 24U &&
+                                     offsetof(ControlParameters, checksum) == 1022U &&
+                                     CAL_MAX_POINTS == 249U) ? 1 : -1];
+typedef char LegacyV4ParametersFitFlashPage[(sizeof(LegacyV4ControlParameters) == PARAM_PAGE_SIZE &&
+                                             offsetof(LegacyV4ControlParameters, checksum) == 1022U) ? 1 : -1];
 typedef char LegacyV3ParametersFitFlashPage[(sizeof(LegacyV3ControlParameters) == PARAM_PAGE_SIZE) ? 1 : -1];
 typedef char LegacyV1ParametersFitFlashPage[(sizeof(LegacyV1ControlParameters) == PARAM_PAGE_SIZE) ? 1 : -1];
 
@@ -175,8 +229,8 @@ static uint8_t g_discardRxLine;
 static uint16_t g_positionRaw;
 static uint16_t g_currentRaw;
 static uint16_t g_currentEstimateMa;
-static int32_t g_positionTenth = -1;
-static int32_t g_targetTenth = -1;
+static int32_t g_positionUm = -1;
+static int32_t g_targetUm = -1;
 static uint8_t g_sensorValid;
 static uint8_t g_adcValid;
 static uint8_t g_targetReached;
@@ -206,13 +260,12 @@ static uint16_t g_captureSamples[CAPTURE_SAMPLE_COUNT];
 static uint8_t g_captureCount;
 static uint8_t g_captureIndex;
 static uint8_t g_measurePending;
-static uint16_t g_measurePosition;
+static int32_t g_measurePosition;
 static uint32_t g_lastSampleTick;
 static int8_t g_lastMoveSign;
 
 static void SendText(const char *text);
 static void SendNumber(int32_t value);
-static void SendAck(const char *result, const char *detail);
 static void StopDrive(void);
 static void ProcessCommand(char *line);
 static void ProcessUart(void);
@@ -221,8 +274,8 @@ static void UpdateTelemetry(uint32_t now);
 static uint8_t ReadAdcAverage(uint16_t *position, uint16_t *current, uint8_t *positionValid);
 static void RefreshPosition(void);
 static uint8_t IsRawPositionPlausible(uint16_t raw);
-static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, uint16_t oldPosition,
-                                         uint16_t position, uint16_t raw);
+static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, int32_t oldPosition,
+                                         int32_t position, uint16_t raw);
 
 static uint16_t BytesChecksum(const void *data, size_t length)
 {
@@ -243,15 +296,14 @@ static uint16_t ParametersChecksum(const ControlParameters *parameters)
   return BytesChecksum(parameters, offsetof(ControlParameters, checksum));
 }
 
-static uint8_t SettingsAreValid(uint16_t span, uint16_t speed, uint16_t tolerance,
-                                uint16_t limit, uint16_t nearTargetTenth,
+static uint8_t SettingsAreValid(int32_t span, uint16_t speed, uint16_t tolerance,
+                                uint16_t limit, uint16_t nearTargetUm,
                                 uint16_t nearTargetDutyPercent, uint8_t invert)
 {
-  return (uint8_t)(span >= 10U && span <= 5000U && speed >= 25U && speed <= 100U &&
-                   tolerance <= 50U &&
-                   limit <= 1200U &&
-                   nearTargetTenth >= NEAR_TARGET_MIN_TENTH &&
-                   nearTargetTenth <= NEAR_TARGET_MAX_TENTH &&
+  return (uint8_t)(span >= SPAN_MIN_UM && span <= SPAN_MAX_UM &&
+                   speed >= 25U && speed <= 100U &&
+                   tolerance <= TOLERANCE_MAX_UM && limit <= 1200U &&
+                   nearTargetUm >= NEAR_TARGET_MIN_UM && nearTargetUm <= NEAR_TARGET_MAX_UM &&
                    nearTargetDutyPercent >= 25U && nearTargetDutyPercent <= 100U &&
                    invert <= 1U);
 }
@@ -266,44 +318,15 @@ static uint8_t CalibrationMask(const ControlParameters *parameters)
   uint8_t mask = 0U;
   if (parameters->pointCount != 0U)
   {
-    if (parameters->points[0].positionTenth == 0U) { mask |= 1U; }
-    if (parameters->points[parameters->pointCount - 1U].positionTenth == parameters->spanTenth)
+    if (PointPosition(parameters->points[0]) == 0) { mask |= 1U; }
+    if (PointPosition(parameters->points[parameters->pointCount - 1U]) == parameters->spanUm)
     { mask |= 2U; }
   }
   return mask;
 }
 
-/* Returns a protocol error, or NULL. All edits validate a candidate first. */
-static const char *CalibrationError(const ControlParameters *parameters)
-{
-  uint8_t i;
-  int32_t direction = 0;
-  if (parameters->pointCount > CAL_MAX_POINTS) { return "CAL_TABLE_FULL"; }
-  for (i = 0U; i < parameters->pointCount; i++)
-  {
-    const CalibrationPoint *point = &parameters->points[i];
-    if (point->positionTenth > parameters->spanTenth ||
-        point->raw < SENSOR_RAW_MIN || point->raw > SENSOR_RAW_MAX)
-    { return "CAL_POINT_RANGE"; }
-    if (i != 0U)
-    {
-      int32_t gap = (int32_t)point->raw - parameters->points[i - 1U].raw;
-      if (point->positionTenth < parameters->points[i - 1U].positionTenth + CAL_MIN_POSITION_GAP ||
-          (gap > -CAL_MIN_RAW_GAP && gap < CAL_MIN_RAW_GAP))
-      { return "CAL_SPACING"; }
-      if (direction != 0 && ((direction > 0) != (gap > 0)))
-      { return "CAL_NON_MONOTONIC"; }
-      direction = gap;
-    }
-  }
-  if (CalibrationMask(parameters) == 3U)
-  {
-    int32_t gap = (int32_t)parameters->points[parameters->pointCount - 1U].raw - parameters->points[0].raw;
-    if (gap > -100 && gap < 100) { return "ENDPOINT_SPAN_TOO_SMALL"; }
-  }
-  return NULL;
-}
-
+/* Validate edits before modifying the table. With both indexes 0xFF,
+   the same validator checks an existing table in place. */
 static CalibrationPoint EditedCalibrationPoint(const ControlParameters *parameters,
                                                 uint8_t removeIndex, uint8_t insertIndex,
                                                 CalibrationPoint replacement, uint8_t outputIndex)
@@ -322,21 +345,20 @@ static const char *CalibrationEditError(const ControlParameters *parameters,
 {
   uint8_t i;
   int32_t direction = 0;
-  CalibrationPoint previous = {0U, 0U};
-  CalibrationPoint first = {0U, 0U};
-  CalibrationPoint last = {0U, 0U};
+  CalibrationPoint previous = 0U;
+  CalibrationPoint first = 0U;
+  CalibrationPoint last = 0U;
   if (outputCount > CAL_MAX_POINTS) { return "CAL_TABLE_FULL"; }
   for (i = 0U; i < outputCount; i++)
   {
     CalibrationPoint point = EditedCalibrationPoint(parameters, removeIndex, insertIndex,
                                                     replacement, i);
-    if (point.positionTenth > parameters->spanTenth ||
-        point.raw < SENSOR_RAW_MIN || point.raw > SENSOR_RAW_MAX)
+    if (PointPosition(point) > parameters->spanUm || PointRaw(point) > SENSOR_RAW_MAX)
     { return "CAL_POINT_RANGE"; }
     if (i != 0U)
     {
-      int32_t gap = (int32_t)point.raw - previous.raw;
-      if (point.positionTenth < previous.positionTenth + CAL_MIN_POSITION_GAP ||
+      int32_t gap = (int32_t)PointRaw(point) - PointRaw(previous);
+      if (PointPosition(point) < PointPosition(previous) + CAL_MIN_POSITION_GAP_UM ||
           (gap > -CAL_MIN_RAW_GAP && gap < CAL_MIN_RAW_GAP))
       { return "CAL_SPACING"; }
       if (direction != 0 && ((direction > 0) != (gap > 0)))
@@ -347,21 +369,23 @@ static const char *CalibrationEditError(const ControlParameters *parameters,
     previous = point;
     last = point;
   }
-  if (outputCount >= 2U && first.positionTenth == 0U &&
-      last.positionTenth == parameters->spanTenth)
+  if (outputCount >= 2U && PointPosition(first) == 0 &&
+      PointPosition(last) == parameters->spanUm)
   {
-    int32_t gap = (int32_t)last.raw - first.raw;
+    int32_t gap = (int32_t)PointRaw(last) - PointRaw(first);
     if (gap > -100 && gap < 100) { return "ENDPOINT_SPAN_TOO_SMALL"; }
   }
   return NULL;
 }
 
+static const char *CalibrationError(const ControlParameters *parameters)
+{
+  return CalibrationEditError(parameters, 0xFFU, 0xFFU, 0U, parameters->pointCount);
+}
+
 static void SyncEndpoints(ControlParameters *parameters)
 {
   parameters->calibrationMask = CalibrationMask(parameters);
-  parameters->rawMin = (parameters->calibrationMask & 1U) ? (int16_t)parameters->points[0].raw : 0;
-  parameters->rawMax = (parameters->calibrationMask & 2U) ?
-      (int16_t)parameters->points[parameters->pointCount - 1U].raw : 0;
 }
 
 static void SetDefaults(void)
@@ -369,11 +393,11 @@ static void SetDefaults(void)
   memset(&g_parameters, 0, sizeof(g_parameters));
   g_parameters.magic = PARAM_MAGIC;
   g_parameters.version = PARAM_VERSION;
-  g_parameters.spanTenth = 500U;
+  g_parameters.spanUm = 50000;
   g_parameters.speedPercent = 35U;
-  g_parameters.toleranceTenth = 5U;
+  g_parameters.toleranceUm = 500U;
   g_parameters.currentLimitMa = 660U;
-  g_parameters.nearTargetTenth = DEFAULT_NEAR_TARGET_TENTH;
+  g_parameters.nearTargetUm = DEFAULT_NEAR_TARGET_UM;
   g_parameters.nearTargetDutyPercent = DEFAULT_NEAR_TARGET_DUTY;
   g_parameters.startupProtectDelay10Ms = 0U;
   g_parameters.overCurrentConfirm10Ms = DEFAULT_OVERCURRENT_CONFIRM_10MS;
@@ -385,188 +409,144 @@ static uint8_t ParametersAreValid(const ControlParameters *parameters)
   return (uint8_t)(parameters->magic == PARAM_MAGIC &&
                    parameters->version == PARAM_VERSION &&
                    parameters->checksum == ParametersChecksum(parameters) &&
-                   SettingsAreValid(parameters->spanTenth, parameters->speedPercent,
-                     parameters->toleranceTenth, parameters->currentLimitMa,
-                      (uint16_t)parameters->nearTargetTenth, (uint16_t)parameters->nearTargetDutyPercent,
+                   SettingsAreValid(parameters->spanUm, parameters->speedPercent,
+                     parameters->toleranceUm, parameters->currentLimitMa,
+                     parameters->nearTargetUm, parameters->nearTargetDutyPercent,
                      parameters->invertDirection) &&
-                   parameters->startupProtectDelay10Ms <= 255U &&
-                   parameters->overCurrentConfirm10Ms <= 255U &&
                    CalibrationError(parameters) == NULL &&
-                   parameters->calibrationMask == CalibrationMask(parameters) &&
-                   (!(parameters->calibrationMask & 1U) || parameters->rawMin == parameters->points[0].raw) &&
-                   (!(parameters->calibrationMask & 2U) ||
-                     parameters->rawMax == parameters->points[parameters->pointCount - 1U].raw));
+                   parameters->calibrationMask == CalibrationMask(parameters));
 }
 
-static uint8_t LoadVersion2Parameters(const LegacyV2Parameters *legacy)
+/* V1..V4 share their first 18 bytes. Read old-format data directly from
+   flash; conversion never needs a second 1 KiB buffer or writes the page. */
+static uint8_t LoadLegacyParameters(void)
 {
-  if (legacy->magic != PARAM_MAGIC || legacy->version != 2U ||
-      legacy->checksum != BytesChecksum(legacy, offsetof(LegacyV2Parameters, checksum)) ||
-      legacy->spanTenth < 10U || legacy->spanTenth > 5000U ||
-      !LegacySpeedIsValid(legacy->speedPercent) ||
-      legacy->toleranceTenth < 2U || legacy->toleranceTenth > 50U ||
-      legacy->currentLimitMa < 200U || legacy->currentLimitMa > 1200U ||
-      legacy->invertDirection > 1U || legacy->calibrationMask > 3U ||
-      legacy->pointCount > 11U)
+  const LegacyV4ControlParameters *v4 = (const LegacyV4ControlParameters *)PARAM_FLASH_ADDRESS;
+  const LegacyV3ControlParameters *v3 = (const LegacyV3ControlParameters *)PARAM_FLASH_ADDRESS;
+  const LegacyV2Parameters *v2 = (const LegacyV2Parameters *)PARAM_FLASH_ADDRESS;
+  const LegacyV1ControlParameters *v1 = (const LegacyV1ControlParameters *)PARAM_FLASH_ADDRESS;
+  const LegacyParameters *compact = (const LegacyParameters *)PARAM_FLASH_ADDRESS;
+  const LegacyCalibrationPoint *points = NULL;
+  uint8_t count = 0U;
+  uint8_t mask;
+  uint8_t i;
+  uint16_t speed = v4->speedPercent;
+
+  if (v4->magic != PARAM_MAGIC || v4->spanTenth < 10U || v4->spanTenth > 5000U ||
+      v4->toleranceTenth > 50U || v4->currentLimitMa > 1200U)
   { return 0U; }
 
-  g_parameters.spanTenth = legacy->spanTenth;
-  g_parameters.speedPercent = legacy->speedPercent < 25U ? 25U : legacy->speedPercent;
-  g_parameters.toleranceTenth = legacy->toleranceTenth;
-  g_parameters.currentLimitMa = legacy->currentLimitMa;
-  g_parameters.nearTargetTenth = DEFAULT_NEAR_TARGET_TENTH;
-  g_parameters.nearTargetDutyPercent = DEFAULT_NEAR_TARGET_DUTY;
-  g_parameters.startupProtectDelay10Ms = 0U;
-  /* V2 used the previous bridge-channel mapping. */
-  g_parameters.invertDirection = (uint8_t)(legacy->invertDirection ^ 1U);
-  g_parameters.pointCount = legacy->pointCount;
-  memcpy(g_parameters.points, legacy->points,
-         (size_t)legacy->pointCount * sizeof(CalibrationPoint));
-  if (CalibrationError(&g_parameters) != NULL ||
-      CalibrationMask(&g_parameters) != legacy->calibrationMask ||
-      ((legacy->calibrationMask & 1U) && g_parameters.points[0].raw != (uint16_t)legacy->rawMin) ||
-      ((legacy->calibrationMask & 2U) &&
-       g_parameters.points[g_parameters.pointCount - 1U].raw != (uint16_t)legacy->rawMax))
+  if (v4->version <= 3U)
   {
-    return 0U;
+    if (!LegacySpeedIsValid(speed) ||
+        (v4->version <= 2U && (v4->toleranceTenth < 2U || v4->currentLimitMa < 200U)))
+    { return 0U; }
+    if (speed < 25U) { speed = 25U; }
   }
-  SyncEndpoints(&g_parameters);
-  return 1U;
+  if (speed < 25U || speed > 100U) { return 0U; }
+  g_parameters.spanUm = v4->spanTenth * UM_PER_LEGACY_TENTH;
+  g_parameters.speedPercent = (uint8_t)speed;
+  g_parameters.toleranceUm = (uint16_t)(v4->toleranceTenth * UM_PER_LEGACY_TENTH);
+  g_parameters.currentLimitMa = v4->currentLimitMa;
+
+  if (v4->version == 4U &&
+      v4->checksum == BytesChecksum(v4, offsetof(LegacyV4ControlParameters, checksum)))
+  {
+    if (v4->pointCount > CAL_MAX_POINTS || v4->nearTargetTenth < 1U || v4->nearTargetTenth > 100U)
+    { return 0U; }
+    g_parameters.nearTargetUm = (uint16_t)(v4->nearTargetTenth * UM_PER_LEGACY_TENTH);
+    g_parameters.nearTargetDutyPercent = v4->nearTargetDutyPercent;
+    g_parameters.startupProtectDelay10Ms = v4->startupProtectDelay10Ms;
+    g_parameters.overCurrentConfirm10Ms = v4->overCurrentConfirm10Ms;
+    g_parameters.invertDirection = v4->invertDirection;
+    mask = v4->calibrationMask;
+    count = v4->pointCount;
+    points = v4->points;
+  }
+  else if (v3->version == 3U &&
+           v3->checksum == BytesChecksum(v3, offsetof(LegacyV3ControlParameters, checksum)))
+  {
+    if (v3->pointCount > CAL_MAX_POINTS || v3->nearTargetTenth < 1U || v3->nearTargetTenth > 100U ||
+        v3->nearTargetDutyPercent > 100U)
+    { return 0U; }
+    g_parameters.nearTargetUm = (uint16_t)(v3->nearTargetTenth * UM_PER_LEGACY_TENTH);
+    g_parameters.nearTargetDutyPercent = (uint8_t)v3->nearTargetDutyPercent;
+    g_parameters.startupProtectDelay10Ms = v3->startupProtectDelay10Ms;
+    g_parameters.invertDirection = v3->invertDirection;
+    mask = v3->calibrationMask;
+    count = v3->pointCount;
+    points = v3->points;
+  }
+  else if (v2->version == 2U &&
+           v2->checksum == BytesChecksum(v2, offsetof(LegacyV2Parameters, checksum)))
+  {
+    if (v2->pointCount > 11U) { return 0U; }
+    /* V1/V2 tables used the previous bridge-channel mapping. */
+    g_parameters.invertDirection = (uint8_t)(v2->invertDirection ^ 1U);
+    mask = v2->calibrationMask;
+    count = v2->pointCount;
+    points = v2->points;
+  }
+  else if (v1->version == 1U &&
+           v1->checksum == BytesChecksum(v1, offsetof(LegacyV1ControlParameters, checksum)))
+  {
+    if (v1->pointCount > 250U) { return 0U; }
+    g_parameters.invertDirection = (uint8_t)(v1->invertDirection ^ 1U);
+    mask = v1->calibrationMask;
+    count = v1->pointCount;
+    points = v1->points;
+  }
+  else if (compact->version == 1U &&
+           compact->checksum == BytesChecksum(compact, offsetof(LegacyParameters, checksum)))
+  {
+    g_parameters.invertDirection = compact->invertDirection;
+    mask = compact->calibrationMask;
+    if (mask & 1U)
+    {
+      if ((uint16_t)compact->rawMin > SENSOR_RAW_MAX) { return 0U; }
+      g_parameters.points[count++] = PackPoint(0, (uint16_t)compact->rawMin);
+    }
+    if (mask & 2U)
+    {
+      if ((uint16_t)compact->rawMax > SENSOR_RAW_MAX) { return 0U; }
+      g_parameters.points[count++] = PackPoint(g_parameters.spanUm, (uint16_t)compact->rawMax);
+    }
+  }
+  else { return 0U; }
+
+  g_parameters.pointCount = count > CAL_MAX_POINTS ? CAL_MAX_POINTS : count;
+  if (points != NULL)
+  {
+    for (i = 0U; i < g_parameters.pointCount; i++)
+    {
+      /* A full V1 table had 250 points. Keep both endpoints. */
+      uint8_t source = (count > CAL_MAX_POINTS && i == CAL_MAX_POINTS - 1U) ?
+                       (uint8_t)(count - 1U) : i;
+      if (points[source].positionTenth > v4->spanTenth || points[source].raw > SENSOR_RAW_MAX)
+      { return 0U; }
+      g_parameters.points[i] = PackPoint(points[source].positionTenth * UM_PER_LEGACY_TENTH,
+                                        points[source].raw);
+    }
+  }
+  g_parameters.calibrationMask = mask;
+  g_parameters.checksum = ParametersChecksum(&g_parameters);
+  return (uint8_t)(ParametersAreValid(&g_parameters) &&
+                   (!(mask & 1U) || PointRaw(g_parameters.points[0]) == v4->rawMin) &&
+                   (!(mask & 2U) ||
+                     PointRaw(g_parameters.points[g_parameters.pointCount - 1U]) == v4->rawMax));
 }
 
 static void LoadParameters(void)
 {
   const ControlParameters *saved = (const ControlParameters *)PARAM_FLASH_ADDRESS;
-  const LegacyV3ControlParameters *legacyV3 =
-      (const LegacyV3ControlParameters *)PARAM_FLASH_ADDRESS;
-  const LegacyV1ControlParameters *legacyV1 =
-      (const LegacyV1ControlParameters *)PARAM_FLASH_ADDRESS;
-  uint8_t i;
-
   if (ParametersAreValid(saved))
   {
     memcpy(&g_parameters, saved, sizeof(g_parameters));
     g_parametersDirty = 0U;
+    return;
   }
-  else if (legacyV3->magic == PARAM_MAGIC && legacyV3->version == 3U &&
-           legacyV3->checksum == BytesChecksum(legacyV3, offsetof(LegacyV3ControlParameters, checksum)) &&
-           legacyV3->pointCount <= 249U &&
-           legacyV3->spanTenth >= 10U && legacyV3->spanTenth <= 5000U &&
-           LegacySpeedIsValid(legacyV3->speedPercent) &&
-           legacyV3->toleranceTenth <= 50U && legacyV3->currentLimitMa <= 1200U &&
-           legacyV3->nearTargetTenth >= NEAR_TARGET_MIN_TENTH &&
-           legacyV3->nearTargetTenth <= NEAR_TARGET_MAX_TENTH &&
-           legacyV3->nearTargetDutyPercent >= 25U && legacyV3->nearTargetDutyPercent <= 100U &&
-           legacyV3->invertDirection <= 1U && legacyV3->startupProtectDelay10Ms <= 255U &&
-           legacyV3->calibrationMask <= 3U)
-  {
-    g_parameters.spanTenth = legacyV3->spanTenth;
-    g_parameters.speedPercent = legacyV3->speedPercent < 25U ? 25U : legacyV3->speedPercent;
-    g_parameters.toleranceTenth = legacyV3->toleranceTenth;
-    g_parameters.currentLimitMa = legacyV3->currentLimitMa;
-    g_parameters.nearTargetTenth = (uint8_t)legacyV3->nearTargetTenth;
-    g_parameters.nearTargetDutyPercent = (uint8_t)legacyV3->nearTargetDutyPercent;
-    g_parameters.invertDirection = legacyV3->invertDirection;
-    g_parameters.calibrationMask = legacyV3->calibrationMask;
-    g_parameters.pointCount = legacyV3->pointCount;
-    g_parameters.startupProtectDelay10Ms = legacyV3->startupProtectDelay10Ms;
-    g_parameters.overCurrentConfirm10Ms = DEFAULT_OVERCURRENT_CONFIRM_10MS;
-    memcpy(g_parameters.points, legacyV3->points,
-           (size_t)legacyV3->pointCount * sizeof(CalibrationPoint));
-    SyncEndpoints(&g_parameters);
-    g_parameters.checksum = ParametersChecksum(&g_parameters);
-    if (ParametersAreValid(&g_parameters)) { g_parametersDirty = 1U; }
-    else { SetDefaults(); }
-  }
-  else if (legacyV1->magic == PARAM_MAGIC && legacyV1->version == 1U &&
-           legacyV1->checksum == BytesChecksum(legacyV1, offsetof(LegacyV1ControlParameters, checksum)))
-  {
-    /* V1 used 250 points and did not store approach settings. V3 reserves
-       four bytes for those settings; if all 250 slots were used, retain the
-       two endpoints and omit the penultimate interior point. */
-    if (legacyV1->pointCount > 250U ||
-        legacyV1->spanTenth < 10U || legacyV1->spanTenth > 5000U ||
-        !LegacySpeedIsValid(legacyV1->speedPercent) ||
-        legacyV1->toleranceTenth < 2U || legacyV1->toleranceTenth > 50U ||
-        legacyV1->currentLimitMa < 200U || legacyV1->currentLimitMa > 1200U ||
-        legacyV1->invertDirection > 1U)
-    {
-      SetDefaults();
-      return;
-    }
-    g_parameters.spanTenth = legacyV1->spanTenth;
-    g_parameters.speedPercent = legacyV1->speedPercent < 25U ? 25U : legacyV1->speedPercent;
-    g_parameters.toleranceTenth = legacyV1->toleranceTenth;
-    g_parameters.currentLimitMa = legacyV1->currentLimitMa;
-    g_parameters.nearTargetTenth = DEFAULT_NEAR_TARGET_TENTH;
-    g_parameters.nearTargetDutyPercent = DEFAULT_NEAR_TARGET_DUTY;
-    g_parameters.startupProtectDelay10Ms = 0U;
-    g_parameters.invertDirection = legacyV1->invertDirection;
-    g_parameters.rawMin = legacyV1->rawMin;
-    g_parameters.rawMax = legacyV1->rawMax;
-    g_parameters.calibrationMask = legacyV1->calibrationMask;
-    g_parameters.pointCount = legacyV1->pointCount > CAL_MAX_POINTS ?
-                               CAL_MAX_POINTS : legacyV1->pointCount;
-    for (i = 0U; i < g_parameters.pointCount; i++)
-    {
-      uint8_t source = (uint8_t)(legacyV1->pointCount > CAL_MAX_POINTS && i == CAL_MAX_POINTS - 1U ?
-                                 legacyV1->pointCount - 1U : i);
-      g_parameters.points[i] = legacyV1->points[source];
-    }
-    g_parameters.version = PARAM_VERSION;
-    /* V1 had the previous bridge-channel mapping. Preserve its physical direction. */
-    g_parameters.invertDirection ^= 1U;
-    g_parameters.checksum = ParametersChecksum(&g_parameters);
-    if (ParametersAreValid(&g_parameters))
-    {
-      g_parametersDirty = 1U;
-    }
-    else
-    {
-      SetDefaults();
-    }
-  }
-  else
-  {
-    const LegacyV2Parameters *legacyV2 = (const LegacyV2Parameters *)PARAM_FLASH_ADDRESS;
-    const LegacyParameters *legacy = (const LegacyParameters *)PARAM_FLASH_ADDRESS;
-    SetDefaults();
-    if (LoadVersion2Parameters(legacyV2))
-    {
-      return;
-    }
-    SetDefaults();
-    if (legacy->magic == PARAM_MAGIC && legacy->version == 1U &&
-        legacy->checksum == BytesChecksum(legacy, offsetof(LegacyParameters, checksum)) &&
-        legacy->spanTenth >= 10U && legacy->spanTenth <= 5000U &&
-        LegacySpeedIsValid(legacy->speedPercent) &&
-        legacy->toleranceTenth >= 2U && legacy->toleranceTenth <= 50U &&
-        legacy->currentLimitMa >= 200U && legacy->currentLimitMa <= 1200U &&
-        legacy->invertDirection <= 1U && legacy->calibrationMask <= 3U)
-    {
-      g_parameters.spanTenth = legacy->spanTenth;
-      g_parameters.speedPercent = legacy->speedPercent < 25U ? 25U : legacy->speedPercent;
-      g_parameters.toleranceTenth = legacy->toleranceTenth;
-      g_parameters.currentLimitMa = legacy->currentLimitMa;
-      g_parameters.nearTargetTenth = DEFAULT_NEAR_TARGET_TENTH;
-      g_parameters.nearTargetDutyPercent = DEFAULT_NEAR_TARGET_DUTY;
-      g_parameters.startupProtectDelay10Ms = 0U;
-      g_parameters.invertDirection = legacy->invertDirection;
-      if (legacy->calibrationMask & 1U)
-      {
-        g_parameters.points[0].raw = (uint16_t)legacy->rawMin;
-        g_parameters.pointCount = 1U;
-      }
-      if (legacy->calibrationMask & 2U)
-      {
-        CalibrationPoint *point = &g_parameters.points[g_parameters.pointCount++];
-        point->raw = (uint16_t)legacy->rawMax;
-        point->positionTenth = legacy->spanTenth;
-      }
-      if (CalibrationError(&g_parameters) != NULL) { SetDefaults(); }
-      else { SyncEndpoints(&g_parameters); }
-    }
-  }
+  SetDefaults();
+  if (!LoadLegacyParameters()) { SetDefaults(); }
 }
 
 static HAL_StatusTypeDef SaveParameters(void)
@@ -651,7 +631,7 @@ static void LatchFault(MotionFault fault)
 {
   StopDrive();
   g_fault = fault;
-  g_targetTenth = -1;
+  g_targetUm = -1;
 }
 
 static void SendText(const char *text)
@@ -670,40 +650,37 @@ static void SendText(const char *text)
 
 static void SendNumber(int32_t value)
 {
-  char digits[11];
-  uint8_t count = 0U;
-  uint32_t magnitude;
-
-  if (value < 0)
-  {
-    SendText("-");
-    magnitude = (uint32_t)(-(value + 1)) + 1U;
-  }
-  else
-  {
-    magnitude = (uint32_t)value;
-  }
+  /* One UART write per number keeps full 249-point lists responsive. */
+  char digits[12];
+  char *cursor = digits + sizeof(digits);
+  uint32_t magnitude = value < 0 ? 0U - (uint32_t)value : (uint32_t)value;
+  *--cursor = '\0';
   do
   {
-    digits[count++] = (char)('0' + magnitude % 10U);
+    *--cursor = (char)('0' + magnitude % 10U);
     magnitude /= 10U;
-  } while (magnitude != 0U && count < sizeof(digits));
-  while (count > 0U)
-  {
-    char digit = digits[--count];
-    (void)HAL_UART_Transmit(&huart1, (uint8_t *)&digit, 1U, 5U);
-  }
+  } while (magnitude != 0U);
+  if (value < 0) { *--cursor = '-'; }
+  SendText(cursor);
 }
 
-static void SendAck(const char *result, const char *detail)
+static void SendField(int32_t value)
 {
-  SendText("A,");
-  SendText(result);
-  if (detail != NULL && detail[0] != '\0')
-  {
-    SendText(",");
-    SendText(detail);
-  }
+  SendNumber(value);
+  SendText(",");
+}
+
+static void SendOk(const char *detail)
+{
+  SendText("A,OK,");
+  SendText(detail);
+  SendText("\r\n");
+}
+
+static void SendError(const char *detail)
+{
+  SendText("A,ERR,");
+  SendText(detail);
   SendText("\r\n");
 }
 
@@ -724,7 +701,7 @@ static uint8_t ReadAdcAverage(uint16_t *position, uint16_t *current, uint8_t *po
     }
     {
       uint32_t raw = HAL_ADC_GetValue(&hadc);
-      if (raw < SENSOR_RAW_MIN || raw > SENSOR_RAW_MAX ||
+      if (raw > SENSOR_RAW_MAX ||
           !IsRawPositionPlausible((uint16_t)raw))
       { rawInvalid = 1U; }
       positionSum += raw;
@@ -755,93 +732,90 @@ static uint8_t IsRawPositionPlausible(uint16_t raw)
 
   if (g_parameters.calibrationMask == 3U)
   {
-    int32_t endpointLow = g_parameters.rawMin < g_parameters.rawMax ?
-                          g_parameters.rawMin : g_parameters.rawMax;
-    int32_t endpointHigh = g_parameters.rawMin > g_parameters.rawMax ?
-                           g_parameters.rawMin : g_parameters.rawMax;
+    int32_t start = PointRaw(g_parameters.points[0]);
+    int32_t end = PointRaw(g_parameters.points[g_parameters.pointCount - 1U]);
+    int32_t endpointLow = start < end ? start : end;
+    int32_t endpointHigh = start > end ? start : end;
     low = endpointLow - SENSOR_CAL_MARGIN;
     high = endpointHigh + SENSOR_CAL_MARGIN;
   }
 
-  return (uint8_t)(raw >= SENSOR_RAW_MIN && raw <= SENSOR_RAW_MAX &&
+  return (uint8_t)(raw <= SENSOR_RAW_MAX &&
                    raw >= low && raw <= high);
 }
 
 static void RefreshPosition(void)
 {
   uint8_t i;
-  const CalibrationPoint *left;
-  const CalibrationPoint *right;
-  int32_t numerator;
-  int32_t denominator;
+  CalibrationPoint left, right;
+  uint8_t ascending;
+  int32_t rawOffset;
+  uint32_t rawGap, distance;
 
   g_sensorValid = (uint8_t)(!g_feedbackFaultLatched &&
                              IsRawPositionPlausible(g_positionRaw));
   if (!g_sensorValid || g_parameters.calibrationMask != 3U)
   {
-    g_positionTenth = -1;
+    g_positionUm = -1;
     g_targetReached = 0U;
     return;
   }
 
-  /* Extrapolate only within the plausibility margin, then clamp mechanical ends. */
+  /* Locate the bracketing pair for either direction of ADC travel. */
+  ascending = (uint8_t)(PointRaw(g_parameters.points[0]) <
+                        PointRaw(g_parameters.points[g_parameters.pointCount - 1U]));
   i = 1U;
   while (i < g_parameters.pointCount - 1U &&
-         ((g_parameters.rawMax > g_parameters.rawMin && g_positionRaw > g_parameters.points[i].raw) ||
-          (g_parameters.rawMax < g_parameters.rawMin && g_positionRaw < g_parameters.points[i].raw)))
+         (ascending ? g_positionRaw > PointRaw(g_parameters.points[i]) :
+                      g_positionRaw < PointRaw(g_parameters.points[i])))
   { i++; }
-  left = &g_parameters.points[i - 1U];
-  right = &g_parameters.points[i];
-  numerator = ((int32_t)g_positionRaw - left->raw) * (right->positionTenth - left->positionTenth);
-  denominator = (int32_t)right->raw - left->raw;
-  if (denominator < 0) { numerator = -numerator; denominator = -denominator; }
-  g_positionTenth = left->positionTenth +
-      (numerator >= 0 ? (numerator + denominator / 2) / denominator :
-                        (numerator - denominator / 2) / denominator);
-  if (g_positionTenth < 0)
+  left = g_parameters.points[i - 1U];
+  right = g_parameters.points[i];
+  rawOffset = ascending ? (int32_t)g_positionRaw - PointRaw(left) :
+                         (int32_t)PointRaw(left) - g_positionRaw;
+  rawGap = ascending ? (uint32_t)PointRaw(right) - PointRaw(left) :
+                       (uint32_t)PointRaw(left) - PointRaw(right);
+  /* Clamp beyond the endpoints before interpolating. All products fit:
+     4095 * 500000 + 2047 < INT32_MAX. Use only unsigned division on M0. */
+  if (rawOffset <= 0) { g_positionUm = PointPosition(left); }
+  else if ((uint32_t)rawOffset >= rawGap) { g_positionUm = PointPosition(right); }
+  else
   {
-    g_positionTenth = 0;
+    distance = (uint32_t)(PointPosition(right) - PointPosition(left));
+    g_positionUm = PointPosition(left) +
+        (int32_t)(((uint32_t)rawOffset * distance + rawGap / 2U) / rawGap);
   }
-  else if (g_positionTenth > g_parameters.spanTenth)
-  {
-    g_positionTenth = g_parameters.spanTenth;
-  }
-  if (g_targetReached && (g_targetTenth < 0 ||
-      g_positionTenth > g_targetTenth + g_parameters.toleranceTenth ||
-      g_positionTenth < g_targetTenth - g_parameters.toleranceTenth))
+  if (g_targetReached && (g_targetUm < 0 ||
+      g_positionUm > g_targetUm + g_parameters.toleranceUm ||
+      g_positionUm < g_targetUm - g_parameters.toleranceUm))
   { g_targetReached = 0U; }
 }
 
-static uint8_t ParseTenth(const char *text, int32_t *value)
+/* Commands use decimal millimetres. Reject excess digits rather than rounding. */
+static uint8_t ParseMm(const char *text, int32_t *value)
 {
-  uint32_t whole = 0U;
-  uint8_t decimals = 0U;
-  const char *cursor = text;
-
-  if (*cursor < '0' || *cursor > '9')
+  int32_t number = 0;
+  uint8_t remaining = 3U;
+  if (*text < '0' || *text > '9') { return 0U; }
+  while (*text >= '0' && *text <= '9')
   {
-    return 0U;
+    number = number * 10 + (*text++ - '0');
+    if (number > SPAN_MAX_UM / UM_PER_MM) { return 0U; }
   }
-  while (*cursor >= '0' && *cursor <= '9')
+  if (*text == '.')
   {
-    whole = whole * 10U + (uint32_t)(*cursor - '0');
-    if (whole > 10000U)
+    text++;
+    if (*text < '0' || *text > '9') { return 0U; }
+    while (remaining != 0U && *text >= '0' && *text <= '9')
     {
-      return 0U;
+      number = number * 10 + (*text++ - '0');
+      remaining--;
     }
-    cursor++;
   }
-  if (*cursor == '.')
-  {
-    cursor++;
-    if (*cursor < '0' || *cursor > '9') { return 0U; }
-    decimals = (uint8_t)(*cursor++ - '0');
-  }
-  if (*cursor != '\0' || (cursor == text))
-  {
-    return 0U;
-  }
-  *value = (int32_t)(whole * 10U + decimals);
+  if (*text != '\0') { return 0U; }
+  while (remaining != 0U) { number *= 10; remaining--; }
+  if (number > SPAN_MAX_UM) { return 0U; }
+  *value = number;
   return 1U;
 }
 
@@ -875,7 +849,7 @@ static void MarkConfigurationChanged(void)
 {
   g_parametersDirty = 1U;
   g_targetReached = 0U;
-  g_targetTenth = -1;
+  g_targetUm = -1;
   SyncEndpoints(&g_parameters);
   RefreshPosition();
 }
@@ -887,15 +861,15 @@ static uint8_t CaptureRaw(uint16_t *raw, uint16_t *lowOut, uint16_t *highOut)
   uint32_t sum = 0U;
   uint8_t i;
   if (g_mode != MODE_IDLE || !g_adcValid || g_fault != FAULT_NONE ||
-      g_positionRaw < SENSOR_RAW_MIN || g_positionRaw > SENSOR_RAW_MAX ||
+      g_positionRaw > SENSOR_RAW_MAX ||
       (uint32_t)(HAL_GetTick() - g_lastSampleTick) > 100U)
   {
-    SendAck("ERR", "SENSOR_OR_MOTION");
+    SendError("SENSOR_OR_MOTION");
     return 0U;
   }
   if (g_captureCount < CAPTURE_SAMPLE_COUNT)
   {
-    SendAck("ERR", "SENSOR_UNSTABLE");
+    SendError("SENSOR_UNSTABLE");
     return 0U;
   }
   for (i = 0U; i < CAPTURE_SAMPLE_COUNT; i++)
@@ -905,9 +879,9 @@ static uint8_t CaptureRaw(uint16_t *raw, uint16_t *lowOut, uint16_t *highOut)
     if (value > high) { high = value; }
     sum += value;
   }
-  if (high - low > CAPTURE_MAX_SPREAD)
+  if ((uint16_t)(high - low) > CAPTURE_MAX_SPREAD)
   {
-    SendAck("ERR", "SENSOR_UNSTABLE");
+    SendError("SENSOR_UNSTABLE");
     return 0U;
   }
   /* Drop the single low and high outlier before averaging the stable window. */
@@ -918,7 +892,7 @@ static uint8_t CaptureRaw(uint16_t *raw, uint16_t *lowOut, uint16_t *highOut)
   return 1U;
 }
 
-static void CommandCalibration(uint16_t position, const char *ack)
+static void CommandCalibration(int32_t position, const char *ack)
 {
   uint16_t raw;
   const char *error;
@@ -926,28 +900,28 @@ static void CommandCalibration(uint16_t position, const char *ack)
   error = ApplyCalibrationPoint(0U, 0U, position, raw);
   if (error != NULL)
   {
-    SendAck("ERR", error);
+    SendError(error);
     return;
   }
-  SendAck("OK", ack);
+  SendOk(ack);
 }
 
-static void StartMeasureCalibrationPoint(uint16_t position)
+static void StartMeasureCalibrationPoint(int32_t position)
 {
-  if (position > g_parameters.spanTenth)
+  if (position < 0 || position > g_parameters.spanUm)
   {
-    SendAck("ERR", "CAL_POINT_RANGE");
+    SendError("CAL_POINT_RANGE");
     return;
   }
   if (g_mode != MODE_IDLE || g_fault != FAULT_NONE || !g_sensorValid ||
-      g_positionRaw < SENSOR_RAW_MIN || g_positionRaw > SENSOR_RAW_MAX)
+      g_positionRaw > SENSOR_RAW_MAX)
   {
-    SendAck("ERR", "SENSOR_OR_MOTION");
+    SendError("SENSOR_OR_MOTION");
     return;
   }
   if (!g_adcValid || (uint32_t)(HAL_GetTick() - g_lastSampleTick) > 100U)
   {
-    SendAck("ERR", "ADC_ERROR");
+    SendError("ADC_ERROR");
     return;
   }
   g_measurePosition = position;
@@ -961,14 +935,25 @@ static void CompleteMeasureCalibrationPoint(void)
   uint16_t raw, low, high;
   if (!CaptureRaw(&raw, &low, &high)) { return; }
   SendText("A,OK,CAL_MEASURED,");
-  SendNumber(g_measurePosition); SendText(",");
-  SendNumber(raw); SendText(",");
-  SendNumber(low); SendText(",");
+  SendField(g_measurePosition);
+  SendField(raw);
+  SendField(low);
   SendNumber(high); SendText("\r\n");
 }
 
-static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, uint16_t oldPosition,
-                                         uint16_t position, uint16_t raw)
+/* Keep table moves aligned. Each calibration point is one 32-bit word. */
+static void RemoveCalibrationAt(uint8_t index)
+{
+  g_parameters.pointCount--;
+  for (; index < g_parameters.pointCount; index++)
+  {
+    g_parameters.points[index] = g_parameters.points[index + 1U];
+  }
+  g_parameters.points[index] = 0U;
+}
+
+static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, int32_t oldPosition,
+                                         int32_t position, uint16_t raw)
 {
   uint8_t removeIndex = 0xFFU;
   uint8_t insertIndex = 0U;
@@ -978,13 +963,13 @@ static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, uint16_t oldP
   CalibrationPoint replacement;
   const char *error;
 
-  if (position > g_parameters.spanTenth || raw < SENSOR_RAW_MIN || raw > SENSOR_RAW_MAX)
+  if (position < 0 || position > g_parameters.spanUm || raw > SENSOR_RAW_MAX)
   { return "CAL_POINT_RANGE"; }
   if (oldPositionValid)
   {
     for (i = 0U; i < g_parameters.pointCount; i++)
     {
-      if (g_parameters.points[i].positionTenth == oldPosition) { removeIndex = i; break; }
+      if (PointPosition(g_parameters.points[i]) == oldPosition) { removeIndex = i; break; }
     }
     if (removeIndex == 0xFFU) { return "CAL_POINT_NOT_FOUND"; }
   }
@@ -992,7 +977,7 @@ static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, uint16_t oldP
   {
     for (i = 0U; i < g_parameters.pointCount; i++)
     {
-      if (g_parameters.points[i].positionTenth == position) { removeIndex = i; break; }
+      if (PointPosition(g_parameters.points[i]) == position) { removeIndex = i; break; }
     }
   }
 
@@ -1000,46 +985,40 @@ static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, uint16_t oldP
   for (i = 0U; i < g_parameters.pointCount; i++)
   {
     if (i == removeIndex) { continue; }
-    if (g_parameters.points[i].positionTenth == position) { return "CAL_POINT_EXISTS"; }
-    if (g_parameters.points[i].positionTenth < position) { insertIndex++; }
+    if (PointPosition(g_parameters.points[i]) == position) { return "CAL_POINT_EXISTS"; }
+    if (PointPosition(g_parameters.points[i]) < position) { insertIndex++; }
   }
   outputCount = (uint8_t)(remainingCount + 1U);
   if (outputCount > CAL_MAX_POINTS) { return "CAL_TABLE_FULL"; }
-  replacement.positionTenth = position;
-  replacement.raw = raw;
+  replacement = PackPoint(position, raw);
   error = CalibrationEditError(&g_parameters, removeIndex, insertIndex, replacement, outputCount);
   if (error != NULL) { return error; }
 
-  if (removeIndex != 0xFFU)
+  if (removeIndex != 0xFFU) { RemoveCalibrationAt(removeIndex); }
+  for (i = g_parameters.pointCount; i > insertIndex; i--)
   {
-    memmove(&g_parameters.points[removeIndex], &g_parameters.points[removeIndex + 1U],
-            (size_t)(g_parameters.pointCount - removeIndex - 1U) * sizeof(CalibrationPoint));
-    g_parameters.pointCount--;
+    g_parameters.points[i] = g_parameters.points[i - 1U];
   }
-  memmove(&g_parameters.points[insertIndex + 1U], &g_parameters.points[insertIndex],
-          (size_t)(g_parameters.pointCount - insertIndex) * sizeof(CalibrationPoint));
   g_parameters.points[insertIndex] = replacement;
   g_parameters.pointCount++;
   MarkConfigurationChanged();
   return NULL;
 }
 
-static void DeleteCalibration(uint16_t position)
+static void DeleteCalibration(int32_t position)
 {
   uint8_t i;
   for (i = 0U; i < g_parameters.pointCount; i++)
   {
-    if (g_parameters.points[i].positionTenth == position)
+    if (PointPosition(g_parameters.points[i]) == position)
     {
-      g_parameters.pointCount--;
-      for (; i < g_parameters.pointCount; i++) { g_parameters.points[i] = g_parameters.points[i + 1U]; }
-      memset(&g_parameters.points[g_parameters.pointCount], 0, sizeof(CalibrationPoint));
+      RemoveCalibrationAt(i);
       MarkConfigurationChanged();
-      SendAck("OK", "CAL_DELETED");
+      SendOk("CAL_DELETED");
       return;
     }
   }
-  SendAck("ERR", "CAL_POINT_NOT_FOUND");
+  SendError("CAL_POINT_NOT_FOUND");
 }
 
 static void SendCalibration(void)
@@ -1048,18 +1027,17 @@ static void SendCalibration(void)
   SendText("C,"); SendNumber(g_parameters.pointCount);
   for (i = 0U; i < g_parameters.pointCount; i++)
   {
-    SendText(","); SendNumber(g_parameters.points[i].positionTenth);
-    SendText(","); SendNumber(g_parameters.points[i].raw);
+    SendText(","); SendNumber(PointPosition(g_parameters.points[i]));
+    SendText(","); SendNumber(PointRaw(g_parameters.points[i]));
   }
   SendText("\r\n");
-  SendAck("OK", "CAL_LIST");
+  SendOk("CAL_LIST");
 }
 
 static void ClearCalibration(void)
 {
   g_parameters.pointCount = 0U;
   memset(g_parameters.points, 0, sizeof(g_parameters.points));
-  SyncEndpoints(&g_parameters);
   MarkConfigurationChanged();
 }
 
@@ -1082,12 +1060,12 @@ static void StartJog(uint8_t extend)
   uint32_t now = HAL_GetTick();
   if (g_fault != FAULT_NONE)
   {
-    SendAck("ERR", "FAULT_LATCHED");
+    SendError("FAULT_LATCHED");
     return;
   }
   if (!g_adcValid || (uint32_t)(now - g_lastSampleTick) > 100U)
   {
-    SendAck("ERR", "ADC_ERROR");
+    SendError("ADC_ERROR");
     return;
   }
   /* Same-direction lease renewal must not reset the stall observation. */
@@ -1099,8 +1077,8 @@ static void StartJog(uint8_t extend)
   g_mode = requested;
   g_targetReached = 0U;
   g_lastJogCommandTick = now;
-  g_targetTenth = -1;
-  SendAck("OK", extend ? "JOG_EXTEND" : "JOG_RETRACT");
+  g_targetUm = -1;
+  SendOk(extend ? "JOG_EXTEND" : "JOG_RETRACT");
 }
 
 static uint8_t SplitArguments(char *text, char **tokens, uint8_t count)
@@ -1123,9 +1101,9 @@ static void ProcessCommand(char *line)
 {
   char *argument;
   char *tokens[3];
-  int32_t valueTenth;
-  int32_t oldPositionTenth;
-  int32_t newPositionTenth;
+  int32_t valueUm;
+  int32_t oldPositionUm;
+  int32_t newPositionUm;
   uint16_t unsignedValue;
   uint16_t rawValue;
   const char *calibrationError;
@@ -1144,26 +1122,26 @@ static void ProcessCommand(char *line)
       strcmp(line, "PING") != 0 && strcmp(line, "STATUS") != 0 &&
       strcmp(line, "CLEAR_FAULT") != 0)
   {
-    SendAck("ERR", "CAL_MEASURE_BUSY");
+    SendError("CAL_MEASURE_BUSY");
     return;
   }
   if (g_mode != MODE_IDLE && (strncmp(line, "SET ", 4U) == 0 || strncmp(line, "CAL_", 4U) == 0))
   {
-    SendAck("ERR", "STOP_BEFORE_CONFIG");
+    SendError("STOP_BEFORE_CONFIG");
     return;
   }
 
   if (strcmp(line, "PING") == 0 || strcmp(line, "STATUS") == 0)
   {
-    SendAck("OK", "READY_3PIN_V7");
+    SendOk("READY_3PIN_V8");
   }
   else if (strcmp(line, "STOP") == 0)
   {
     StopDrive();
     g_measurePending = 0U;
     g_captureCount = 0U;
-    g_targetTenth = -1;
-    SendAck("OK", "STOPPED");
+    g_targetUm = -1;
+    SendOk("STOPPED");
   }
   else if (strcmp(line, "CAL_MIN") == 0)
   {
@@ -1171,7 +1149,7 @@ static void ProcessCommand(char *line)
   }
   else if (strcmp(line, "CAL_MAX") == 0)
   {
-    CommandCalibration(g_parameters.spanTenth, "CAL_MAX");
+    CommandCalibration(g_parameters.spanUm, "CAL_MAX");
   }
   else if (strcmp(line, "CAL_LIST") == 0)
   {
@@ -1179,86 +1157,86 @@ static void ProcessCommand(char *line)
   }
   else if (strncmp(line, "CAL_MEASURE ", 12U) == 0)
   {
-    if (!ParseTenth(line + 12U, &valueTenth) || valueTenth > g_parameters.spanTenth)
-    { SendAck("ERR", "CAL_POINT_RANGE"); }
-    else { StartMeasureCalibrationPoint((uint16_t)valueTenth); }
+    if (!ParseMm(line + 12U, &valueUm) || valueUm > g_parameters.spanUm)
+    { SendError("CAL_POINT_RANGE"); }
+    else { StartMeasureCalibrationPoint(valueUm); }
   }
   else if (strncmp(line, "CAL_POINT ", 10U) == 0 || strncmp(line, "CAL_DELETE ", 11U) == 0)
   {
     uint8_t deleting = (uint8_t)(line[4] == 'D');
-    if (!ParseTenth(line + (deleting ? 11U : 10U), &valueTenth) || valueTenth > g_parameters.spanTenth)
-    { SendAck("ERR", "CAL_POINT_RANGE"); }
-    else if (deleting) { DeleteCalibration((uint16_t)valueTenth); }
-    else { CommandCalibration((uint16_t)valueTenth, "CAL_POINT"); }
+    if (!ParseMm(line + (deleting ? 11U : 10U), &valueUm) || valueUm > g_parameters.spanUm)
+    { SendError("CAL_POINT_RANGE"); }
+    else if (deleting) { DeleteCalibration(valueUm); }
+    else { CommandCalibration(valueUm, "CAL_POINT"); }
   }
   else if (strncmp(line, "CAL_SET ", 8U) == 0)
   {
     if (!SplitArguments(line + 8U, tokens, 2U) ||
-        !ParseTenth(tokens[0], &valueTenth) ||
-        !ParseUnsigned(tokens[1], &rawValue) || valueTenth > g_parameters.spanTenth)
-    { SendAck("ERR", "CAL_POINT_RANGE"); }
+        !ParseMm(tokens[0], &valueUm) ||
+        !ParseUnsigned(tokens[1], &rawValue) || valueUm > g_parameters.spanUm)
+    { SendError("CAL_POINT_RANGE"); }
     else
     {
-      calibrationError = ApplyCalibrationPoint(0U, 0U, (uint16_t)valueTenth, rawValue);
-      SendAck(calibrationError == NULL ? "OK" : "ERR",
-              calibrationError == NULL ? "CAL_SET" : calibrationError);
+      calibrationError = ApplyCalibrationPoint(0U, 0U, valueUm, rawValue);
+      if (calibrationError == NULL) { SendOk("CAL_SET"); }
+      else { SendError(calibrationError); }
     }
   }
   else if (strncmp(line, "CAL_EDIT ", 9U) == 0)
   {
     if (!SplitArguments(line + 9U, tokens, 3U) ||
-        !ParseTenth(tokens[0], &oldPositionTenth) ||
-        !ParseTenth(tokens[1], &newPositionTenth) ||
+        !ParseMm(tokens[0], &oldPositionUm) ||
+        !ParseMm(tokens[1], &newPositionUm) ||
         !ParseUnsigned(tokens[2], &rawValue) ||
-        oldPositionTenth > g_parameters.spanTenth || newPositionTenth > g_parameters.spanTenth)
-    { SendAck("ERR", "CAL_POINT_RANGE"); }
+        oldPositionUm > g_parameters.spanUm || newPositionUm > g_parameters.spanUm)
+    { SendError("CAL_POINT_RANGE"); }
     else
     {
-      calibrationError = ApplyCalibrationPoint(1U, (uint16_t)oldPositionTenth,
-                                               (uint16_t)newPositionTenth, rawValue);
-      SendAck(calibrationError == NULL ? "OK" : "ERR",
-              calibrationError == NULL ? "CAL_EDITED" : calibrationError);
+      calibrationError = ApplyCalibrationPoint(1U, oldPositionUm,
+                                               newPositionUm, rawValue);
+      if (calibrationError == NULL) { SendOk("CAL_EDITED"); }
+      else { SendError(calibrationError); }
     }
   }
   else if (strcmp(line, "CAL_CLEAR") == 0)
   {
     ClearCalibration();
-    SendAck("OK", "CAL_CLEARED");
+    SendOk("CAL_CLEARED");
   }
   else if (strcmp(line, "SAVE") == 0)
   {
     if (g_mode != MODE_IDLE)
     {
-      SendAck("ERR", "STOP_BEFORE_SAVE");
+      SendError("STOP_BEFORE_SAVE");
     }
     else if (SaveParameters() == HAL_OK)
     {
-      SendAck("OK", "SAVED");
+      SendOk("SAVED");
     }
     else
     {
-      SendAck("ERR", "FLASH_SAVE");
+      SendError("FLASH_SAVE");
     }
   }
   else if (strncmp(line, "MOVE ", 5U) == 0)
   {
-    if (!ParseTenth(line + 5U, &valueTenth) ||
-        valueTenth < 0 || valueTenth > g_parameters.spanTenth)
+    if (!ParseMm(line + 5U, &valueUm) ||
+        valueUm < 0 || valueUm > g_parameters.spanUm)
     {
-      SendAck("ERR", "TARGET_RANGE");
+      SendError("TARGET_RANGE");
     }
     else if (g_parameters.calibrationMask != 3U || !g_adcValid || !g_sensorValid ||
              (uint32_t)(HAL_GetTick() - g_lastSampleTick) > 100U)
     {
-      SendAck("ERR", "POSITION_UNCALIBRATED_OR_INVALID");
+      SendError("POSITION_UNCALIBRATED_OR_INVALID");
     }
     else if (g_fault != FAULT_NONE)
     {
-      SendAck("ERR", "FAULT_LATCHED");
+      SendError("FAULT_LATCHED");
     }
     else
     {
-      g_targetTenth = valueTenth;
+      g_targetUm = valueUm;
       g_mode = MODE_MOVE;
       g_targetReached = 0U;
       SetPwm(0U, 0U);
@@ -1266,7 +1244,7 @@ static void ProcessCommand(char *line)
       g_correctionCount = 0U;
       g_lastMoveSign = 0;
       BeginProgressWatch(g_moveStartTick);
-      SendAck("OK", "MOVE_ACCEPTED");
+      SendOk("MOVE_ACCEPTED");
     }
   }
   else if (strcmp(line, "JOG EXTEND") == 0)
@@ -1279,59 +1257,59 @@ static void ProcessCommand(char *line)
   }
   else if (strncmp(line, "SET SPAN ", 9U) == 0)
   {
-    if (!ParseTenth(line + 9U, &valueTenth) || valueTenth < 10 || valueTenth > 5000)
+    if (!ParseMm(line + 9U, &valueUm) || valueUm < SPAN_MIN_UM || valueUm > SPAN_MAX_UM)
     {
-      SendAck("ERR", "SPAN_RANGE_1_TO_500_MM");
+      SendError("SPAN_RANGE_1_TO_500_MM");
     }
     else
     {
-      if (g_parameters.spanTenth != (uint16_t)valueTenth)
+      if (g_parameters.spanUm != valueUm)
       {
-        g_parameters.spanTenth = (uint16_t)valueTenth;
+        g_parameters.spanUm = valueUm;
         ClearCalibration();
-        SendAck("OK", "SPAN_SET_CAL_CLEARED");
+        SendOk("SPAN_SET_CAL_CLEARED");
       }
-      else { SendAck("OK", "SPAN_SET"); }
+      else { SendOk("SPAN_SET"); }
     }
   }
   else if (strncmp(line, "SET SPEED ", 10U) == 0)
   {
     if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue < 25U || unsignedValue > 100U)
     {
-      SendAck("ERR", "SPEED_RANGE_25_TO_100");
+      SendError("SPEED_RANGE_25_TO_100");
     }
     else
     {
-      g_parameters.speedPercent = unsignedValue;
+      g_parameters.speedPercent = (uint8_t)unsignedValue;
       MarkConfigurationChanged();
-      SendAck("OK", "SPEED_SET");
+      SendOk("SPEED_SET");
     }
   }
   else if (strncmp(line, "SET TOL ", 8U) == 0)
   {
-    if (!ParseTenth(line + 8U, &valueTenth) || valueTenth > 50)
+    if (!ParseMm(line + 8U, &valueUm) || valueUm > TOLERANCE_MAX_UM)
     {
-      SendAck("ERR", "TOL_RANGE_0_TO_5_MM");
+      SendError("TOL_RANGE_0_TO_5_MM");
     }
     else
     {
-      g_parameters.toleranceTenth = (uint16_t)valueTenth;
+      g_parameters.toleranceUm = (uint16_t)valueUm;
       MarkConfigurationChanged();
-      SendAck("OK", "TOL_SET");
+      SendOk("TOL_SET");
     }
   }
   else if (strncmp(line, "SET LIMIT ", 10U) == 0)
   {
     if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue > 1200U)
     {
-      SendAck("ERR", "LIMIT_RANGE_0_TO_1200_MA");
+      SendError("LIMIT_RANGE_0_TO_1200_MA");
     }
     else
     {
       g_parameters.currentLimitMa = unsignedValue;
       g_overcurrentCount = 0U;
       MarkConfigurationChanged();
-      SendAck("OK", "LIMIT_SET");
+      SendOk("LIMIT_SET");
     }
   }
   else if (strncmp(line, "SET STARTUP_DELAY ", 18U) == 0)
@@ -1339,14 +1317,14 @@ static void ProcessCommand(char *line)
     if (!ParseUnsigned(line + 18U, &unsignedValue) || unsignedValue > 2550U ||
         (unsignedValue % 10U) != 0U)
     {
-      SendAck("ERR", "STARTUP_DELAY_RANGE_0_TO_2550_STEP_10_MS");
+      SendError("STARTUP_DELAY_RANGE_0_TO_2550_STEP_10_MS");
     }
     else
     {
       g_parameters.startupProtectDelay10Ms = (uint8_t)(unsignedValue / 10U);
       g_overcurrentCount = 0U;
       MarkConfigurationChanged();
-      SendAck("OK", "STARTUP_DELAY_SET");
+      SendOk("STARTUP_DELAY_SET");
     }
   }
   else if (strncmp(line, "SET OVERCURRENT_CONFIRM ", 24U) == 0)
@@ -1354,45 +1332,45 @@ static void ProcessCommand(char *line)
     if (!ParseUnsigned(line + 24U, &unsignedValue) || unsignedValue > 2550U ||
         (unsignedValue % 10U) != 0U)
     {
-      SendAck("ERR", "OVERCURRENT_CONFIRM_RANGE_0_TO_2550_STEP_10_MS");
+      SendError("OVERCURRENT_CONFIRM_RANGE_0_TO_2550_STEP_10_MS");
     }
     else
     {
       g_parameters.overCurrentConfirm10Ms = (uint8_t)(unsignedValue / 10U);
       g_overcurrentCount = 0U;
       MarkConfigurationChanged();
-      SendAck("OK", "OVERCURRENT_CONFIRM_SET");
+      SendOk("OVERCURRENT_CONFIRM_SET");
     }
   }
   else if (strncmp(line, "SET APPROACH ", 13U) == 0)
   {
     if (!SplitArguments(line + 13U, tokens, 2U) ||
-        !ParseTenth(tokens[0], &valueTenth) ||
+        !ParseMm(tokens[0], &valueUm) ||
         !ParseUnsigned(tokens[1], &unsignedValue) ||
-        valueTenth < NEAR_TARGET_MIN_TENTH || valueTenth > NEAR_TARGET_MAX_TENTH ||
+        valueUm < NEAR_TARGET_MIN_UM || valueUm > NEAR_TARGET_MAX_UM ||
         unsignedValue < 25U || unsignedValue > 100U)
     {
-      SendAck("ERR", "APPROACH_RANGE_0_1_TO_10_MM_PWM_25_TO_100");
+      SendError("APPROACH_RANGE_0_001_TO_10_MM_PWM_25_TO_100");
     }
     else
     {
-      g_parameters.nearTargetTenth = (uint16_t)valueTenth;
-      g_parameters.nearTargetDutyPercent = unsignedValue;
+      g_parameters.nearTargetUm = (uint16_t)valueUm;
+      g_parameters.nearTargetDutyPercent = (uint8_t)unsignedValue;
       MarkConfigurationChanged();
-      SendAck("OK", "APPROACH_SET");
+      SendOk("APPROACH_SET");
     }
   }
   else if (strncmp(line, "SET INVERT ", 11U) == 0)
   {
     if (!ParseUnsigned(line + 11U, &unsignedValue) || unsignedValue > 1U)
     {
-      SendAck("ERR", "INVERT_REQUIRES_0_OR_1");
+      SendError("INVERT_REQUIRES_0_OR_1");
     }
     else
     {
       g_parameters.invertDirection = (uint8_t)unsignedValue;
       MarkConfigurationChanged();
-      SendAck("OK", "INVERT_SET");
+      SendOk("INVERT_SET");
     }
   }
   else if (strcmp(line, "CLEAR_FAULT") == 0)
@@ -1400,10 +1378,10 @@ static void ProcessCommand(char *line)
     StopDrive();
     g_measurePending = 0U;
     g_captureCount = 0U;
-    g_targetTenth = -1;
+    g_targetUm = -1;
     g_fault = FAULT_NONE;
     g_overcurrentCount = 0U;
-    SendAck("OK", "FAULT_CLEARED");
+    SendOk("FAULT_CLEARED");
   }
   else
   {
@@ -1413,7 +1391,7 @@ static void ProcessCommand(char *line)
       argument++;
     }
     *argument = '\0';
-    SendAck("ERR", "UNKNOWN_COMMAND");
+    SendError("UNKNOWN_COMMAND");
   }
 }
 
@@ -1463,7 +1441,7 @@ static void ProcessReceivedByte(uint8_t received)
   {
     g_rxLength = 0U;
     g_discardRxLine = 1U;
-    SendAck("ERR", "LINE_TOO_LONG");
+    SendError("LINE_TOO_LONG");
   }
 }
 
@@ -1486,7 +1464,7 @@ static void ProcessUart(void)
     g_rxLength = 0U;
     g_rxLastWasCr = 0U;
     g_discardRxLine = 1U;
-    SendAck("ERR", "UART_RX_OVERFLOW");
+    SendError("UART_RX_OVERFLOW");
   }
 
   /* Bound parser/ACK work so continuous RX cannot starve ADC and protection. */
@@ -1574,7 +1552,7 @@ static void UpdateMotion(uint32_t now)
   if (!g_adcValid)
   {
     StopDrive();
-    g_targetTenth = -1;
+    g_targetUm = -1;
     return;
   }
 
@@ -1606,8 +1584,8 @@ static void UpdateMotion(uint32_t now)
     }
     extend = (uint8_t)(g_mode == MODE_JOG_EXTEND);
     if (g_parameters.calibrationMask == 3U && g_sensorValid &&
-        ((extend && g_positionTenth >= (int32_t)g_parameters.spanTenth - 2) ||
-         (!extend && g_positionTenth <= 2)))
+        ((extend && g_positionUm >= g_parameters.spanUm - JOG_END_MARGIN_UM) ||
+         (!extend && g_positionUm <= JOG_END_MARGIN_UM)))
     {
       StopDrive();
       return;
@@ -1616,10 +1594,10 @@ static void UpdateMotion(uint32_t now)
   }
   else
   {
-    if (g_parameters.calibrationMask != 3U || !g_sensorValid || g_positionTenth < 0)
+    if (g_parameters.calibrationMask != 3U || !g_sensorValid || g_positionUm < 0)
     {
       StopDrive();
-      g_targetTenth = -1;
+      g_targetUm = -1;
       return;
     }
     if ((uint32_t)(now - g_moveStartTick) >= MOVE_TIMEOUT_MS)
@@ -1627,12 +1605,12 @@ static void UpdateMotion(uint32_t now)
       LatchFault(FAULT_MOVE_TIMEOUT);
       return;
     }
-    error = g_targetTenth - g_positionTenth;
+    error = g_targetUm - g_positionUm;
     absoluteError = (uint32_t)(error < 0 ? -error : error);
     if (g_mode == MODE_SETTLE)
     {
       SetPwm(0U, 0U);
-      if (absoluteError <= g_parameters.toleranceTenth)
+      if (absoluteError <= g_parameters.toleranceUm)
       {
         if ((uint32_t)(now - g_stableStartTick) >= SETTLE_MS)
         {
@@ -1645,7 +1623,7 @@ static void UpdateMotion(uint32_t now)
       /* Extra 0.2 mm hysteresis avoids reacting immediately to ADC noise.
          A persistent error in that band is still corrected after 600 ms. */
       if ((uint32_t)(now - g_settleStartTick) < SETTLE_MS ||
-          (absoluteError <= (uint32_t)g_parameters.toleranceTenth + 2U &&
+          (absoluteError <= (uint32_t)g_parameters.toleranceUm + SETTLE_HYSTERESIS_UM &&
            (uint32_t)(now - g_settleStartTick) < 2U * SETTLE_MS))
       { return; }
       if (++g_correctionCount > MAX_CORRECTIONS)
@@ -1657,7 +1635,7 @@ static void UpdateMotion(uint32_t now)
       g_lastMoveSign = 0;
       BeginProgressWatch(now);
     }
-    if (absoluteError <= g_parameters.toleranceTenth)
+    if (absoluteError <= g_parameters.toleranceUm)
     {
       SetPwm(0U, 0U);
       g_directionPending = 0U;
@@ -1679,7 +1657,7 @@ static void UpdateMotion(uint32_t now)
       return;
     }
     g_lastMoveSign = error > 0 ? 1 : -1;
-    if (absoluteError <= g_parameters.nearTargetTenth)
+    if (absoluteError <= g_parameters.nearTargetUm)
     {
       duty = g_parameters.nearTargetDutyPercent;
     }
@@ -1707,8 +1685,8 @@ static void UpdateMotion(uint32_t now)
       g_feedbackFaultLatched = 1U;
       g_feedbackFaultRaw = g_positionRaw;
       g_sensorValid = 0U;
-      g_positionTenth = -1;
-      g_targetTenth = -1;
+      g_positionUm = -1;
+      g_targetUm = -1;
       StopDrive();
     }
   }
@@ -1770,23 +1748,26 @@ static void UpdateTelemetry(uint32_t now)
   }
   g_nextTelemetryTick = now + TELEMETRY_PERIOD_MS;
 
-  SendText("T,"); SendNumber(g_adcValid ? g_positionRaw : -1); SendText(",");
-  SendNumber(g_positionTenth); SendText(","); SendNumber(g_targetTenth); SendText(",");
+  SendText("T,");
+  SendField(g_adcValid ? g_positionRaw : -1);
+  SendField(g_positionUm);
+  SendField(g_targetUm);
   SendText(StateName()); SendText(","); SendText(StatusName()); SendText(",");
   SendText(FaultName()); SendText(",");
-  SendNumber(g_currentEstimateMa); SendText(",");
-  SendNumber(g_parameters.calibrationMask); SendText(",");
-  SendNumber(g_parameters.spanTenth); SendText(",");
-  SendNumber(g_parameters.speedPercent); SendText(",");
-  SendNumber(g_parameters.toleranceTenth); SendText(",");
-  SendNumber(g_parameters.currentLimitMa); SendText(",");
-  SendNumber(g_parameters.invertDirection); SendText(",7,");
-  SendNumber(g_parameters.pointCount); SendText(",");
-  SendNumber(g_parametersDirty); SendText(",");
-  SendNumber(CAL_MAX_POINTS); SendText(",");
-  SendNumber(g_parameters.nearTargetTenth); SendText(",");
-  SendNumber(g_parameters.nearTargetDutyPercent); SendText(",");
-  SendNumber((uint16_t)g_parameters.startupProtectDelay10Ms * 10U); SendText(",");
+  SendField(g_currentEstimateMa);
+  SendField(g_parameters.calibrationMask);
+  SendField(g_parameters.spanUm);
+  SendField(g_parameters.speedPercent);
+  SendField(g_parameters.toleranceUm);
+  SendField(g_parameters.currentLimitMa);
+  SendField(g_parameters.invertDirection);
+  SendText("8,");
+  SendField(g_parameters.pointCount);
+  SendField(g_parametersDirty);
+  SendField(CAL_MAX_POINTS);
+  SendField(g_parameters.nearTargetUm);
+  SendField(g_parameters.nearTargetDutyPercent);
+  SendField((uint16_t)g_parameters.startupProtectDelay10Ms * 10U);
   SendNumber((uint16_t)g_parameters.overCurrentConfirm10Ms * 10U); SendText("\r\n");
 }
 
@@ -1799,7 +1780,7 @@ void Control_Init(void)
   LoadParameters();
   g_mode = MODE_IDLE;
   g_fault = FAULT_NONE;
-  g_targetTenth = -1;
+  g_targetUm = -1;
   g_adcValid = 0U;
   g_sensorValid = 0U;
   g_feedbackFaultLatched = 0U;
@@ -1828,7 +1809,7 @@ void Control_Init(void)
   SetPwm(0U, 0U);
   USART1->CR1 |= USART_CR1_RXNEIE;
   USART1->CR3 |= USART_CR3_EIE;
-  SendAck("OK", "BOOT");
+  SendOk("BOOT");
 }
 
 void Control_Task(void)
@@ -1860,12 +1841,11 @@ void Control_Task(void)
       else
       {
         g_sensorValid = 0U;
-        g_positionTenth = -1;
+        g_positionUm = -1;
         g_targetReached = 0U;
         g_captureCount = 0U;
       }
-      if (positionSampleValid && g_mode == MODE_IDLE &&
-          g_positionRaw >= SENSOR_RAW_MIN && g_positionRaw <= SENSOR_RAW_MAX)
+      if (positionSampleValid && g_mode == MODE_IDLE && g_positionRaw <= SENSOR_RAW_MAX)
       {
         g_captureSamples[g_captureIndex++] = g_positionRaw;
         if (g_captureIndex >= CAPTURE_SAMPLE_COUNT) { g_captureIndex = 0U; }
@@ -1882,20 +1862,20 @@ void Control_Task(void)
         if (g_measurePending)
         {
           g_measurePending = 0U;
-          SendAck("ERR", "SENSOR_OR_MOTION");
+          SendError("SENSOR_OR_MOTION");
         }
       }
     }
     else
     {
       g_sensorValid = 0U;
-      g_positionTenth = -1;
+      g_positionUm = -1;
       g_targetReached = 0U;
       g_captureCount = 0U;
       if (g_measurePending)
       {
         g_measurePending = 0U;
-        SendAck("ERR", "ADC_ERROR");
+        SendError("ADC_ERROR");
       }
     }
     UpdateMotion(now);
