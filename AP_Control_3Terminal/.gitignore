@@ -1,0 +1,21 @@
+# Build outputs and generated dependency files
+/build/
+*.o
+*.d
+*.lst
+*.map
+
+# CMSIS packs not used by this Cortex-M0 firmware build
+/Drivers/CMSIS/Lib/
+/Drivers/CMSIS/DSP/
+/Drivers/CMSIS/NN/
+/Drivers/CMSIS/Core_A/
+/Drivers/CMSIS/Core_M/
+/Drivers/CMSIS/RTOS/
+/Drivers/CMSIS/RTOS2/
+
+# Editor and operating-system files
+.vscode/.browse.VC.db*
+.vscode/ipch/
+Thumbs.db
+Desktop.ini
