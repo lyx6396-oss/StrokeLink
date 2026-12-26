@@ -4,6 +4,13 @@
 
 当前版本：**1.0.0**
 
+## 仓库内容
+
+本仓库同时包含上位机与配套固件工程：
+
+- **StrokeLink 上位机**（仓库根目录）：Windows 桌面上位机软件，本文档其余部分介绍的内容。
+- **AP_Control_3Terminal 固件**（`AP_Control_3Terminal/`）：配套 STM32F030F4P6 三端控制板固件工程（GCC / Make + STM32F0 HAL），构建、烧录与协议说明见 [`AP_Control_3Terminal/README.md`](AP_Control_3Terminal/README.md)。
+
 ## 功能特性
 
 ### 实时行程控制
@@ -160,6 +167,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
+| `AP_Control_3Terminal/` | 配套 STM32F030F4P6 三端控制板固件工程（详见其 `README.md`） |
 | `Program.cs` | 程序入口、命令行参数解析与程序集版本信息 |
 | `Protocol.cs` | `Telemetry` 遥测帧、`CalibrationPoint` 标定表、`PendingCommand` 待应答命令的解析与校验 |
 | `CanvasHost.cs` | 无边框分层窗口宿主：窗口样式、`UpdateLayeredWindow` 呈现、命中测试、缩放热区、DPI 与恢复边界保护 |
