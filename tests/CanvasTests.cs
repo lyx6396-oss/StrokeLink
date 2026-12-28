@@ -1,3 +1,5 @@
+using System.Text;
+using System.IO;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -186,10 +188,11 @@ internal static class CanvasTests
     private static void DriveCalibrationSave(MainForm f, List<string> writes, int start, string finalList, bool failAtSave)
     {
         int cursor = start, guard = 0;
-        while (cursor < writes.Count && guard++ < 60)
+        bool saveFailedOnce = false;
+        while (cursor < writes.Count && guard++ < 80)
         {
             string cmd = writes[cursor++];
-            if (cmd == "SAVE" && failAtSave) { Feed(f, "A,ERR,FLASH_SAVE"); return; }
+            if (cmd == "SAVE" && failAtSave && !saveFailedOnce) { saveFailedOnce = true; Feed(f, "A,ERR,FLASH_SAVE"); continue; }
             if (cmd == "CAL_LIST") { if (finalList != null) Feed(f, finalList); Feed(f, "A,OK,CAL_LIST"); }
             else if (cmd == "CAL_CLEAR") Feed(f, "A,OK,CAL_CLEARED");
             else if (cmd.StartsWith("CAL_SET ", StringComparison.Ordinal)) Feed(f, "A,OK,CAL_SET");
@@ -217,8 +220,10 @@ internal static class CanvasTests
             VisualRegressionTests();
             SerialMonitorTests();
             CalibrationSyncTests();
-            Version104VisualTests();
-            Version105VisualTests();
+            LayoutSlimmingVisualTests();
+            ParamMatrixAndScaleBleedTests();
+            RollbackAndPiecewiseTests();
+            MotionLogExportTests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -704,16 +709,22 @@ internal static class CanvasTests
             Render(f); Click(f, "calTrash2"); Render(f); writes.Clear(); Click(f, "saveCal");
             Check(writes.Count == 1 && writes[0] == "CAL_CLEAR", "save begins by rewriting board calibration with CAL_CLEAR");
             DriveCalibrationSave(f, writes, 0, null, true);
-            bool omitted = true, ordered = writes.Count == 7 && writes[0] == "CAL_CLEAR" && writes[writes.Count - 1] == "SAVE";
+            bool omitted = true, ordered = writes.Count == 14 && writes[0] == "CAL_CLEAR" && writes[6] == "SAVE" && writes[7] == "CAL_CLEAR";
             if (ordered)
             {
-                for (int i = 1; i <= 5; i++) if (!writes[i].StartsWith("CAL_SET ", StringComparison.Ordinal)) ordered = false;
+                for (int i = 1; i <= 5; i++)
+                {
+                    if (!writes[i].StartsWith("CAL_SET ", StringComparison.Ordinal)) ordered = false;
+                    if (writes[i].StartsWith("CAL_SET 20", StringComparison.Ordinal)) omitted = false;
+                }
+                for (int i = 8; i <= 13; i++) if (!writes[i].StartsWith("CAL_SET ", StringComparison.Ordinal)) ordered = false;
             }
-            foreach (string w in writes) if (w == "CAL_SET 20.00 2370") omitted = false;
-            Check(ordered && omitted, "save serializes CAL_CLEAR + 5 CAL_SET rows (soft-deleted 20.0 omitted) + SAVE [" + string.Join(" | ", writes.ToArray()) + "]");
+            Check(ordered && omitted && writes.Contains("CAL_SET 20.00 2370"),
+                "failed SAVE serializes CAL_CLEAR + 5 CAL_SET + SAVE, then auto-rolls back all 6 baseline rows into board RAM");
             Check(f.PointCount == 6 && f.EffectivePointCount == 5 && f.IsCalibrationRowSoftDeleted(f.Points[2]) && f.HasCalibrationChanges
-                && Str(f, "savedValueText") == "● 有未保存更改" && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("本地标定修改仍保留") && (bool)Get(f, "saveCalEnabled"),
-                "failed SAVE keeps soft-deleted row and pending state ready for retry");
+                && Str(f, "savedValueText") == "● 有未保存更改" && (bool)Get(f, "feedbackError")
+                && Str(f, "feedbackText").Contains("本地标定修改仍保留") && Str(f, "feedbackText").Contains("已自动恢复控制板原内存标定") && (bool)Get(f, "saveCalEnabled"),
+                "failed SAVE restores board RAM, keeps soft-deleted row and pending state ready for retry");
             Render(f); writes.Clear(); Click(f, "saveCal");
             DriveCalibrationSave(f, writes, 0, "C,5,0,1390,10000,1910,30000,2760,40000,3090,50000,3355", false);
             Check(writes.Count == 8 && writes[7] == "CAL_LIST" && f.PointCount == 5 && f.EffectivePointCount == 5 && HasPoint(f, 30000, 2760)
@@ -775,7 +786,7 @@ internal static class CanvasTests
             Check(f.ConfirmationRaw > 0 && f.ConfirmationLow <= f.ConfirmationRaw && f.ConfirmationHigh >= f.ConfirmationRaw,
                 "confirmation carries raw and min/max sample range");
             bool hintErr; f.MeasureHintText(out hintErr);
-            Check(!hintErr && f.FieldById("measurePos").Text == "28.397", "averaged ADC is interpolated independently of the editor");
+            Check(!hintErr && f.FieldById("measurePos").Text == "23.487", "averaged ADC is piecewise-interpolated across the calibration table independently of the editor");
             SetText(f, "measurePos", "10.0");
             Check(f.MeasureHintText(out hintErr).Contains("更新") && !hintErr, "a duplicate can proceed to update confirmation");
             SetText(f, "measurePos", "12.34"); f.MeasureHintText(out hintErr);
@@ -795,7 +806,7 @@ internal static class CanvasTests
             Check(f.HasConfirmation && f.ConfirmationIsMeasure, "valid measured position reopens confirmation");
             int measuredRaw = f.ConfirmationRaw;
             f.ConfirmCurrentDialog();
-            Check(!f.HasConfirmation && f.PointCount == 7 && HasPoint(f, 28397, measuredRaw) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
+            Check(!f.HasConfirmation && f.PointCount == 7 && HasPoint(f, 23487, measuredRaw) && f.HasCalibrationChanges && ((IList)Get(f, "demoBoard")).Count == 6,
                 "confirming measured point stages it locally without sending CAL_SET");
         }
 
@@ -991,13 +1002,13 @@ internal static class CanvasTests
             SetText(f, "pointRaw", "3900"); Render(f); Click(f, "addPoint"); f.ConfirmCurrentDialog();
             Check(HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges && f.feedbackError, "non-monotone update rolls back cleanly");
             SetText(f, "point", ""); Render(f); Click(f, "captureAdc");
-            Check(writes.Count == 1 && writes[0].StartsWith("CAL_MEASURE "), "no position entry is required to take a measurement");
-            Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
-            Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.FieldById("measurePos").Text == "13.74", "measurement estimate uses returned ADC instead of the command tag or live sample");
+            Check(writes.Count == 1 && writes[0] == "CAL_MEASURE 7.885", "no position entry is required to take a measurement; tag uses piecewise estimate");
+            Feed(f, "A,OK,CAL_MEASURED,7885,1930,1929,1931");
+            Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.FieldById("measurePos").Text == "10.435", "measurement estimate piecewise-interpolates returned ADC instead of the command tag or live sample");
             SetText(f, "measurePos", "10.00"); f.ConfirmCurrentDialog();
             Check(f.HasConfirmation && f.ConfirmationIsOverwrite && !f.ConfirmationIsMeasure && HasPoint(f, 10000, 1910), "measured duplicate requires a separate consent");
             f.CancelCurrentDialog(); Check(!f.HasCalibrationChanges, "cancelling the measured update preserves the original");
-            Render(f); Click(f, "captureAdc"); Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
+            Render(f); Click(f, "captureAdc"); Feed(f, "A,OK,CAL_MEASURED,7885,1930,1929,1931");
             SetText(f, "measurePos", "10"); f.ConfirmCurrentDialog(); f.ConfirmCurrentDialog();
             Check(HasPoint(f, 10000, 1930) && f.PointCount == 6 && writes.Count == 2 && f.HasCalibrationChanges, "measured update reuses row and never auto-saves");
             f.RevertCalibrationPoint(1); f.SoftDeleteCalibrationPoint(1);
@@ -1135,23 +1146,25 @@ internal static class CanvasTests
             Check(!HasLitPixel(bmp, 48, 50, 1, 60) && !HasLitPixel(bmp, 39, 50, 1, 60),
                 "Undo2 interior and open left side stay clear of crossing strokes");
         }
+        string semVer = AppInfo.Version;
+        Check(Regex.IsMatch(semVer, @"^\d+\.\d+\.\d+$"), "AppInfo.Version follows strict Major.Minor.Patch SemVer (" + semVer + ")");
         Version ver = typeof(MainForm).Assembly.GetName().Version;
-        Check(ver != null && ver.Major == 1 && ver.Minor == 0 && ver.Build == 5 && ver.Revision == 0,
-            "assembly version is 1.0.5.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
+        Check(ver != null && ver.ToString() == semVer + ".0",
+            "assembly version matches AppInfo.Version.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
         AssemblyFileVersionAttribute fileVer = null; AssemblyInformationalVersionAttribute infoVer = null;
         foreach (object attr in typeof(MainForm).Assembly.GetCustomAttributes(false))
         {
             if (attr is AssemblyFileVersionAttribute) fileVer = (AssemblyFileVersionAttribute)attr;
             if (attr is AssemblyInformationalVersionAttribute) infoVer = (AssemblyInformationalVersionAttribute)attr;
         }
-        Check(fileVer != null && fileVer.Version == "1.0.5.0", "file version is 1.0.5.0 (actual " + (fileVer == null ? "null" : fileVer.Version) + ")");
-        Check(infoVer != null && infoVer.InformationalVersion == "1.0.5", "informational version is 1.0.5 (actual " + (infoVer == null ? "null" : infoVer.InformationalVersion) + ")");
+        Check(fileVer != null && fileVer.Version == semVer + ".0", "file version matches " + semVer + ".0 (actual " + (fileVer == null ? "null" : fileVer.Version) + ")");
+        Check(infoVer != null && infoVer.InformationalVersion == semVer, "informational version matches " + semVer + " (actual " + (infoVer == null ? "null" : infoVer.InformationalVersion) + ")");
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Render(f);
             string badgeReady = Str(f, "sessionBadgeText");
-            Check(Regex.IsMatch(badgeReady, @"^1\.0\.5 · \d{2}:\d{2}:\d{2}$") && !badgeReady.Contains("V7") && !badgeReady.Contains("V8"),
-                "status-bar version pill shows 1.0.5 + HH:mm:ss without legacy V7/V8 (" + badgeReady + ")");
+            Check(Regex.IsMatch(badgeReady, "^" + Regex.Escape(semVer) + @" · \d{2}:\d{2}:\d{2}$") && !badgeReady.Contains("V7") && !badgeReady.Contains("V8"),
+                "status-bar version pill shows " + semVer + " + HH:mm:ss without legacy V7/V8 (" + badgeReady + ")");
         }
         using (MainForm f = new MainForm(false, true))
         {
@@ -1389,7 +1402,7 @@ internal static class CanvasTests
 
     private static void CalibrationSyncTests()
     {
-        Section("1.0.4 calibration self-healing sync / async frame marshaling / scroll clamp");
+        Section("calibration self-healing sync / async frame marshaling / scroll clamp");
         // 1) 100 ms 延迟首读 + 350 ms 超时自动重试，最多 4 次。
         using (MainForm f = new MainForm(false, true))
         {
@@ -1485,9 +1498,9 @@ internal static class CanvasTests
         }
     }
 
-    private static void Version104VisualTests()
+    private static void LayoutSlimmingVisualTests()
     {
-        Section("1.0.4 layout slimming / saved badge / modal shadow & arrow / endpoint capsule / header polish");
+        Section("layout slimming / saved badge / modal shadow & arrow / endpoint capsule / header polish");
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Render(f);
@@ -1606,9 +1619,9 @@ internal static class CanvasTests
         }
     }
 
-    private static void Version105VisualTests()
+    private static void ParamMatrixAndScaleBleedTests()
     {
-        Section("1.0.5 left-card golden layout / 3x3 param matrix / hover scale / clip bleed");
+        Section("left-card golden layout / 3x3 param matrix / hover scale / clip bleed");
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Render(f);
@@ -1788,6 +1801,160 @@ internal static class CanvasTests
             Set(f, "motionEnabled", false); Set(f, "hoverId", "");
             Check(midHover > 0.05f && midHover < 0.99f && Near(endHover, 1f, 0.001f),
                 "hover scale is driven by the smooth 150 ms interpolation rather than snapping instantly (mid " + midHover.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+        }
+    }
+
+    private static void RollbackAndPiecewiseTests()
+    {
+        Section("calibration RAM rollback & piecewise-linear estimation");
+        List<string> writes;
+        // 1) Multi-segment piecewise-linear interpolation in both ascending and descending ADC tables
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, "C,3,0,200,10000,2200,50000,3800");
+            Check((int)Call(f, "EstimatePositionUm", 199) == 0 && (int)Call(f, "EstimatePositionUm", 3801) == 50000,
+                "piecewise interpolation clamps beyond both endpoints");
+            Check((int)Call(f, "EstimatePositionUm", 1200) == 5000 && (int)Call(f, "EstimatePositionUm", 3000) == 30000,
+                "ascending nonlinear 3-point table interpolates each segment independently");
+            Feed(f, "C,3,0,3800,10000,1800,50000,200");
+            Check((int)Call(f, "EstimatePositionUm", 2800) == 5000 && (int)Call(f, "EstimatePositionUm", 1000) == 30000,
+                "descending nonlinear 3-point table interpolates each segment independently");
+        }
+
+        // 2) Mid-batch CAL_SET failure after CAL_CLEAR automatically replays baseline into board RAM while keeping draft
+        using (MainForm f = NewConnected(out writes))
+        {
+            SetText(f, "point", "15.0"); SetText(f, "pointRaw", "2140"); Render(f); Click(f, "addPoint");
+            Check(f.PointCount == 7 && f.HasCalibrationChanges, "staged 15.0 mm draft point before save");
+            writes.Clear();
+            f.SaveCalibrationToBoard();
+            Check(writes.Count == 1 && writes[0] == "CAL_CLEAR", "save transaction starts with CAL_CLEAR");
+            Feed(f, "A,OK,CAL_CLEARED");
+            Check(writes.Count == 2 && writes[1] == "CAL_SET 0.00 1390", "first CAL_SET follows CAL_CLEARED");
+            Feed(f, "A,OK,CAL_SET");
+            Check(writes.Count == 3 && writes[2] == "CAL_SET 10.00 1910", "second CAL_SET follows");
+            Feed(f, "A,ERR,CAL_SPACING"); // Board rejects second point after RAM was cleared
+            Check(writes.Count == 4 && writes[3] == "CAL_CLEAR" && Str(f, "operation") == "回滚控制板标定缓存" && (bool)Get(f, "feedbackError"),
+                "mid-batch CAL_SET error after CAL_CLEAR immediately starts automatic RAM rollback");
+            int cursor = 3;
+            while (cursor < writes.Count && cursor < 20)
+            {
+                string cmd = writes[cursor++];
+                if (cmd == "CAL_CLEAR") Feed(f, "A,OK,CAL_CLEARED");
+                else if (cmd.StartsWith("CAL_SET ", StringComparison.Ordinal)) Feed(f, "A,OK,CAL_SET");
+            }
+            Check(writes.Count == 10 && !writes.Contains("CAL_SET 15.00 2140") && writes[9] == "CAL_SET 50.00 3355",
+                "rollback replays only the 6 original baseline points without the unsaved 15.0 mm draft");
+            Check(f.PointCount == 7 && HasPoint(f, 15000, 2140) && f.HasCalibrationChanges
+                && (bool)Get(f, "feedbackError") && (bool)Get(f, "saveCalEnabled")
+                && Str(f, "feedbackText").Contains("已自动恢复控制板原内存标定"),
+                "after rollback completes, local 7-point draft and error feedback stay intact for retry");
+        }
+
+        // 3) Error on CAL_CLEAR itself does not trigger redundant rollback because board RAM was never cleared
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SoftDeleteCalibrationPoint(2);
+            writes.Clear();
+            f.SaveCalibrationToBoard();
+            Feed(f, "A,ERR,STOP_BEFORE_CONFIG");
+            Check(writes.Count == 1 && Str(f, "operation") == "" && (bool)Get(f, "feedbackError") && f.HasCalibrationChanges,
+                "rejected CAL_CLEAR cancels cleanly without issuing a redundant rollback queue");
+        }
+
+        // 4) Timeout mid-batch after CAL_CLEAR triggers automatic RAM rollback
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SoftDeleteCalibrationPoint(2);
+            writes.Clear();
+            f.SaveCalibrationToBoard();
+            Feed(f, "A,OK,CAL_CLEARED");
+            Set(f, "pendingAt", DateTime.UtcNow.AddSeconds(-3));
+            Call(f, "CheckTimeouts");
+            Check(writes.Count == 3 && writes[2] == "CAL_CLEAR" && Str(f, "operation") == "回滚控制板标定缓存" && (bool)Get(f, "feedbackError"),
+                "timeout on CAL_SET after CAL_CLEAR automatically initiates RAM rollback");
+        }
+    }
+
+    private static void MotionLogExportTests()
+    {
+        Section("motion diagnostic run logger & export");
+        List<string> writes;
+        string tempDir = Path.Combine(Path.GetTempPath(), "strokelink_motion_log_test_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (MainForm f = NewConnected(out writes))
+            {
+                f.CustomMotionLogExportDir = tempDir;
+                f.SwitchDrawer(2);
+                Render(f);
+                Check(HasZone(f, "exportMotionLog") && f.MotionRunCount == 0, "serial monitor drawer exposes exportMotionLog button");
+
+                // 0) Empty export displays polite hint without creating files
+                Click(f, "exportMotionLog");
+                Check(f.LastExportedMotionLogMdPath == null && Str(f, "feedbackText").Contains("尚无推杆目标运动记录"),
+                    "exporting with zero runs shows non-error hint without writing empty files");
+
+                // 1) Full firmware M,* servo run lifecycle: 19.070 mm target, initial miss at 19.042 mm (+28 um), 1 micro-pulse -> 19.069 mm (+1 um)
+                f.SwitchDrawer(0);
+                SetText(f, "target", "19.070");
+                Render(f);
+                writes.Clear();
+                Click(f, "move");
+                Check(writes.Count == 1 && writes[0] == "MOVE 19.07" && f.MotionRunCount == 1, "MOVE 19.07 starts run #1 without extra serial chatter");
+
+                Feed(f, "A,OK,MOVE_ACCEPTED");
+                Feed(f, "M,START,0,10000,19070,9070,1910");
+                Feed(f, "T,2010,14500,19070,MOVE,OK,NONE,312,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "M,NEAR,280,16120,2950,72,18500");
+                Feed(f, "M,BRAKE,510,0,19025,45,32");
+                Feed(f, "T,2138,19042,19070,SETTLE,OK,NONE,48,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "M,SETTLE,670,0,19042,28,2138");
+                Feed(f, "M,CORR,670,1,P,1,34,9,19042,28");
+                Feed(f, "M,BRAKE,680,1,19066,4,0");
+                Feed(f, "M,SETTLE,840,1,19069,1,2139");
+                Feed(f, "M,DONE,940,19069,1,1,REACHED");
+                Feed(f, "T,2139,19069,19070,IDLE,TARGET_REACHED,NONE,0,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80");
+
+                // 2) Fallback T-only run (simulating TRACE 0 or legacy 1.0.5 firmware): overshoot + correction + emergency stop
+                SetText(f, "target", "35.000");
+                Render(f);
+                Click(f, "move");
+                Feed(f, "A,OK,MOVE_ACCEPTED");
+                Feed(f, "T,2600,26000,35000,MOVE,OK,NONE,285,3,50000,90,20,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "T,2960,35180,35000,SETTLE,OK,NONE,0,3,50000,90,20,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "T,2955,35120,35000,MOVE,OK,NONE,190,3,50000,90,20,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "T,2950,35005,35000,SETTLE,OK,NONE,0,3,50000,90,20,660,0,8,6,0,249,3000,75,0,80");
+                Feed(f, "T,2950,35005,35000,IDLE,TARGET_REACHED,NONE,0,3,50000,90,20,660,0,8,6,0,249,3000,75,0,80");
+
+                Check(f.MotionRunCount == 2, "both M-traced and T-reconstructed runs are recorded");
+
+                // Click exportMotionLog button in Serial Monitor drawer
+                f.SwitchDrawer(2);
+                Render(f);
+                Click(f, "exportMotionLog");
+                Check(!String.IsNullOrEmpty(f.LastExportedMotionLogMdPath) && File.Exists(f.LastExportedMotionLogMdPath)
+                    && !String.IsNullOrEmpty(f.LastExportedMotionLogCsvPath) && File.Exists(f.LastExportedMotionLogCsvPath),
+                    "clicking exportMotionLog writes both .md report and companion .csv file");
+
+                byte[] csvBytes = File.ReadAllBytes(f.LastExportedMotionLogCsvPath);
+                Check(csvBytes.Length > 3 && csvBytes[0] == 0xEF && csvBytes[1] == 0xBB && csvBytes[2] == 0xBF,
+                    "exported CSV includes UTF-8 BOM for direct Excel opening without mojibake");
+
+                string md = File.ReadAllText(f.LastExportedMotionLogMdPath, Encoding.UTF8);
+                string csv = File.ReadAllText(f.LastExportedMotionLogCsvPath, Encoding.UTF8);
+                Check(md.Contains("19.070 mm") && md.Contains("19.042 mm") && md.Contains("+0.028 mm")
+                    && md.Contains("首次未停准") && md.Contains("微脉冲") && md.Contains("9 ms") && md.Contains("19.069 mm"),
+                    "Markdown report captures target, first-stop miss (19.042 mm / +0.028 mm), micro-pulse parameters (9 ms), and post-correction settled position (19.069 mm)");
+                Check(md.Contains("35.180 mm") && md.Contains("过冲了 0.180 mm"),
+                    "Markdown report reconstructs T-only run and emits overshoot tuning advice");
+                Check(csv.Contains("1,") && csv.Contains(",NEAR,") && csv.Contains(",CORR,") && csv.Contains(",SETTLE,") && csv.Contains(",REACHED,"),
+                    "CSV timeline exports all M,* and T,* events with structured numeric columns");
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
         }
     }
 

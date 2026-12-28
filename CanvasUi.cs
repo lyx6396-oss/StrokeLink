@@ -333,6 +333,10 @@ namespace StrokeController
                 if (confirmationActive && confirmationOverwriteActive) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return;
             }
+            if (e.Control && e.KeyCode == Keys.L)
+            {
+                ExportMotionLog(); e.Handled = true; e.SuppressKeyPress = true; return;
+            }
             if (popupOpen)
             {
                 if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) { e.Handled = true; e.SuppressKeyPress = true; return; }

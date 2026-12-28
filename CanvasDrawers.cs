@@ -610,9 +610,13 @@ namespace StrokeController
         private void PaintMonitor(Graphics g, RectangleF body)
         {
             float x = body.X, y = body.Y, W = body.Width;
-            Dp.Text(g, "串口原始帧", UiFonts.Strong, theme.Text, x, y, W - 160f, 30f, Dp.LeftMid);
+            Dp.Text(g, "串口原始帧", UiFonts.Strong, theme.Text, x, y, Math.Max(80f, W - 278f), 30f, Dp.LeftMid);
+            RectangleF exportR = new RectangleF(x + W - 272f, y + 1f, 110f, 28f);
             RectangleF clearR = new RectangleF(x + W - 156f, y + 1f, 62f, 28f);
             RectangleF pauseR = new RectangleF(x + W - 88f, y + 1f, 88f, 28f);
+            string exportLabel = MotionRunCount > 0 ? ("导出日志 (" + MotionRunCount + ")") : "导出运动日志";
+            BtnTone exportTone = MotionRunCount > 0 ? BtnTone.SoftPrimary : BtnTone.Neutral;
+            DrawButton(g, "exportMotionLog", exportR, exportLabel, null, exportTone, true, ExportMotionLog, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             DrawButton(g, "wireClear", clearR, "清空", null, BtnTone.Neutral, true, ClearWire, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             DrawButton(g, "wirePause", pauseR, monitorPaused ? "恢复跟随" : "暂停滚动", null, BtnTone.Neutral, true, ToggleMonitorPause, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             float frameTop = y + 38f;
@@ -634,7 +638,7 @@ namespace StrokeController
             for (int i = 0; i < count; i++)
             {
                 string line = raw[start + i];
-                Color lc = line.IndexOf("  RX  ", StringComparison.Ordinal) >= 0 ? theme.Text : line.IndexOf("  TX  ", StringComparison.Ordinal) >= 0 ? theme.Primary : theme.Text;
+                Color lc = line.IndexOf("  RX  M,CORR,", StringComparison.Ordinal) >= 0 ? theme.Warning : line.IndexOf("  RX  M,", StringComparison.Ordinal) >= 0 ? theme.Success : line.IndexOf("  RX  ", StringComparison.Ordinal) >= 0 ? theme.Text : line.IndexOf("  TX  ", StringComparison.Ordinal) >= 0 ? theme.Primary : theme.Text;
                 Dp.Text(g, line, UiFonts.Mono, lc, new RectangleF(inner.X, inner.Y + i * lineH, inner.Width, lineH), Dp.LeftMidEllipsis);
             }
             g.Restore(st);

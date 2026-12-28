@@ -115,10 +115,10 @@ int main(void)
     /* USER CODE BEGIN 3 */
 #ifdef SERIAL_DIAGNOSTIC
     SerialTest_Task();
+    HAL_Delay(1U);
 #else
     Control_Task();
 #endif
-    HAL_Delay(1U);
   }
   /* USER CODE END 3 */
 }
@@ -129,6 +129,32 @@ int main(void)
   */
 void SystemClock_Config(void)
 {
+#ifndef SERIAL_DIAGNOSTIC
+  RCC->CR |= RCC_CR_HSION;
+  while ((RCC->CR & RCC_CR_HSIRDY) == 0U) {}
+  __HAL_RCC_HSI_CALIBRATIONVALUE_ADJUST(RCC_HSICALIBRATION_DEFAULT);
+  RCC->CR2 &= ~RCC_CR2_HSI14DIS;
+  __HAL_RCC_HSI14_CALIBRATIONVALUE_ADJUST(16U);
+  RCC->CR2 |= RCC_CR2_HSI14ON;
+  while ((RCC->CR2 & RCC_CR2_HSI14RDY) == 0U) {}
+  if ((RCC->CFGR & RCC_CFGR_SWS) == RCC_CFGR_SWS_PLL)
+  {
+    RCC->CFGR &= ~RCC_CFGR_SW;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI) {}
+  }
+  RCC->CR &= ~RCC_CR_PLLON;
+  while ((RCC->CR & RCC_CR_PLLRDY) != 0U) {}
+  __HAL_FLASH_SET_LATENCY(FLASH_LATENCY_1);
+  RCC->CFGR = RCC_CFGR_PLLSRC_HSI_DIV2 | RCC_CFGR_PLLMUL12;
+  RCC->CFGR3 &= ~RCC_CFGR3_USART1SW;
+  RCC->CR |= RCC_CR_PLLON;
+  while ((RCC->CR & RCC_CR_PLLRDY) == 0U) {}
+  RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_PLL;
+  while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL) {}
+  SystemCoreClock = 48000000UL;
+  (void)HAL_InitTick(TICK_INT_PRIORITY);
+  return;
+#else
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
   RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
@@ -168,6 +194,7 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+#endif
 }
 
 /* USER CODE BEGIN 4 */

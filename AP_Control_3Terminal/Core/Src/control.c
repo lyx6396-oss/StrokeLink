@@ -8,7 +8,7 @@
 #include <string.h>
 
 #define PARAM_MAGIC          0x33504F53UL
-#define PARAM_VERSION        5U
+#define PARAM_VERSION        PARAM_LAYOUT_REVISION
 #ifndef PARAM_FLASH_ADDRESS
 #define PARAM_FLASH_ADDRESS  0x08003C00UL
 #endif
@@ -16,10 +16,30 @@
 #define CONTROL_TICK_MS      10U
 #define TELEMETRY_PERIOD_MS  100U
 #define JOG_LEASE_MS         350U
-#define ADC_SAMPLE_COUNT     4U
+#define ADC_BURST_COUNT      16U
+#define ADC_FAIL_CONFIRM_TICKS 3U
+#define SENSOR_INVALID_CONFIRM_TICKS 8U
+#define SPIKE_CONFIRM_TICKS  6U
+#define STATIC_HYST_IDLE_Q8  90U
+#define STATIC_HYST_SETTLE_Q8 44U
+#define BRAKE_HOLD_MS        60U
+#define MICRO_SETTLE_MS      160U
+#define MIN_CREEP_DUTY       26U
 #define PWM_PERIOD_COUNTS    2400U
 #define UART_RX_BUFFER_SIZE  64U
 #define UART_RX_BUFFER_MASK  (UART_RX_BUFFER_SIZE - 1U)
+#define UART_TX_BUFFER_SIZE  256U
+#define IWDG_KEY_RELOAD      0xAAAAU
+#define IWDG_KEY_ENABLE      0xCCCCU
+#define IWDG_KEY_ACCESS      0x5555U
+#define IWDG_PRESCALER_DIV32 3U
+#define IWDG_RELOAD_300MS    375U
+
+#ifdef __GNUC__
+#define CONTROL_NOINLINE __attribute__((noinline))
+#else
+#define CONTROL_NOINLINE
+#endif
 /* Position comes from measured ADC calibration points. User measured the FPC
    AB track at about 10 kΩ and collector track at about 150 Ω. These ohmic
    values affect the analog loading, not the ADC-raw-to-mm mapping. */
@@ -34,16 +54,15 @@
 #define SPAN_MAX_UM          500000
 #define TOLERANCE_MAX_UM     5000
 #define JOG_END_MARGIN_UM    200
-#define SETTLE_HYSTERESIS_UM 200U
 #define CAL_MAX_POINTS       ((PARAM_PAGE_SIZE - 28U) / 4U)
 #define CAL_MIN_RAW_GAP      8
 #define CAL_MIN_POSITION_GAP_UM 500
 #define CAPTURE_SAMPLE_COUNT 50U
 #define CAPTURE_MAX_SPREAD   24U
 #define DIRECTION_PAUSE_MS   80U
-#define SETTLE_MS            300U
+#define SETTLE_MS            260U
 #define MOVE_TIMEOUT_MS      60000U
-#define MAX_CORRECTIONS      8U
+#define MAX_CORRECTIONS      12U
 #define POSITION_NO_PROGRESS_MS 1500U
 #define DEFAULT_NEAR_TARGET_UM    3000U
 #define DEFAULT_NEAR_TARGET_DUTY  60U
@@ -263,16 +282,60 @@ static uint8_t g_measurePending;
 static int32_t g_measurePosition;
 static uint32_t g_lastSampleTick;
 static int8_t g_lastMoveSign;
+static uint8_t g_txBuffer[UART_TX_BUFFER_SIZE];
+static volatile uint8_t g_txHead;
+static volatile uint8_t g_txTail;
+static uint8_t g_calListActive;
+static uint8_t g_calListIndex;
 
-static void SendText(const char *text);
-static void SendNumber(int32_t value);
-static void StopDrive(void);
+/* Sub-LSB Q8/Q4 ADC filtering & spike immunity state */
+static uint32_t g_medianBufQ8[3];
+static uint32_t g_iirRawQ8;
+static uint32_t g_stableRawQ8;
+static uint8_t g_medianIndex;
+static uint8_t g_filterInitialized;
+static uint8_t g_subLsbActive;
+static uint8_t g_adcFailCount;
+static uint8_t g_sensorInvalidCount;
+static uint8_t g_spikeRejectCount;
+
+/* 3-stage hybrid servo positioning, active short-brake & micro-pulse state */
+static int32_t g_prevPositionUm;
+static int32_t g_velocityUmPerTick;
+static int32_t g_prePulsePosUm;
+static int32_t g_prePulseError;
+static uint32_t g_brakeUntilTick;
+static uint32_t g_pulseEndTick;
+static uint8_t g_velocityValid;
+static uint8_t g_brakingActive;
+static uint8_t g_pulseArmed;
+static uint8_t g_pulseActive;
+static uint8_t g_pulseDurationMs;
+static uint8_t g_pulseDuty;
+static uint8_t g_lastPulseMs;
+static uint8_t g_umPerPulseMs;
+static int8_t g_pulseDutyTrim;
+static uint8_t g_stopConfirmCount;
+static uint8_t g_nearLogged;
+static uint8_t g_settleLogged;
+static uint8_t g_motionTraceEnabled;
+
+static void WatchdogInit(void);
+static void WatchdogRefresh(void);
+CONTROL_NOINLINE static void SendText(const char *text);
+CONTROL_NOINLINE static void SendNumber(int32_t value);
+static void PumpCalibrationStream(void);
+CONTROL_NOINLINE CONTROL_NOINLINE static void StopDrive(void);
+CONTROL_NOINLINE CONTROL_NOINLINE static void EngageShortBrake(uint32_t now);
+static const char *FaultCodeName(MotionFault fault);
+static void EmitMotionDone(uint32_t now, const char *reason);
 static void ProcessCommand(char *line);
 static void ProcessUart(void);
 static void UpdateMotion(uint32_t now);
 static void UpdateTelemetry(uint32_t now);
-static uint8_t ReadAdcAverage(uint16_t *position, uint16_t *current, uint8_t *positionValid);
-static void RefreshPosition(void);
+CONTROL_NOINLINE static void RefreshPosition(void);
+static void BeginProgressWatch(uint32_t now);
+static uint8_t PositionRawChanged(uint16_t raw, uint16_t reference);
 static uint8_t IsRawPositionPlausible(uint16_t raw);
 static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, int32_t oldPosition,
                                          int32_t position, uint16_t raw);
@@ -549,6 +612,26 @@ static void LoadParameters(void)
   if (!LoadLegacyParameters()) { SetDefaults(); }
 }
 
+static void WatchdogInit(void)
+{
+  uint32_t spin = 48000U;
+  RCC->APB2ENR |= RCC_APB2ENR_DBGMCUEN;
+  DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
+  IWDG->KR = IWDG_KEY_ENABLE;
+  IWDG->KR = IWDG_KEY_ACCESS;
+  IWDG->PR = IWDG_PRESCALER_DIV32;
+  IWDG->RLR = IWDG_RELOAD_300MS;
+  while (IWDG->SR != 0U && spin-- != 0U)
+  {
+  }
+  IWDG->KR = IWDG_KEY_RELOAD;
+}
+
+static void WatchdogRefresh(void)
+{
+  IWDG->KR = IWDG_KEY_RELOAD;
+}
+
 static HAL_StatusTypeDef SaveParameters(void)
 {
   FLASH_EraseInitTypeDef erase;
@@ -563,6 +646,7 @@ static HAL_StatusTypeDef SaveParameters(void)
   if (!ParametersAreValid(&g_parameters)) { return HAL_ERROR; }
   bytes = (const uint8_t *)&g_parameters;
 
+  WatchdogRefresh();
   result = HAL_FLASH_Unlock();
   if (result != HAL_OK)
   {
@@ -573,12 +657,17 @@ static HAL_StatusTypeDef SaveParameters(void)
   erase.PageAddress = PARAM_FLASH_ADDRESS;
   erase.NbPages = 1U;
   result = HAL_FLASHEx_Erase(&erase, &pageError);
+  WatchdogRefresh();
   if (result == HAL_OK)
   {
     for (offset = 0U; offset < sizeof(g_parameters); offset += 2U)
     {
       uint16_t value = (uint16_t)bytes[offset] |
                        ((uint16_t)bytes[offset + 1U] << 8);
+      if ((offset & 0x3EU) == 0U)
+      {
+        WatchdogRefresh();
+      }
       result = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD,
                                  PARAM_FLASH_ADDRESS + (uint32_t)offset, value);
       if (result != HAL_OK)
@@ -589,6 +678,7 @@ static HAL_StatusTypeDef SaveParameters(void)
   }
 
   (void)HAL_FLASH_Lock();
+  WatchdogRefresh();
   if (result == HAL_OK && (!ParametersAreValid((const ControlParameters *)PARAM_FLASH_ADDRESS) ||
       memcmp((const void *)PARAM_FLASH_ADDRESS, &g_parameters, sizeof(g_parameters)) != 0))
   {
@@ -598,13 +688,14 @@ static HAL_StatusTypeDef SaveParameters(void)
   return result;
 }
 
-static void SetPwm(uint16_t inputA, uint16_t inputB)
+CONTROL_NOINLINE static void SetPwm(uint16_t inputA, uint16_t inputB)
 {
   uint8_t outputActive = (uint8_t)(inputA != 0U || inputB != 0U);
   if (!g_pwmStarted)
   {
     return;
   }
+  g_brakingActive = 0U;
   if (outputActive && !g_driveOutputActive)
   {
     g_driveOutputStartTick = HAL_GetTick();
@@ -614,8 +705,32 @@ static void SetPwm(uint16_t inputA, uint16_t inputB)
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, inputB);
 }
 
-static void StopDrive(void)
+CONTROL_NOINLINE static void EngageShortBrake(uint32_t now)
 {
+  g_directionPending = 0U;
+  g_pulseArmed = 0U;
+  g_pulseActive = 0U;
+  if (g_pwmStarted && g_driveOutputActive)
+  {
+    /* Active H-bridge armature short-brake (IN1=1, IN2=1) damps rotor inertia quickly. */
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_PERIOD_COUNTS);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, PWM_PERIOD_COUNTS);
+    g_driveOutputActive = 0U;
+    g_brakingActive = 1U;
+    g_brakeUntilTick = now + BRAKE_HOLD_MS;
+  }
+  else
+  {
+    SetPwm(0U, 0U);
+  }
+}
+
+CONTROL_NOINLINE static void StopDrive(void)
+{
+  g_brakingActive = 0U;
+  g_pulseArmed = 0U;
+  g_pulseActive = 0U;
+  g_stopConfirmCount = 0U;
   SetPwm(0U, 0U);
   g_directionPending = 0U;
   g_targetReached = 0U;
@@ -629,22 +744,76 @@ static void StopDrive(void)
 
 static void LatchFault(MotionFault fault)
 {
+  if (g_targetUm >= 0 && !g_targetReached)
+  {
+    EmitMotionDone(HAL_GetTick(), FaultCodeName(fault));
+  }
   StopDrive();
   g_fault = fault;
   g_targetUm = -1;
 }
 
+static uint8_t TxFreeSpace(void)
+{
+  return (uint8_t)(255U - (uint8_t)(g_txHead - g_txTail));
+}
+
+void Control_UartTxFromIsr(void)
+{
+  uint8_t tail = g_txTail;
+  if (tail == g_txHead)
+  {
+    USART1->CR1 &= ~USART_CR1_TXEIE;
+    return;
+  }
+  USART1->TDR = g_txBuffer[tail];
+  tail = (uint8_t)(tail + 1U);
+  g_txTail = tail;
+  if (tail == g_txHead)
+  {
+    USART1->CR1 &= ~USART_CR1_TXEIE;
+  }
+}
+
 static void SendText(const char *text)
 {
-  uint16_t length = 0U;
-  const char *cursor = text;
-  while (*cursor++ != '\0')
+  uint8_t wrote = 0U;
+  while (*text != '\0')
   {
-    length++;
+    uint8_t head = g_txHead;
+    uint8_t next = (uint8_t)(head + 1U);
+    if (next == g_txTail)
+    {
+      uint32_t spin = 24000U;
+      __disable_irq();
+      USART1->CR1 |= USART_CR1_TXEIE;
+      __enable_irq();
+      while (next == g_txTail && spin-- != 0U)
+      {
+        __disable_irq();
+        if (next == g_txTail && (USART1->ISR & USART_ISR_TXE) != 0U)
+        {
+          Control_UartTxFromIsr();
+        }
+        __enable_irq();
+      }
+      if (next == g_txTail)
+      {
+        break;
+      }
+    }
+    g_txBuffer[head] = (uint8_t)*text++;
+    g_txHead = next;
+    wrote = 1U;
   }
-  if (length != 0U)
+  if (wrote)
   {
-    (void)HAL_UART_Transmit(&huart1, (uint8_t *)text, length, 20U);
+    __disable_irq();
+    if (g_txHead != g_txTail)
+    {
+      USART1->CR1 |= USART_CR1_TXEIE;
+    }
+    __enable_irq();
   }
 }
 
@@ -664,65 +833,147 @@ static void SendNumber(int32_t value)
   SendText(cursor);
 }
 
-static void SendField(int32_t value)
+CONTROL_NOINLINE static void SendField(int32_t value)
 {
   SendNumber(value);
   SendText(",");
 }
 
-static void SendOk(const char *detail)
+CONTROL_NOINLINE static void SendOk(const char *detail)
 {
   SendText("A,OK,");
   SendText(detail);
   SendText("\r\n");
 }
 
-static void SendError(const char *detail)
+CONTROL_NOINLINE static void SendError(const char *detail)
 {
   SendText("A,ERR,");
   SendText(detail);
   SendText("\r\n");
 }
 
-static uint8_t ReadAdcAverage(uint16_t *position, uint16_t *current, uint8_t *positionValid)
+static uint8_t CanEmitMotionTrace(void)
 {
-  uint32_t positionSum = 0U;
-  uint32_t currentSum = 0U;
-  uint8_t sample;
-  uint8_t rawInvalid = 0U;
+  return (uint8_t)(g_motionTraceEnabled != 0U && g_calListActive == 0U && TxFreeSpace() >= 76U);
+}
 
-  for (sample = 0U; sample < ADC_SAMPLE_COUNT; sample++)
+CONTROL_NOINLINE static void EmitMotionPrefix(const char *tag, uint32_t now)
+{
+  SendText("M,");
+  SendText(tag);
+  SendText(",");
+  SendField((int32_t)(uint32_t)(now - g_moveStartTick));
+}
+
+CONTROL_NOINLINE static void EmitMotion4(const char *tag, uint32_t now,
+                                         int32_t a, int32_t b, int32_t c, int32_t d)
+{
+  if (!CanEmitMotionTrace()) { return; }
+  EmitMotionPrefix(tag, now);
+  SendField(a);
+  SendField(b);
+  SendField(c);
+  SendNumber(d);
+  SendText("\r\n");
+}
+
+CONTROL_NOINLINE static void EmitMotionDone(uint32_t now, const char *reason)
+{
+  int32_t err = (g_targetUm >= 0 && g_positionUm >= 0) ? (g_targetUm - g_positionUm) : 0;
+  if (!CanEmitMotionTrace()) { return; }
+  EmitMotionPrefix("DONE", now);
+  SendField(g_positionUm);
+  SendField(err);
+  SendField(g_correctionCount);
+  SendText(reason);
+  SendText("\r\n");
+}
+
+static uint8_t ReadAdcPair(uint16_t *posRaw, uint16_t *curRaw)
+{
+#ifdef TEST_STM32F0XX_HAL_H
+  return MockReadAdcPair(&hadc, posRaw, curRaw);
+#else
+  uint32_t spin;
+  if ((ADC1->CR & ADC_CR_ADEN) == 0U)
   {
-    if (HAL_ADC_Start(&hadc) != HAL_OK ||
-        HAL_ADC_PollForConversion(&hadc, 5U) != HAL_OK)
+    ADC1->ISR = ADC_ISR_ADRDY;
+    spin = 16000U;
+    do
     {
-      (void)HAL_ADC_Stop(&hadc);
-      return 0U;
-    }
-    {
-      uint32_t raw = HAL_ADC_GetValue(&hadc);
-      if (raw > SENSOR_RAW_MAX ||
-          !IsRawPositionPlausible((uint16_t)raw))
-      { rawInvalid = 1U; }
-      positionSum += raw;
-    }
+      ADC1->CR |= ADC_CR_ADEN;
+    } while ((ADC1->ISR & ADC_ISR_ADRDY) == 0U && --spin != 0U);
+    if (spin == 0U) { return 0U; }
+  }
+  ADC1->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
+  ADC1->CR |= ADC_CR_ADSTART;
+  spin = 8000U;
+  while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
+  {
+    if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
+  }
+  *posRaw = (uint16_t)ADC1->DR;
+  spin = 8000U;
+  while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
+  {
+    if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
+  }
+  *curRaw = (uint16_t)ADC1->DR;
+  ADC1->ISR = ADC_ISR_EOS | ADC_ISR_OVR;
+  return 1U;
+#endif
+}
 
-    if (HAL_ADC_PollForConversion(&hadc, 5U) != HAL_OK)
+/* 16x rapid burst oversampling: drop the 2 lowest and 2 highest position outliers,
+   then scale the middle 12 samples into Q8 fixed-point (raw * 256) for sub-LSB precision. */
+static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burstRawOut,
+                            uint16_t *currentOut, uint8_t *plausibleOut)
+{
+  uint32_t posSum = 0U;
+  uint32_t curSum = 0U;
+  uint16_t min1 = 0xFFFFU, min2 = 0xFFFFU;
+  uint16_t max1 = 0U, max2 = 0U;
+  uint8_t invalidCount = 0U;
+  uint8_t sample;
+
+  for (sample = 0U; sample < ADC_BURST_COUNT; sample++)
+  {
+    uint16_t pRaw = 0U;
+    uint16_t cRaw = 0U;
+    if (!ReadAdcPair(&pRaw, &cRaw))
     {
-      (void)HAL_ADC_Stop(&hadc);
       return 0U;
     }
-    currentSum += HAL_ADC_GetValue(&hadc);
-    if (HAL_ADC_Stop(&hadc) != HAL_OK)
+    if (pRaw > SENSOR_RAW_MAX || !IsRawPositionPlausible(pRaw))
     {
-      return 0U;
+      invalidCount++;
     }
+    posSum += pRaw;
+    curSum += cRaw;
+    if (pRaw <= min1) { min2 = min1; min1 = pRaw; }
+    else if (pRaw < min2) { min2 = pRaw; }
+    if (pRaw >= max1) { max2 = max1; max1 = pRaw; }
+    else if (pRaw > max2) { max2 = pRaw; }
   }
 
-  *position = (uint16_t)((positionSum + ADC_SAMPLE_COUNT / 2U) / ADC_SAMPLE_COUNT);
-  *positionValid = (uint8_t)!rawInvalid;
-  *current = (uint16_t)((currentSum + ADC_SAMPLE_COUNT / 2U) / ADC_SAMPLE_COUNT);
+  {
+    uint32_t sum12 = posSum - min1 - min2 - max1 - max2;
+    uint32_t posQ8 = (sum12 * 64U + 1U) / 3U;
+    uint16_t burstRaw = (uint16_t)((posQ8 + 128U) >> 8);
+    *posQ8Out = posQ8;
+    *burstRawOut = burstRaw;
+    *currentOut = (uint16_t)((curSum + (ADC_BURST_COUNT / 2U)) / ADC_BURST_COUNT);
+    *plausibleOut = (uint8_t)(invalidCount <= 4U && IsRawPositionPlausible(burstRaw));
+  }
   return 1U;
+}
+
+static uint32_t Median3U32(uint32_t a, uint32_t b, uint32_t c)
+{
+  if (a > b) { uint32_t t = a; a = b; b = t; }
+  if (b > c) { b = c; }
+  return a > b ? a : b;
 }
 
 static uint8_t IsRawPositionPlausible(uint16_t raw)
@@ -744,12 +995,13 @@ static uint8_t IsRawPositionPlausible(uint16_t raw)
                    raw >= low && raw <= high);
 }
 
-static void RefreshPosition(void)
+CONTROL_NOINLINE static void RefreshPosition(void)
 {
   uint8_t i;
   CalibrationPoint left, right;
   uint8_t ascending;
-  int32_t rawOffset;
+  uint32_t rawQ4;
+  int32_t rawOffsetQ4;
   uint32_t rawGap, distance;
 
   g_sensorValid = (uint8_t)(!g_feedbackFaultLatched &&
@@ -761,34 +1013,186 @@ static void RefreshPosition(void)
     return;
   }
 
-  /* Locate the bracketing pair for either direction of ADC travel. */
+  if (g_subLsbActive && (uint16_t)((g_stableRawQ8 + 128U) >> 8) == g_positionRaw)
+  {
+    rawQ4 = (g_stableRawQ8 + 8U) >> 4;
+  }
+  else
+  {
+    rawQ4 = (uint32_t)g_positionRaw << 4;
+  }
+
+  /* Locate the bracketing pair using Q4 sub-LSB raw (raw * 16). */
   ascending = (uint8_t)(PointRaw(g_parameters.points[0]) <
                         PointRaw(g_parameters.points[g_parameters.pointCount - 1U]));
   i = 1U;
   while (i < g_parameters.pointCount - 1U &&
-         (ascending ? g_positionRaw > PointRaw(g_parameters.points[i]) :
-                      g_positionRaw < PointRaw(g_parameters.points[i])))
+         (ascending ? rawQ4 > ((uint32_t)PointRaw(g_parameters.points[i]) << 4) :
+                      rawQ4 < ((uint32_t)PointRaw(g_parameters.points[i]) << 4)))
   { i++; }
   left = g_parameters.points[i - 1U];
   right = g_parameters.points[i];
-  rawOffset = ascending ? (int32_t)g_positionRaw - PointRaw(left) :
-                         (int32_t)PointRaw(left) - g_positionRaw;
+  rawOffsetQ4 = ascending ? (int32_t)rawQ4 - (int32_t)((uint32_t)PointRaw(left) << 4) :
+                            (int32_t)((uint32_t)PointRaw(left) << 4) - (int32_t)rawQ4;
   rawGap = ascending ? (uint32_t)PointRaw(right) - PointRaw(left) :
                        (uint32_t)PointRaw(left) - PointRaw(right);
-  /* Clamp beyond the endpoints before interpolating. All products fit:
-     4095 * 500000 + 2047 < INT32_MAX. Use only unsigned division on M0. */
-  if (rawOffset <= 0) { g_positionUm = PointPosition(left); }
-  else if ((uint32_t)rawOffset >= rawGap) { g_positionUm = PointPosition(right); }
+
+  /* 100% 32-bit exact Q4 sub-LSB interpolation without 64-bit Cortex-M0 division bloat. */
+  if (rawOffsetQ4 <= 0) { g_positionUm = PointPosition(left); }
+  else if ((uint32_t)rawOffsetQ4 >= (rawGap << 4)) { g_positionUm = PointPosition(right); }
   else
   {
+    uint32_t rawInt = (uint32_t)rawOffsetQ4 >> 4;
+    uint32_t rawFrac = (uint32_t)rawOffsetQ4 & 15U;
+    uint32_t numInt, qInt, rInt, fracNum, fracDen;
     distance = (uint32_t)(PointPosition(right) - PointPosition(left));
-    g_positionUm = PointPosition(left) +
-        (int32_t)(((uint32_t)rawOffset * distance + rawGap / 2U) / rawGap);
+    numInt = rawInt * distance;
+    qInt = numInt / rawGap;
+    rInt = numInt - qInt * rawGap;
+    fracDen = rawGap << 4;
+    fracNum = (rInt << 4) + rawFrac * distance + (rawGap << 3);
+    g_positionUm = PointPosition(left) + (int32_t)(qInt + (fracNum / fracDen));
   }
   if (g_targetReached && (g_targetUm < 0 ||
       g_positionUm > g_targetUm + g_parameters.toleranceUm ||
       g_positionUm < g_targetUm - g_parameters.toleranceUm))
   { g_targetReached = 0U; }
+}
+
+static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t burstPlausible, uint32_t now)
+{
+  if (!burstPlausible)
+  {
+    if (!g_filterInitialized || ++g_sensorInvalidCount >= SENSOR_INVALID_CONFIRM_TICKS)
+    {
+      g_sensorValid = 0U;
+      g_positionUm = -1;
+      g_targetReached = 0U;
+      g_captureCount = 0U;
+    }
+    return;
+  }
+
+  g_sensorInvalidCount = 0U;
+  if (!g_filterInitialized)
+  {
+    g_medianBufQ8[0] = burstQ8;
+    g_medianBufQ8[1] = burstQ8;
+    g_medianBufQ8[2] = burstQ8;
+    g_medianIndex = 0U;
+    g_iirRawQ8 = burstQ8;
+    g_stableRawQ8 = burstQ8;
+    g_filterInitialized = 1U;
+    g_subLsbActive = 1U;
+    g_spikeRejectCount = 0U;
+  }
+  else
+  {
+    uint32_t medianQ8;
+    int32_t diff;
+    uint32_t absDiff;
+    uint8_t shift;
+
+    g_medianBufQ8[g_medianIndex++] = burstQ8;
+    if (g_medianIndex >= 3U) { g_medianIndex = 0U; }
+    medianQ8 = Median3U32(g_medianBufQ8[0], g_medianBufQ8[1], g_medianBufQ8[2]);
+
+    /* Slew-rate glitch gate during closed-loop MOVE / SETTLE: reject sudden wiper jumps. */
+    if (g_mode == MODE_MOVE || g_mode == MODE_SETTLE)
+    {
+      uint32_t maxStepQ8 = 80UL << 8;
+      if (g_parameters.calibrationMask == 3U)
+      {
+        int32_t r0 = PointRaw(g_parameters.points[0]);
+        int32_t r1 = PointRaw(g_parameters.points[g_parameters.pointCount - 1U]);
+        uint32_t spanRaw = (uint32_t)(r1 > r0 ? (r1 - r0) : (r0 - r1));
+        uint32_t dynStep = spanRaw * 16U; /* 1/16 of full stroke per 10 ms */
+        if (dynStep > maxStepQ8) { maxStepQ8 = dynStep; }
+      }
+      diff = (int32_t)medianQ8 - (int32_t)g_iirRawQ8;
+      absDiff = (uint32_t)(diff < 0 ? -diff : diff);
+      if (absDiff > maxStepQ8 && g_spikeRejectCount < SPIKE_CONFIRM_TICKS)
+      {
+        g_spikeRejectCount++;
+        medianQ8 = g_iirRawQ8;
+      }
+      else
+      {
+        if (g_spikeRejectCount >= SPIKE_CONFIRM_TICKS) { g_iirRawQ8 = medianQ8; }
+        g_spikeRejectCount = 0U;
+      }
+    }
+    else
+    {
+      g_spikeRejectCount = 0U;
+    }
+
+    diff = (int32_t)medianQ8 - (int32_t)g_iirRawQ8;
+    absDiff = (uint32_t)(diff < 0 ? -diff : diff);
+    if ((g_mode == MODE_MOVE && !g_pulseArmed && !g_pulseActive) ||
+        g_mode == MODE_JOG_EXTEND || g_mode == MODE_JOG_RETRACT ||
+        (g_mode == MODE_IDLE && absDiff >= (3UL << 8)))
+    {
+      shift = 1U;
+    }
+    else if (g_mode == MODE_MOVE || g_brakingActive ||
+             (g_mode == MODE_SETTLE && (uint32_t)(now - g_settleStartTick) < 140U))
+    {
+      shift = 2U;
+    }
+    else
+    {
+      shift = 3U;
+    }
+
+    {
+      int32_t half = 1 << (shift - 1U);
+      int32_t step = (diff >= 0) ? ((diff + half) >> shift) : -(((-diff) + half) >> shift);
+      g_iirRawQ8 = (uint32_t)((int32_t)g_iirRawQ8 + step);
+    }
+
+    if (g_mode == MODE_MOVE || g_mode == MODE_JOG_EXTEND || g_mode == MODE_JOG_RETRACT)
+    {
+      g_stableRawQ8 = g_iirRawQ8;
+    }
+    else
+    {
+      uint32_t hystQ8 = (g_mode == MODE_SETTLE) ? STATIC_HYST_SETTLE_Q8 : STATIC_HYST_IDLE_Q8;
+      int32_t hDiff = (int32_t)g_iirRawQ8 - (int32_t)g_stableRawQ8;
+      if ((uint32_t)(hDiff < 0 ? -hDiff : hDiff) >= hystQ8)
+      {
+        g_stableRawQ8 = g_iirRawQ8;
+      }
+    }
+  }
+
+  g_subLsbActive = 1U;
+  g_positionRaw = (uint16_t)((g_stableRawQ8 + 128U) >> 8);
+  if (g_feedbackFaultLatched && PositionRawChanged(g_positionRaw, g_feedbackFaultRaw))
+  {
+    g_feedbackFaultLatched = 0U;
+    BeginProgressWatch(now);
+  }
+  RefreshPosition();
+  if (g_sensorValid && g_positionUm >= 0)
+  {
+    if (g_velocityValid)
+    {
+      int32_t instVel = g_positionUm - g_prevPositionUm;
+      g_velocityUmPerTick = (g_velocityUmPerTick * 3 + instVel) / 4;
+    }
+    else
+    {
+      g_velocityUmPerTick = 0;
+      g_velocityValid = 1U;
+    }
+    g_prevPositionUm = g_positionUm;
+  }
+  else
+  {
+    g_velocityValid = 0U;
+    g_velocityUmPerTick = 0;
+  }
 }
 
 /* Commands use decimal millimetres. Reject excess digits rather than rounding. */
@@ -1021,17 +1425,39 @@ static void DeleteCalibration(int32_t position)
   SendError("CAL_POINT_NOT_FOUND");
 }
 
+static void PumpCalibrationStream(void)
+{
+  if (g_calListActive == 1U)
+  {
+    while (g_calListIndex < g_parameters.pointCount)
+    {
+      if (TxFreeSpace() < 20U)
+      {
+        return;
+      }
+      SendText(",");
+      SendNumber(PointPosition(g_parameters.points[g_calListIndex]));
+      SendText(",");
+      SendNumber(PointRaw(g_parameters.points[g_calListIndex]));
+      g_calListIndex++;
+    }
+    g_calListActive = 2U;
+  }
+  if (g_calListActive == 2U && TxFreeSpace() >= 18U)
+  {
+    SendText("\r\n");
+    SendOk("CAL_LIST");
+    g_calListActive = 0U;
+  }
+}
+
 static void SendCalibration(void)
 {
-  uint8_t i;
-  SendText("C,"); SendNumber(g_parameters.pointCount);
-  for (i = 0U; i < g_parameters.pointCount; i++)
-  {
-    SendText(","); SendNumber(PointPosition(g_parameters.points[i]));
-    SendText(","); SendNumber(PointRaw(g_parameters.points[i]));
-  }
-  SendText("\r\n");
-  SendOk("CAL_LIST");
+  SendText("C,");
+  SendNumber(g_parameters.pointCount);
+  g_calListIndex = 0U;
+  g_calListActive = 1U;
+  PumpCalibrationStream();
 }
 
 static void ClearCalibration(void)
@@ -1135,8 +1561,16 @@ static void ProcessCommand(char *line)
   {
     SendOk("READY_3PIN_V8");
   }
+  else if (strcmp(line, "VERSION") == 0)
+  {
+    SendOk("VERSION," FIRMWARE_VERSION ",PROTOCOL_V8,FLASH_V5");
+  }
   else if (strcmp(line, "STOP") == 0)
   {
+    if (g_targetUm >= 0 && !g_targetReached && (g_mode == MODE_MOVE || g_mode == MODE_SETTLE))
+    {
+      EmitMotionDone(HAL_GetTick(), "STOPPED");
+    }
     StopDrive();
     g_measurePending = 0U;
     g_captureCount = 0U;
@@ -1239,12 +1673,24 @@ static void ProcessCommand(char *line)
       g_targetUm = valueUm;
       g_mode = MODE_MOVE;
       g_targetReached = 0U;
+      g_pulseArmed = 0U;
+      g_pulseActive = 0U;
+      g_lastPulseMs = 0U;
+      g_umPerPulseMs = 6U;
+      g_pulseDutyTrim = 0;
+      g_stopConfirmCount = 0U;
+      g_nearLogged = 0U;
+      g_settleLogged = 0U;
+      g_prePulsePosUm = g_positionUm;
+      g_prePulseError = valueUm - g_positionUm;
       SetPwm(0U, 0U);
       g_moveStartTick = HAL_GetTick();
       g_correctionCount = 0U;
       g_lastMoveSign = 0;
       BeginProgressWatch(g_moveStartTick);
       SendOk("MOVE_ACCEPTED");
+      EmitMotion4("START", g_moveStartTick, g_positionUm, g_targetUm,
+                  g_targetUm - g_positionUm, g_positionRaw);
     }
   }
   else if (strcmp(line, "JOG EXTEND") == 0)
@@ -1373,6 +1819,18 @@ static void ProcessCommand(char *line)
       SendOk("INVERT_SET");
     }
   }
+  else if (strncmp(line, "SET TRACE ", 10U) == 0)
+  {
+    if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue > 1U)
+    {
+      SendError("TRACE_REQUIRES_0_OR_1");
+    }
+    else
+    {
+      g_motionTraceEnabled = (uint8_t)unsignedValue;
+      SendOk("TRACE_SET");
+    }
+  }
   else if (strcmp(line, "CLEAR_FAULT") == 0)
   {
     StopDrive();
@@ -1464,7 +1922,15 @@ static void ProcessUart(void)
     g_rxLength = 0U;
     g_rxLastWasCr = 0U;
     g_discardRxLine = 1U;
-    SendError("UART_RX_OVERFLOW");
+    if (g_calListActive == 0U)
+    {
+      SendError("UART_RX_OVERFLOW");
+    }
+  }
+
+  if (g_calListActive != 0U)
+  {
+    return;
   }
 
   /* Bound parser/ACK work so continuous RX cannot starve ADC and protection. */
@@ -1496,11 +1962,15 @@ void Control_UartRxErrorFromIsr(void)
   g_rxOverflow = 1U;
 }
 
-static void SetDriveDirection(uint8_t extend, uint16_t dutyPercent, uint32_t now)
+CONTROL_NOINLINE static void SetDriveDirection(uint8_t extend, uint16_t dutyPercent, uint32_t now)
 {
   uint8_t direction = (uint8_t)(extend ^ g_parameters.invertDirection);
   uint16_t compare = (uint16_t)((PWM_PERIOD_COUNTS * dutyPercent) / 100U);
 
+  if (g_brakingActive)
+  {
+    SetPwm(0U, 0U);
+  }
   if (!g_directionPending && direction != g_driveDirection)
   {
     SetPwm(0U, 0U);
@@ -1536,6 +2006,37 @@ static void SetDriveDirection(uint8_t extend, uint16_t dutyPercent, uint32_t now
   }
 }
 
+CONTROL_NOINLINE static void EnterSettleMode(uint32_t now, uint32_t brakeLeadUm, int32_t approachVel, int32_t error)
+{
+  if (g_driveOutputActive)
+  {
+    EmitMotion4("BRAKE", now, g_correctionCount, g_positionUm, error,
+                (int32_t)brakeLeadUm);
+    (void)approachVel;
+  }
+  EngageShortBrake(now);
+  g_mode = MODE_SETTLE;
+  g_settleStartTick = now;
+  g_stableStartTick = now;
+  g_settleLogged = 0U;
+  g_stopConfirmCount = 0U;
+}
+
+static void EmitCorrectionTrace(uint32_t now, uint8_t isPulse, uint8_t extend,
+                                uint16_t duty, uint8_t pulseMs, int32_t error)
+{
+  if (!CanEmitMotionTrace()) { return; }
+  EmitMotionPrefix("CORR", now);
+  SendField(g_correctionCount);
+  SendText(isPulse ? "P," : "C,");
+  SendField(extend ? 1 : -1);
+  SendField(duty);
+  SendField(pulseMs);
+  SendField(g_positionUm);
+  SendNumber(error);
+  SendText("\r\n");
+}
+
 static void UpdateMotion(uint32_t now)
 {
   uint8_t extend = 0U;
@@ -1551,13 +2052,13 @@ static void UpdateMotion(uint32_t now)
   if (g_mode == MODE_IDLE) { return; }
   if (!g_adcValid)
   {
+    if (g_targetUm >= 0 && !g_targetReached) { EmitMotionDone(now, "SENSOR_LOST"); }
     StopDrive();
     g_targetUm = -1;
     return;
   }
 
-  /* Ignore startup inrush only after PWM actually turns on; the delay is
-     configurable and defaults to zero so the existing protection is retained. */
+  /* Ignore startup inrush only after PWM actually turns on. */
   if (g_driveOutputActive &&
       (uint32_t)(now - g_driveOutputStartTick) >=
         (uint32_t)g_parameters.startupProtectDelay10Ms * 10U)
@@ -1596,6 +2097,7 @@ static void UpdateMotion(uint32_t now)
   {
     if (g_parameters.calibrationMask != 3U || !g_sensorValid || g_positionUm < 0)
     {
+      if (g_targetUm >= 0 && !g_targetReached) { EmitMotionDone(now, "SENSOR_LOST"); }
       StopDrive();
       g_targetUm = -1;
       return;
@@ -1607,63 +2109,189 @@ static void UpdateMotion(uint32_t now)
     }
     error = g_targetUm - g_positionUm;
     absoluteError = (uint32_t)(error < 0 ? -error : error);
+
     if (g_mode == MODE_SETTLE)
     {
-      SetPwm(0U, 0U);
+      if (!g_brakingActive)
+      {
+        SetPwm(0U, 0U);
+      }
+      if (absoluteError > g_parameters.toleranceUm)
+      {
+        g_stableStartTick = now;
+      }
+      /* Wait for active short-brake + mechanical inertia rest before evaluating or correcting. */
+      if (g_brakingActive || (uint32_t)(now - g_settleStartTick) < MICRO_SETTLE_MS)
+      {
+        return;
+      }
+      if (!g_settleLogged)
+      {
+        g_settleLogged = 1U;
+        EmitMotion4("SETTLE", now, g_correctionCount, g_positionUm, error, g_positionRaw);
+      }
       if (absoluteError <= g_parameters.toleranceUm)
       {
         if ((uint32_t)(now - g_stableStartTick) >= SETTLE_MS)
         {
+          EmitMotionDone(now, "REACHED");
           StopDrive();
           g_targetReached = 1U;
         }
         return;
       }
-      g_stableStartTick = now;
-      /* Extra 0.2 mm hysteresis avoids reacting immediately to ADC noise.
-         A persistent error in that band is still corrected after 600 ms. */
-      if ((uint32_t)(now - g_settleStartTick) < SETTLE_MS ||
-          (absoluteError <= (uint32_t)g_parameters.toleranceUm + SETTLE_HYSTERESIS_UM &&
-           (uint32_t)(now - g_settleStartTick) < 2U * SETTLE_MS))
-      { return; }
       if (++g_correctionCount > MAX_CORRECTIONS)
       {
         LatchFault(FAULT_POSITION_UNSTABLE);
         return;
       }
+
+      /* Self-adapting micro-pulse gain learning prevents stiction windup and forward-backward hunting. */
+      if (g_lastPulseMs != 0U)
+      {
+        int32_t deltaMoved = g_positionUm - g_prePulsePosUm;
+        uint32_t movedUm = (uint32_t)(deltaMoved < 0 ? -deltaMoved : deltaMoved);
+        if ((g_prePulseError > 0) != (error > 0))
+        {
+          /* Overshot across target: halve next pulse energy and trim breakaway duty down. */
+          uint16_t doubled = (uint16_t)g_umPerPulseMs * 2U;
+          g_umPerPulseMs = (uint8_t)(doubled > 96U ? 96U : doubled);
+          if (g_pulseDutyTrim > -16) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim - 5); }
+        }
+        else if (movedUm < 8U)
+        {
+          /* Stiction or backlash absorbed the pulse: nudge pulse energy up conservatively. */
+          uint8_t reduced = (uint8_t)(((uint16_t)g_umPerPulseMs * 3U) / 4U);
+          g_umPerPulseMs = reduced < 1U ? 1U : reduced;
+          if (g_pulseDutyTrim < 18) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim + 4); }
+        }
+        else
+        {
+          uint32_t measured = (movedUm + g_lastPulseMs / 2U) / g_lastPulseMs;
+          if (measured < 1U) { measured = 1U; }
+          if (measured > 48U) { measured = 48U; }
+          g_umPerPulseMs = (uint8_t)(((uint32_t)g_umPerPulseMs + measured) / 2U);
+        }
+      }
+
+      {
+        uint32_t microZoneUm = (uint32_t)g_parameters.nearTargetUm / 2U;
+        if (microZoneUm < 800U) { microZoneUm = 800U; }
+        extend = (uint8_t)(error > 0);
+        g_prePulsePosUm = g_positionUm;
+        g_prePulseError = error;
+        if (absoluteError <= microZoneUm)
+        {
+          int32_t baseDuty = g_parameters.nearTargetDutyPercent < g_parameters.speedPercent ?
+                             g_parameters.nearTargetDutyPercent : g_parameters.speedPercent;
+          uint32_t aimUm = (absoluteError * 3U + 2U) / 4U;
+          uint32_t minAim = (uint32_t)g_parameters.toleranceUm / 2U + 5U;
+          uint32_t pulseMs;
+          if (baseDuty > 38) { baseDuty = 38; }
+          if (baseDuty < 27) { baseDuty = 27; }
+          baseDuty += g_pulseDutyTrim;
+          if (baseDuty < 22) { baseDuty = 22; }
+          if (baseDuty > 58) { baseDuty = 58; }
+          if (aimUm < minAim) { aimUm = minAim; }
+          pulseMs = (aimUm + g_umPerPulseMs / 2U) / g_umPerPulseMs;
+          if (pulseMs < 2U) { pulseMs = 2U; }
+          if (pulseMs > 55U) { pulseMs = 55U; }
+          g_pulseArmed = 1U;
+          g_pulseActive = 0U;
+          g_pulseDurationMs = (uint8_t)pulseMs;
+          g_lastPulseMs = (uint8_t)pulseMs;
+          g_pulseDuty = (uint8_t)baseDuty;
+          EmitCorrectionTrace(now, 1U, extend, g_pulseDuty, g_pulseDurationMs, error);
+        }
+        else
+        {
+          g_pulseArmed = 0U;
+          g_pulseActive = 0U;
+          g_lastPulseMs = 0U;
+          EmitCorrectionTrace(now, 0U, extend, g_parameters.nearTargetDutyPercent, 0U, error);
+        }
+      }
       g_mode = MODE_MOVE;
       g_lastMoveSign = 0;
+      g_stopConfirmCount = 0U;
       BeginProgressWatch(now);
     }
-    if (absoluteError <= g_parameters.toleranceUm)
+
+    /* Active MOVE: either timed micro-pulse correction or continuous PD proportional approach. */
+    if (g_pulseArmed || g_pulseActive)
     {
-      SetPwm(0U, 0U);
-      g_directionPending = 0U;
-      g_mode = MODE_SETTLE;
-      g_settleStartTick = now;
-      g_stableStartTick = now;
-      return;
+      if (absoluteError <= g_parameters.toleranceUm ||
+          ((g_prePulseError > 0) != (error > 0)) ||
+          (g_pulseActive && (int32_t)(now - g_pulseEndTick) >= 0))
+      {
+        EnterSettleMode(now, 0U, 0, error);
+        return;
+      }
+      extend = (uint8_t)(g_prePulseError > 0);
+      duty = g_pulseDuty;
     }
-    extend = (uint8_t)(error > 0);
-    /* A sample can jump across the whole tolerance band. Coast before correcting
-       that overshoot too, and count it against the same bounded correction run. */
-    if (g_lastMoveSign != 0 && ((g_lastMoveSign > 0) != (error > 0)))
+    else
     {
-      SetPwm(0U, 0U);
-      g_directionPending = 0U;
-      g_mode = MODE_SETTLE;
-      g_settleStartTick = now;
-      g_stableStartTick = now;
-      return;
-    }
-    g_lastMoveSign = error > 0 ? 1 : -1;
-    if (absoluteError <= g_parameters.nearTargetUm)
-    {
-      duty = g_parameters.nearTargetDutyPercent;
+      int32_t approachVel = (error > 0) ? g_velocityUmPerTick : -g_velocityUmPerTick;
+      uint32_t brakeLeadUm;
+      uint8_t inTolerance, inBrakeLead, crossedTarget, confirmNeeded;
+
+      if (approachVel < 0) { approachVel = 0; }
+      brakeLeadUm = (uint32_t)approachVel * 2U;
+      if (brakeLeadUm > (uint32_t)g_parameters.nearTargetUm / 2U)
+      {
+        brakeLeadUm = (uint32_t)g_parameters.nearTargetUm / 2U;
+      }
+      inTolerance = (uint8_t)(absoluteError <= g_parameters.toleranceUm);
+      inBrakeLead = (uint8_t)(g_driveOutputActive && approachVel > 15 &&
+                              absoluteError <= (uint32_t)g_parameters.toleranceUm + brakeLeadUm);
+      crossedTarget = (uint8_t)(g_lastMoveSign != 0 && ((g_lastMoveSign > 0) != (error > 0)));
+      confirmNeeded = (uint8_t)((!g_driveOutputActive && inTolerance) ? 1U : 2U);
+
+      if (inTolerance || inBrakeLead || crossedTarget)
+      {
+        if (++g_stopConfirmCount >= confirmNeeded)
+        {
+          EnterSettleMode(now, brakeLeadUm, approachVel, error);
+          return;
+        }
+      }
+      else
+      {
+        g_stopConfirmCount = 0U;
+        g_lastMoveSign = error > 0 ? 1 : -1;
+      }
+
+      extend = (uint8_t)(error > 0);
+      if (absoluteError <= g_parameters.nearTargetUm)
+      {
+        uint16_t entryDuty = g_parameters.nearTargetDutyPercent;
+        uint16_t minCreep;
+        if (entryDuty > g_parameters.speedPercent) { entryDuty = g_parameters.speedPercent; }
+        minCreep = entryDuty < MIN_CREEP_DUTY ? entryDuty : MIN_CREEP_DUTY;
+        if (g_driveOutputActive && (uint32_t)(now - g_lastProgressTick) >= 450U &&
+            minCreep + 8U <= entryDuty)
+        {
+          minCreep = (uint16_t)(minCreep + 8U);
+        }
+        duty = (uint16_t)(minCreep + ((uint32_t)(entryDuty - minCreep) * absoluteError) /
+                          g_parameters.nearTargetUm);
+        if (!g_nearLogged)
+        {
+          g_nearLogged = 1U;
+          EmitMotion4("NEAR", now, g_positionUm, error, duty, approachVel * 100);
+        }
+      }
     }
   }
 
   SetDriveDirection(extend, duty, now);
+  if (g_pulseArmed && !g_directionPending && g_driveOutputActive)
+  {
+    g_pulseArmed = 0U;
+    g_pulseActive = 1U;
+    g_pulseEndTick = now + g_pulseDurationMs;
+  }
   if (g_sensorValid)
   {
     if (PositionRawChanged(g_positionRaw, g_lastProgressRaw))
@@ -1678,10 +2306,7 @@ static void UpdateMotion(uint32_t now)
     else if (g_mode == MODE_MOVE &&
              (uint32_t)(now - g_lastProgressTick) >= POSITION_NO_PROGRESS_MS)
     {
-      /* A calibrated endpoint may legitimately be raw=0, the same value that
-         the board's weak pull-down produces when the wiper output is open.
-         Detect that ambiguous case while motion is expected: stop absolute
-         positioning and allow only the existing protected, leased JOG mode. */
+      if (g_targetUm >= 0 && !g_targetReached) { EmitMotionDone(now, "SENSOR_LOST"); }
       g_feedbackFaultLatched = 1U;
       g_feedbackFaultRaw = g_positionRaw;
       g_sensorValid = 0U;
@@ -1725,24 +2350,23 @@ static const char *StatusName(void)
   return "OK";
 }
 
+static const char *FaultCodeName(MotionFault fault)
+{
+  if (fault == FAULT_OVERCURRENT) { return "OVERCURRENT"; }
+  if (fault == FAULT_STALL) { return "STALL"; }
+  if (fault == FAULT_MOVE_TIMEOUT) { return "MOVE_TIMEOUT"; }
+  if (fault == FAULT_POSITION_UNSTABLE) { return "POSITION_UNSTABLE"; }
+  return "NONE";
+}
+
 static const char *FaultName(void)
 {
-  if (g_fault == FAULT_OVERCURRENT)
-  {
-    return "OVERCURRENT";
-  }
-  if (g_fault == FAULT_STALL)
-  {
-    return "STALL";
-  }
-  if (g_fault == FAULT_MOVE_TIMEOUT) { return "MOVE_TIMEOUT"; }
-  if (g_fault == FAULT_POSITION_UNSTABLE) { return "POSITION_UNSTABLE"; }
-  return "NONE";
+  return FaultCodeName(g_fault);
 }
 
 static void UpdateTelemetry(uint32_t now)
 {
-  if ((int32_t)(now - g_nextTelemetryTick) < 0)
+  if (g_calListActive != 0U || (int32_t)(now - g_nextTelemetryTick) < 0 || TxFreeSpace() < 140U)
   {
     return;
   }
@@ -1773,10 +2397,26 @@ static void UpdateTelemetry(uint32_t now)
 
 void Control_Init(void)
 {
-  if (HAL_ADCEx_Calibration_Start(&hadc) != HAL_OK)
+  uint8_t watchdogReset = (uint8_t)((RCC->CSR & RCC_CSR_IWDGRSTF) != 0U);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0U);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0U);
+#ifdef TEST_STM32F0XX_HAL_H
+  if (HAL_ADCEx_Calibration_Start(&hadc) != HAL_OK) { Error_Handler(); }
+#else
   {
-    Error_Handler();
+    uint32_t calSpin = 48000U;
+    if ((ADC1->CR & ADC_CR_ADEN) != 0U)
+    {
+      ADC1->CR |= ADC_CR_ADDIS;
+      while ((ADC1->CR & ADC_CR_ADEN) != 0U && --calSpin != 0U) {}
+    }
+    ADC1->CFGR1 &= ~ADC_CFGR1_DMAEN;
+    ADC1->CR |= ADC_CR_ADCAL;
+    calSpin = 48000U;
+    while ((ADC1->CR & ADC_CR_ADCAL) != 0U && --calSpin != 0U) {}
+    if (calSpin == 0U) { Error_Handler(); }
   }
+#endif
   LoadParameters();
   g_mode = MODE_IDLE;
   g_fault = FAULT_NONE;
@@ -1791,63 +2431,100 @@ void Control_Init(void)
   g_measurePosition = 0U;
   g_directionPending = 0U;
   g_overcurrentCount = 0U;
+  g_filterInitialized = 0U;
+  g_subLsbActive = 0U;
+  g_adcFailCount = 0U;
+  g_sensorInvalidCount = 0U;
+  g_spikeRejectCount = 0U;
+  g_velocityValid = 0U;
+  g_velocityUmPerTick = 0;
+  g_brakingActive = 0U;
+  g_pulseArmed = 0U;
+  g_pulseActive = 0U;
+  g_lastPulseMs = 0U;
+  g_umPerPulseMs = 6U;
+  g_pulseDutyTrim = 0;
+  g_stopConfirmCount = 0U;
+  g_nearLogged = 0U;
+  g_settleLogged = 0U;
+  g_motionTraceEnabled = 1U;
   g_rxLength = 0U;
   g_rxHead = 0U;
   g_rxTail = 0U;
   g_rxOverflow = 0U;
   g_rxLastWasCr = 0U;
   g_discardRxLine = 0U;
+  g_txHead = 0U;
+  g_txTail = 0U;
+  g_calListActive = 0U;
+  g_calListIndex = 0U;
   g_nextControlTick = HAL_GetTick();
   g_nextTelemetryTick = HAL_GetTick();
-  SetPwm(0U, 0U);
+#ifdef TEST_STM32F0XX_HAL_H
   if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK ||
       HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2) != HAL_OK)
   {
     Error_Handler();
   }
+#else
+  TIM3->CCER |= TIM_CCER_CC1E | TIM_CCER_CC2E;
+  TIM3->CR1 |= TIM_CR1_CEN;
+#endif
   g_pwmStarted = 1U;
   SetPwm(0U, 0U);
+  if (watchdogReset)
+  {
+    RCC->CSR |= RCC_CSR_RMVF;
+  }
+  WatchdogInit();
   USART1->CR1 |= USART_CR1_RXNEIE;
   USART1->CR3 |= USART_CR3_EIE;
   SendOk("BOOT");
+  if (watchdogReset)
+  {
+    SendText("I,WATCHDOG_RESET\r\n");
+  }
 }
 
 void Control_Task(void)
 {
   uint32_t now;
+  WatchdogRefresh();
+  PumpCalibrationStream();
   ProcessUart();
   now = HAL_GetTick();
+
+  /* 1 ms high-resolution active short-brake & timed micro-pulse cutoff */
+  if (g_brakingActive && (int32_t)(now - g_brakeUntilTick) >= 0)
+  {
+    g_brakingActive = 0U;
+    SetPwm(0U, 0U);
+  }
+  if (g_pulseActive && g_mode == MODE_MOVE && (int32_t)(now - g_pulseEndTick) >= 0)
+  {
+    EnterSettleMode(now, 0U, 0, g_targetUm - g_positionUm);
+  }
+
   if ((int32_t)(now - g_nextControlTick) >= 0)
   {
+    uint32_t burstQ8 = 0U;
+    uint16_t burstRaw = 0U;
+    uint8_t burstPlausible = 0U;
+    uint8_t adcOk;
+
     g_nextControlTick = now + CONTROL_TICK_MS;
-    uint8_t positionSampleValid = 0U;
-    g_adcValid = ReadAdcAverage(&g_positionRaw, &g_currentRaw, &positionSampleValid);
+    adcOk = ReadAdcBurst(&burstQ8, &burstRaw, &g_currentRaw, &burstPlausible);
     now = HAL_GetTick();
     g_lastSampleTick = now;
-    if (g_adcValid)
+    if (adcOk)
     {
+      g_adcFailCount = 0U;
+      g_adcValid = 1U;
       g_currentEstimateMa = (uint16_t)(((uint32_t)g_currentRaw * 3300U + 8190U) / 16380U);
-      if (positionSampleValid)
+      UpdateFilteredPosition(burstQ8, burstPlausible, now);
+      if (burstPlausible && g_mode == MODE_IDLE && burstRaw <= SENSOR_RAW_MAX)
       {
-        /* A valid change from the stuck reading proves the feedback is live,
-           including after manual displacement while stopped. Never resume MOVE. */
-        if (g_feedbackFaultLatched && PositionRawChanged(g_positionRaw, g_feedbackFaultRaw))
-        {
-          g_feedbackFaultLatched = 0U;
-          BeginProgressWatch(now);
-        }
-        RefreshPosition();
-      }
-      else
-      {
-        g_sensorValid = 0U;
-        g_positionUm = -1;
-        g_targetReached = 0U;
-        g_captureCount = 0U;
-      }
-      if (positionSampleValid && g_mode == MODE_IDLE && g_positionRaw <= SENSOR_RAW_MAX)
-      {
-        g_captureSamples[g_captureIndex++] = g_positionRaw;
+        g_captureSamples[g_captureIndex++] = burstRaw;
         if (g_captureIndex >= CAPTURE_SAMPLE_COUNT) { g_captureIndex = 0U; }
         if (g_captureCount < CAPTURE_SAMPLE_COUNT) { g_captureCount++; }
         if (g_measurePending && g_captureCount >= CAPTURE_SAMPLE_COUNT)
@@ -1866,8 +2543,9 @@ void Control_Task(void)
         }
       }
     }
-    else
+    else if (!g_adcValid || ++g_adcFailCount >= ADC_FAIL_CONFIRM_TICKS)
     {
+      g_adcValid = 0U;
       g_sensorValid = 0U;
       g_positionUm = -1;
       g_targetReached = 0U;

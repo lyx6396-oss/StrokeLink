@@ -1,0 +1,115 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    name: STM32 Firmware & Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GNU Arm Embedded Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-arm-none-eabi binutils-arm-none-eabi
+
+      - name: Run firmware host C11 + UBSan unit tests
+        run: make -C tests/firmware check
+
+      - name: Cross-compile production & diagnostic firmware (-Wall -Wextra -Werror)
+        run: |
+          make -C AP_Control_3Terminal clean
+          make -C AP_Control_3Terminal DEBUG=0
+          make -C AP_Control_3Terminal TARGET=AP_Control_3Terminal_serial_diagnostic BUILD_DIR=build/serial_diagnostic SERIAL_DIAGNOSTIC=1 DEBUG=0
+
+      - name: Upload firmware build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-artifacts
+          path: |
+            AP_Control_3Terminal/build/AP_Control_3Terminal.elf
+            AP_Control_3Terminal/build/AP_Control_3Terminal.hex
+            AP_Control_3Terminal/build/AP_Control_3Terminal.bin
+
+  desktop:
+    name: Windows Host Build & CanvasTests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build StrokeLink.exe
+        shell: powershell
+        run: .\build.ps1
+
+      - name: Run CanvasTests suite
+        shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: Upload desktop executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-artifacts
+          path: bin/StrokeLink.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: [firmware, desktop]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-raw
+
+      - name: Package versioned assets & extract CHANGELOG notes
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          mkdir -p release-assets
+          cp dist-raw/desktop-artifacts/StrokeLink.exe "release-assets/StrokeLink-${VER}.exe"
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.hex "release-assets/AP_Control_3Terminal-${VER}.hex"
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.bin "release-assets/AP_Control_3Terminal-${VER}.bin"
+          (cd release-assets && sha256sum "StrokeLink-${VER}.exe" "AP_Control_3Terminal-${VER}.hex" "AP_Control_3Terminal-${VER}.bin" > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          python3 - "$VER" << 'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^##\s+{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)"
+          m = re.search(pattern, text, flags=re.M | re.S)
+          notes = m.group(1).strip() if m else f"StrokeLink {ver} 双端同步发布。"
+          pathlib.Path("release-notes.md").write_text(f"# StrokeLink {ver}\n\n{notes}\n", encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "StrokeLink ${VER}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "StrokeLink ${VER}" \
+              --notes-file release-notes.md
+          fi

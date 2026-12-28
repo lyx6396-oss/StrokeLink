@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.IO.Ports;
 using System.Text;
 using System.Windows.Forms;
@@ -103,6 +104,77 @@ namespace StrokeController
         internal bool PositionValid;
     }
 
+    internal sealed class MotionCorrectionStep
+    {
+        internal int Attempt;
+        internal int StartElapsedMs;
+        internal string Mode; // "P" = 微脉冲寸动, "C" = 连续比例, "T" = 遥测状态推断
+        internal int DirectionSign; // +1 伸出, -1 缩回
+        internal int DutyPercent;
+        internal int PulseMs;
+        internal int TriggerPosUm;
+        internal int TriggerErrUm;
+        internal bool HasSettled;
+        internal int SettledElapsedMs;
+        internal int SettledPosUm;
+        internal int SettledErrUm;
+        internal int SettledRaw;
+    }
+
+    internal sealed class MotionSampleEntry
+    {
+        internal int ElapsedMs;
+        internal string Kind;
+        internal string State;
+        internal int PosUm;
+        internal int TargetUm;
+        internal int ErrUm;
+        internal int Raw;
+        internal int CurrentMa;
+        internal int CorrAttempt;
+        internal string CorrMode;
+        internal int CorrDir;
+        internal int DutyPct;
+        internal int PulseMs;
+        internal string Detail;
+    }
+
+    internal sealed class MotionRunRecord
+    {
+        internal int RunId;
+        internal DateTime StartLocalTime;
+        internal DateTime StartUtc;
+        internal bool IsDemo;
+        internal string PortLabel;
+        internal int SpanUm, SpeedPercent, NearTargetUm, NearTargetDuty, ToleranceUm, CurrentLimitMa;
+        internal int StartupDelayMs, OverCurrentConfirmMs, Invert, CalPointCount;
+        internal int CommandedTargetUm;
+        internal int StartPosUm;
+        internal int StartRaw;
+        internal bool SawFirmwareTrace;
+        internal bool SawNear;
+        internal int NearElapsedMs, NearPosUm, NearErrUm, NearDuty, NearVelUmPerSec;
+        internal bool SawFirstBrake;
+        internal int FirstBrakeElapsedMs, FirstBrakePosUm, FirstBrakeErrUm, FirstBrakeLeadUm;
+        internal bool HasFirstSettle;
+        internal int FirstSettleElapsedMs, FirstSettlePosUm, FirstSettleErrUm, FirstSettleRaw;
+        internal bool FirstStopWithinTolerance;
+        internal readonly List<MotionCorrectionStep> Corrections = new List<MotionCorrectionStep>();
+        internal readonly List<MotionSampleEntry> Timeline = new List<MotionSampleEntry>();
+        internal int PeakCurrentMa;
+        internal long SumCurrentMa;
+        internal int CurrentSamples;
+        internal int MinRaw = 4096, MaxRaw = -1;
+        internal int DirectionReversals;
+        internal string LastTelemetryState = "";
+        internal int LastPosUm = -1, LastRaw = -1;
+        internal bool SawMotionOnTelemetry;
+        internal bool Completed;
+        internal int TotalDurationMs;
+        internal int FinalPosUm = -1, FinalErrUm, FinalRaw = -1;
+        internal string Outcome = "RUNNING";
+    }
+
     internal sealed partial class MainForm : Form
     {
         private const int DemoCalibrationCapacity = (1024 - 28) / 4;
@@ -135,6 +207,9 @@ namespace StrokeController
         // Board baseline captured from CAL_LIST, keyed by working row object. Rows not present here are local additions.
         private readonly Dictionary<CalibrationPoint, CalibrationPoint> calBaseline = new Dictionary<CalibrationPoint, CalibrationPoint>();
         private readonly HashSet<CalibrationPoint> calSoftDeleted = new HashSet<CalibrationPoint>();
+        private readonly List<CalibrationPoint> calRollbackSnapshot = new List<CalibrationPoint>();
+        private bool calSaveActive, calClearAckedInSave;
+        private string calRollbackErrorNotice;
         // Demo mode board truth: CAP-style edits/clears only mutate this, and CAL_LIST serves a snapshot from it.
         private readonly List<CalibrationPoint> demoBoard = new List<CalibrationPoint>();
         private readonly List<SparkSample> sparkline = new List<SparkSample>();
@@ -179,6 +254,11 @@ namespace StrokeController
         private DateTime lastMonitorPaint = DateTime.MinValue;
         internal string wireSnapshot = "";
         internal string monitorStatusText = "自动跟随最新收发。清空只移除画面上的日志。";
+        private readonly List<MotionRunRecord> motionRuns = new List<MotionRunRecord>();
+        private MotionRunRecord activeMotionRun;
+        private int nextMotionRunId = 1;
+        internal string CustomMotionLogExportDir = null;
+        internal string LastExportedMotionLogMdPath, LastExportedMotionLogCsvPath;
 
         // Derived presentation strings / colors refreshed in UpdateControls.
         internal string linkText = "未连接", linkMark = "dot";
@@ -372,6 +452,7 @@ namespace StrokeController
         }
         private void ResetSession()
         {
+            FinalizeActiveMotionRun("DISCONNECTED", -1);
             FinishConfirmation(DialogResult.Cancel);
             CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
             StopCalibrationListAutoRead();
@@ -573,7 +654,6 @@ namespace StrokeController
             draftHintColor = hasDraft || dirty ? theme.Warning : theme.Muted;
             feedbackColor = feedbackError ? theme.DangerText : theme.Muted;
             CalibrationPoint first = ready ? PointAt(0) : null, last = ready ? PointAt(device.Span) : null;
-            int ends = (first == null ? 0 : 1) + (last == null ? 0 : 1);
             connectionHintText = !ready ? "等待设备" : !listReceived ? "正在读取标定表" : "";
             endpointMinText = !ready ? "等待板上标定" : "0.00 mm · " + (first == null ? "未采集" : "ADC " + first.Raw);
             endpointMaxText = !ready ? "等待板上标定" : Mm(Distance.Mm(device.Span)) + " mm · " + (last == null ? "未采集" : "ADC " + last.Raw);
@@ -607,15 +687,89 @@ namespace StrokeController
         {
             if (commandQueue.Count == 0)
             {
-                pending = null; Feedback(operation + "完成。" + (operation == "应用设置" ? "需要保存到控制板才能掉电保留。" : ""), false);
+                pending = null;
+                if (operation == "回滚控制板标定缓存")
+                {
+                    string notice = calRollbackErrorNotice;
+                    operation = null;
+                    calRollbackErrorNotice = null;
+                    Feedback((String.IsNullOrEmpty(notice) ? "保存标定失败；本地标定修改仍保留。" : notice) + "（已自动恢复控制板原内存标定。）", true);
+                    UpdateControls();
+                    return;
+                }
+                Feedback(operation + "完成。" + (operation == "应用设置" ? "需要保存到控制板才能掉电保留。" : ""), false);
                 if (operation == "应用设置" || operation == "应用并保存设置") syncedSettings = false;
                 UpdateControls(); return;
             }
             pending = commandQueue.Dequeue(); pendingAt = DateTime.UtcNow;
             if (pending.Text == "CAL_LIST") listReceived = false;
-            Feedback(operation + "：等待控制板确认…", false); WriteCommand(pending.Text, true); UpdateControls();
+            if (operation == "回滚控制板标定缓存")
+            {
+                if (!String.IsNullOrEmpty(calRollbackErrorNotice))
+                    Feedback(calRollbackErrorNotice + "（正在自动恢复控制板内存标定表…）", true);
+            }
+            else
+            {
+                Feedback(operation + "：等待控制板确认…", false);
+            }
+            WriteCommand(pending.Text, true); UpdateControls();
         }
-        private void CancelCommands() { pending = null; commandQueue.Clear(); operation = null; }
+        private void CancelCommands()
+        {
+            pending = null; commandQueue.Clear(); operation = null;
+            calSaveActive = false; calClearAckedInSave = false;
+            calRollbackSnapshot.Clear(); calRollbackErrorNotice = null;
+        }
+        private void CaptureCalibrationRollbackSnapshot()
+        {
+            calRollbackSnapshot.Clear();
+            if (boardPoints.Count > 0)
+            {
+                for (int i = 0; i < boardPoints.Count; i++)
+                    calRollbackSnapshot.Add(new CalibrationPoint(boardPoints[i].Position, boardPoints[i].Raw));
+            }
+            else
+            {
+                foreach (CalibrationPoint origin in calBaseline.Values)
+                    calRollbackSnapshot.Add(new CalibrationPoint(origin.Position, origin.Raw));
+            }
+            calRollbackSnapshot.Sort(CompareCalibrationPoints);
+        }
+        private bool TryBeginCalibrationRamRollback(string errorMessage)
+        {
+            bool shouldRollback = calSaveActive && calClearAckedInSave && Connected && !protocolMismatch && !serialError;
+            calSaveActive = false;
+            calClearAckedInSave = false;
+            if (!shouldRollback)
+            {
+                calRollbackSnapshot.Clear();
+                calRollbackErrorNotice = null;
+                return false;
+            }
+            pending = null;
+            commandQueue.Clear();
+            calRollbackErrorNotice = errorMessage;
+            operation = "回滚控制板标定缓存";
+            commandQueue.Enqueue(new PendingCommand("CAL_CLEAR", "CAL_CLEARED"));
+            for (int i = 0; i < calRollbackSnapshot.Count; i++)
+            {
+                CalibrationPoint p = calRollbackSnapshot[i];
+                commandQueue.Enqueue(new PendingCommand(
+                    "CAL_SET " + Distance.Exact(Distance.Mm(p.Position)) + " " + p.Raw.ToString(CultureInfo.InvariantCulture),
+                    "CAL_SET"));
+            }
+            calRollbackSnapshot.Clear();
+            pending = commandQueue.Dequeue();
+            pendingAt = DateTime.UtcNow;
+            Feedback(errorMessage + "（正在自动恢复控制板内存标定表…）", true);
+            if (!WriteCommand(pending.Text, true))
+            {
+                CancelCommands();
+                return false;
+            }
+            UpdateControls();
+            return true;
+        }
         private static int CompareCalibrationPoints(CalibrationPoint a, CalibrationPoint b) { return a.Position.CompareTo(b.Position); }
 
         private CalibrationPoint PointAt(int position)
@@ -636,12 +790,42 @@ namespace StrokeController
         {
             get { return device != null && PointAt(0) != null && PointAt(device.Span) != null; }
         }
-        // Use the two effective endpoints, including unsaved captures. The ADC may decrease with travel.
+        // Use full piecewise-linear interpolation across effective calibration points (matching firmware RefreshPosition),
+        // including unsaved captures/edits; fall back to two endpoints when intermediate points are not monotone.
         private int EstimatePositionUm(int raw)
         {
             if (device == null) return 0;
             CalibrationPoint first = PointAt(0), last = PointAt(device.Span);
             if (first == null || last == null || first.Raw == last.Raw) return 0;
+            List<CalibrationPoint> effective = EffectivePoints();
+            effective.Sort(CompareCalibrationPoints);
+            if (effective.Count >= 2 && effective[0].Position == 0 &&
+                effective[effective.Count - 1].Position == device.Span)
+            {
+                bool ascending = effective[0].Raw < effective[effective.Count - 1].Raw;
+                bool monotone = true;
+                for (int k = 1; k < effective.Count; k++)
+                {
+                    if (ascending ? effective[k].Raw <= effective[k - 1].Raw : effective[k].Raw >= effective[k - 1].Raw)
+                    { monotone = false; break; }
+                }
+                if (monotone)
+                {
+                    int i = 1;
+                    while (i < effective.Count - 1 &&
+                           (ascending ? raw > effective[i].Raw : raw < effective[i].Raw))
+                    {
+                        i++;
+                    }
+                    CalibrationPoint left = effective[i - 1], right = effective[i];
+                    long rawOffset = ascending ? (long)raw - left.Raw : (long)left.Raw - raw;
+                    long rawGap = ascending ? (long)right.Raw - left.Raw : (long)left.Raw - right.Raw;
+                    if (rawOffset <= 0L) return left.Position;
+                    if (rawOffset >= rawGap) return right.Position;
+                    long distance = (long)right.Position - left.Position;
+                    return left.Position + (int)((rawOffset * distance + rawGap / 2L) / rawGap);
+                }
+            }
             decimal position = (decimal)(raw - first.Raw) * device.Span / (last.Raw - first.Raw);
             return (int)Math.Round(Math.Max(0m, Math.Min(device.Span, position)), MidpointRounding.AwayFromZero);
         }
@@ -1032,6 +1216,10 @@ namespace StrokeController
                 commands.Add(new PendingCommand("CAL_SET " + Distance.Exact(Distance.Mm(p.Position)) + " " + p.Raw.ToString(CultureInfo.InvariantCulture), "CAL_SET"));
             commands.Add(new PendingCommand("SAVE", "SAVED"));
             commands.Add(new PendingCommand("CAL_LIST", "CAL_LIST"));
+            CaptureCalibrationRollbackSnapshot();
+            calSaveActive = true;
+            calClearAckedInSave = false;
+            calRollbackErrorNotice = null;
             StartCommands("保存标定到控制板", commands.ToArray());
         }
         private void ApplySettings() { SendSettings(false); }
@@ -1129,9 +1317,11 @@ namespace StrokeController
         private void MoveToTarget()
         {
             if (!moveEnabled || !Fresh) return;
-            string target = Distance.Exact(NumberValue(targetBox, 0m, Distance.Mm(device.Span), 3));
+            decimal targetMm = NumberValue(targetBox, 0m, Distance.Mm(device.Span), 3);
+            string target = Distance.Exact(targetMm);
+            BeginMotionRun(Distance.Um(targetMm));
             moveAckPending = true; moveCommandAt = DateTime.UtcNow;
-            if (!WriteCommand("MOVE " + target, true)) { moveAckPending = false; return; }
+            if (!WriteCommand("MOVE " + target, true)) { moveAckPending = false; FinalizeActiveMotionRun("SEND_FAILED", -1); return; }
             if (moveAckPending)
                 Feedback(demo ? "离线模拟：位置变化仅供界面演示，不驱动电机。" : "目标已发送，等待控制板确认…", false);
             UpdateControls();
@@ -1147,6 +1337,8 @@ namespace StrokeController
         {
             jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands(); popupOpen = false;
             bool sent = Connected && WriteCommand("STOP", true);
+            if (activeMotionRun != null && !activeMotionRun.Completed && !activeMotionRun.SawFirmwareTrace)
+                FinalizeActiveMotionRun("STOPPED", -1);
             FinishConfirmation(DialogResult.Cancel);
             CancelField();
             if (sent) Feedback("停止请求已发出，等待控制板确认。", false);
@@ -1369,8 +1561,16 @@ namespace StrokeController
             }
             if (pending != null && (DateTime.UtcNow - pendingAt).TotalMilliseconds > 1800)
             {
-                string text = pending.Text; CancelCommands();
-                Feedback("未收到确认：" + text + "。后续命令已取消，请检查通信后重试。", true);
+                string text = pending.Text;
+                string timedOutOp = operation;
+                string timeoutMsg = "未收到确认：" + text + (timedOutOp == "保存标定到控制板" ? "；本地标定修改仍保留，可修正后重试。" : "。后续命令已取消，请检查通信后重试。");
+                if (timedOutOp == "保存标定到控制板" && TryBeginCalibrationRamRollback(timeoutMsg))
+                {
+                    UpdateControls();
+                    return;
+                }
+                CancelCommands();
+                Feedback(timeoutMsg, true);
             }
             if (Connected && device != null && !Fresh && !staleStopSent)
             {
@@ -1434,6 +1634,7 @@ namespace StrokeController
                 gaugePosition = Distance.Mm(next.Position); gaugeTarget = next.Target < 0 ? -1m : Distance.Mm(next.Target);
                 gaugeSpan = Distance.Mm(next.Span); gaugeValid = next.PositionValid;
                 PushSpark(next.PositionValid ? (float)(Distance.Mm(next.Position)) : Single.NaN, next.Current, next.PositionValid, (float)Distance.Mm(next.Span), Math.Max(1, next.Limit));
+                RecordMotionTelemetry(next);
                 MaybeSelfHealBoardCalibration(next);
                 UpdateControls(); return;
             }
@@ -1469,6 +1670,12 @@ namespace StrokeController
                 Feedback(demo ? "离线模拟数据无效。" : "遥测内容无效，已请求停止；等待有效状态。", true);
                 UpdateControls(); return;
             }
+            if (line.StartsWith("M,", StringComparison.Ordinal))
+            {
+                HandleMotionTraceLine(line);
+                Log("< " + line);
+                return;
+            }
             if (line.Length > 0) Log("< " + line);
         }
         private static bool IsOlderFirmwareTelemetry(string line)
@@ -1495,14 +1702,23 @@ namespace StrokeController
             {
                 string failedOperation = operation;
                 bool failedClear = clearFaultPending;
-                moveAckPending = false; clearFaultPending = false; CancelCommands(); StopJog();
+                string priorRollbackNotice = calRollbackErrorNotice;
+                moveAckPending = false; clearFaultPending = false; StopJog();
                 if (failedOperation == "读取标定表" || calListAwaitingList)
                 {
                     StopCalibrationListAutoRead();
                     calListCooldownUntil = DateTime.UtcNow.AddMilliseconds(CalListSelfHealCooldownMs);
                 }
                 if (failedClear) { clearFaultSawFaultTelemetryAfterRequest = false; clearFaultFadeActive = false; clearFaultHidden = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f; }
-                Feedback("控制板拒绝：" + Explain(detail) + (failedOperation == "保存标定到控制板" ? "；本地标定修改仍保留，可修正后重试。" : ""), true);
+                string errMsg = "控制板拒绝：" + Explain(detail) + (failedOperation == "保存标定到控制板" ? "；本地标定修改仍保留，可修正后重试。" : "");
+                if (failedOperation == "保存标定到控制板" && TryBeginCalibrationRamRollback(errMsg))
+                {
+                    return;
+                }
+                CancelCommands();
+                Feedback(failedOperation == "回滚控制板标定缓存" && !String.IsNullOrEmpty(priorRollbackNotice)
+                    ? priorRollbackNotice + "（自动恢复控制板内存标定未完成，请重新连接后重试。）"
+                    : errMsg, true);
                 UpdateControls(); return;
             }
             if (result != "OK") return;
@@ -1584,6 +1800,7 @@ namespace StrokeController
                 UpdateControls();
             }
             if (pending == null || Array.IndexOf(pending.Expected.Split('|'), detail) < 0) return;
+            if (calSaveActive && detail == "CAL_CLEARED") calClearAckedInSave = true;
             if (detail == "CAL_LIST" && !listReceived)
             {
                 if (calListAutoReadActive || calListAwaitingList)
@@ -1611,7 +1828,11 @@ namespace StrokeController
                 sparkline.Clear(); RenderPoints(); RecalculateCanvasLayout(); UpdateControls();
             }
             bool saved = detail == "SAVED";
-            if (saved && operation == "保存标定到控制板") FinalizeCalibrationSave();
+            if (saved && operation == "保存标定到控制板")
+            {
+                calSaveActive = false; calClearAckedInSave = false; calRollbackSnapshot.Clear(); calRollbackErrorNotice = null;
+                FinalizeCalibrationSave();
+            }
             string completedOperation = operation;
             pending = null; SendNext();
             if (saved) Feedback(completedOperation == "保存标定到控制板" ? "标定表已保存到控制板；正在同步列表…" : "参数与标定表已保存到控制板 Flash。", false);
@@ -1747,10 +1968,24 @@ namespace StrokeController
             if (demoState == "MOVE")
             {
                 decimal delta = demoTarget - demoPosition;
-                if (Math.Abs(delta) <= 0.2m) { demoPosition = demoTarget; demoState = "SETTLE"; demoSettleAt = DateTime.UtcNow; }
+                if (Math.Abs(delta) <= 0.2m)
+                {
+                    demoPosition = demoTarget; demoState = "SETTLE"; demoSettleAt = DateTime.UtcNow;
+                    int raw = (int)(1390 + demoPosition * 1965 / (device == null ? 50m : Distance.Mm(device.Span)));
+                    int posUm = Distance.Um(demoPosition);
+                    int elapsed = activeMotionRun == null ? 180 : Math.Max(10, (int)(DateTime.UtcNow - activeMotionRun.StartUtc).TotalMilliseconds);
+                    HandleLine(String.Format(CultureInfo.InvariantCulture, "M,BRAKE,{0},0,{1},0,40", elapsed, posUm));
+                    HandleLine(String.Format(CultureInfo.InvariantCulture, "M,SETTLE,{0},0,{1},0,{2}", elapsed + 160, posUm, raw));
+                }
                 else demoPosition += Math.Sign(delta) * Math.Min(0.10m, Math.Abs(delta));
             }
-            else if (demoState == "SETTLE" && (DateTime.UtcNow - demoSettleAt).TotalMilliseconds >= 350) demoState = "IDLE";
+            else if (demoState == "SETTLE" && (DateTime.UtcNow - demoSettleAt).TotalMilliseconds >= 350)
+            {
+                demoState = "IDLE";
+                int posUm = Distance.Um(demoPosition);
+                int elapsed = activeMotionRun == null ? 530 : Math.Max(260, (int)(DateTime.UtcNow - activeMotionRun.StartUtc).TotalMilliseconds);
+                HandleLine(String.Format(CultureInfo.InvariantCulture, "M,DONE,{0},{1},0,0,REACHED", elapsed, posUm));
+            }
             else if (demoState == "JOG_EXT") demoPosition = Math.Min((device == null ? 50 : Distance.Mm(device.Span)), demoPosition + 0.06m);
             else if (demoState == "JOG_RET") demoPosition = Math.Max(0, demoPosition - 0.06m);
             DemoTelemetry();
@@ -1776,7 +2011,17 @@ namespace StrokeController
         {
             string ack = ""; decimal number;
             if (command == "STOP") { demoState = "IDLE"; demoTarget = -1; ack = "STOPPED"; }
-            else if (command.StartsWith("MOVE ", StringComparison.Ordinal)) { demoTarget = Decimal.Parse(command.Substring(5), CultureInfo.InvariantCulture); demoState = "MOVE"; ack = "MOVE_ACCEPTED"; }
+            else if (command.StartsWith("MOVE ", StringComparison.Ordinal))
+            {
+                demoTarget = Decimal.Parse(command.Substring(5), CultureInfo.InvariantCulture);
+                demoState = "MOVE";
+                DemoTelemetry();
+                HandleLine("A,OK,MOVE_ACCEPTED");
+                int startUm = Distance.Um(demoPosition), targetUm = Distance.Um(demoTarget);
+                int startRaw = (int)(1390 + demoPosition * 1965 / (device == null ? 50m : Distance.Mm(device.Span)));
+                HandleLine(String.Format(CultureInfo.InvariantCulture, "M,START,0,{0},{1},{2},{3}", startUm, targetUm, targetUm - startUm, startRaw));
+                return;
+            }
             else if (command.StartsWith("JOG ", StringComparison.Ordinal)) { demoState = command == "JOG EXTEND" ? "JOG_EXT" : "JOG_RET"; demoTarget = -1; ack = command == "JOG EXTEND" ? "JOG_EXTEND" : "JOG_RETRACT"; }
             else if (command == "CAL_LIST")
             {
@@ -1960,7 +2205,7 @@ namespace StrokeController
             error = err != null;
             if (error) return err;
             if (PointForUpdate(Distance.Um(value)) != null) return "该位置已有标定点，下一步将确认是否更新。";
-            return HaveEndpoints ? "已按两端 ADC 估算位置，可直接输入实测值。" : "尚未标定两端，默认 0.00 mm。可输入实测值。";
+            return HaveEndpoints ? "已按当前标定曲线分段估算位置，可直接输入实测值。" : "尚未标定两端，默认 0.00 mm。可输入实测值。";
         }
         internal bool HasConfirmation { get { return confirmationActive; } }
         internal bool ConfirmationIsMeasure { get { return confirmationMeasureActive; } }
@@ -2022,6 +2267,660 @@ namespace StrokeController
         internal void ToggleMonitorPause() { monitorPaused = !monitorPaused; RefreshWireView(!monitorPaused); RequestFrame(); }
         internal string MonitorStatusText { get { return monitorStatusText; } }
         internal bool MonitorPaused { get { return monitorPaused; } }
+
+        // ---------------- Push-rod motion diagnostic logger & exporter ----------------
+        internal int MotionRunCount { get { return motionRuns.Count; } }
+        internal IList<MotionRunRecord> MotionRuns { get { return motionRuns; } }
+        internal void ClearMotionRuns()
+        {
+            motionRuns.Clear();
+            activeMotionRun = null;
+            nextMotionRunId = 1;
+            RequestFrame();
+        }
+
+        private MotionRunRecord EnsureActiveMotionRun(int targetUm, int startPosUm, int startRaw)
+        {
+            if (activeMotionRun != null && !activeMotionRun.Completed)
+            {
+                if (targetUm >= 0) activeMotionRun.CommandedTargetUm = targetUm;
+                return activeMotionRun;
+            }
+            MotionRunRecord run = new MotionRunRecord
+            {
+                RunId = nextMotionRunId++,
+                StartLocalTime = DateTime.Now,
+                StartUtc = DateTime.UtcNow,
+                IsDemo = demo,
+                PortLabel = demo ? "离线演示" : (serial != null && serial.IsOpen ? serial.PortName : (TestConnected ? "TEST_UART" : "串口")),
+                SpanUm = device != null ? device.Span : 50000,
+                SpeedPercent = device != null ? device.Speed : 90,
+                NearTargetUm = device != null ? device.NearTargetUm : 3000,
+                NearTargetDuty = device != null ? device.NearTargetDuty : 60,
+                ToleranceUm = device != null ? device.Tolerance : 500,
+                CurrentLimitMa = device != null ? device.Limit : 660,
+                StartupDelayMs = device != null ? device.StartupDelayMs : 0,
+                OverCurrentConfirmMs = device != null ? device.OverCurrentConfirmMs : 80,
+                Invert = device != null ? device.Invert : 0,
+                CalPointCount = device != null ? device.Count : points.Count,
+                CommandedTargetUm = targetUm,
+                StartPosUm = startPosUm,
+                StartRaw = startRaw,
+                LastPosUm = startPosUm,
+                LastRaw = startRaw
+            };
+            if (startRaw >= 0) { run.MinRaw = startRaw; run.MaxRaw = startRaw; }
+            motionRuns.Add(run);
+            while (motionRuns.Count > 100) motionRuns.RemoveAt(0);
+            activeMotionRun = run;
+            return run;
+        }
+
+        private void BeginMotionRun(int targetUm)
+        {
+            if (activeMotionRun != null && !activeMotionRun.Completed)
+                FinalizeActiveMotionRun("SUPERSEDED", -1);
+            int startPos = device != null && device.PositionValid ? device.Position : -1;
+            int startRaw = device != null ? device.Raw : -1;
+            MotionRunRecord run = EnsureActiveMotionRun(targetUm, startPos, startRaw);
+            AppendMotionSample(run, 0, "CMD", device != null ? device.State : "IDLE",
+                startPos, targetUm, (startPos >= 0 && targetUm >= 0) ? (targetUm - startPos) : 0,
+                startRaw, device != null ? device.Current : 0, 0, "", 0, 0, 0,
+                "上位机下发目标指令 MOVE " + Distance.Exact(Distance.Mm(targetUm)) + " mm");
+        }
+
+        private static void AppendMotionSample(MotionRunRecord run, int elapsedMs, string kind, string state,
+            int posUm, int targetUm, int errUm, int raw, int currentMa,
+            int corrAttempt, string corrMode, int corrDir, int dutyPct, int pulseMs, string detail)
+        {
+            if (run == null || run.Timeline.Count >= 1600) return;
+            run.Timeline.Add(new MotionSampleEntry
+            {
+                ElapsedMs = Math.Max(0, elapsedMs),
+                Kind = kind ?? "",
+                State = state ?? "",
+                PosUm = posUm,
+                TargetUm = targetUm,
+                ErrUm = errUm,
+                Raw = raw,
+                CurrentMa = currentMa,
+                CorrAttempt = corrAttempt,
+                CorrMode = corrMode ?? "",
+                CorrDir = corrDir,
+                DutyPct = dutyPct,
+                PulseMs = pulseMs,
+                Detail = detail ?? ""
+            });
+        }
+
+        private void FinalizeActiveMotionRun(string outcome, int firmwareElapsedMs)
+        {
+            if (activeMotionRun == null || activeMotionRun.Completed) { activeMotionRun = null; return; }
+            MotionRunRecord run = activeMotionRun;
+            run.Completed = true;
+            run.Outcome = String.IsNullOrEmpty(outcome) ? "DONE" : outcome;
+            int wallElapsed = Math.Max(0, (int)(DateTime.UtcNow - run.StartUtc).TotalMilliseconds);
+            run.TotalDurationMs = firmwareElapsedMs >= 0 ? firmwareElapsedMs : wallElapsed;
+            if (run.FinalPosUm < 0)
+            {
+                run.FinalPosUm = device != null && device.PositionValid ? device.Position : run.LastPosUm;
+                run.FinalRaw = device != null ? device.Raw : run.LastRaw;
+            }
+            if (run.FinalPosUm >= 0 && run.CommandedTargetUm >= 0)
+                run.FinalErrUm = run.CommandedTargetUm - run.FinalPosUm;
+            if (!run.HasFirstSettle && run.FinalPosUm >= 0)
+            {
+                run.HasFirstSettle = true;
+                run.FirstSettleElapsedMs = run.TotalDurationMs;
+                run.FirstSettlePosUm = run.FinalPosUm;
+                run.FirstSettleErrUm = run.FinalErrUm;
+                run.FirstSettleRaw = run.FinalRaw;
+                run.FirstStopWithinTolerance = Math.Abs(run.FinalErrUm) <= run.ToleranceUm;
+            }
+            activeMotionRun = null;
+        }
+
+        private void HandleMotionTraceLine(string line)
+        {
+            // Firmware M-trace frames:
+            // M,START,elapsed,start_um,target_um,err_um,raw
+            // M,NEAR,elapsed,pos_um,err_um,duty,vel_um_s
+            // M,BRAKE,elapsed,attempt,pos_um,err_um,lead_um
+            // M,SETTLE,elapsed,attempt,pos_um,err_um,raw
+            // M,CORR,elapsed,attempt,P|C,dir,duty,pulse_ms,pos_um,err_um
+            // M,DONE,elapsed,pos_um,err_um,corr_count,reason
+            string[] p = line.Split(',');
+            if (p.Length < 4 || p[0] != "M") return;
+            string tag = p[1];
+            int elapsed;
+            if (!Int32.TryParse(p[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out elapsed)) return;
+
+            if (tag == "START" && p.Length >= 7)
+            {
+                int startUm, targetUm, errUm, raw;
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out startUm) ||
+                    !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetUm) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm) ||
+                    !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out raw)) return;
+                if (activeMotionRun != null && !activeMotionRun.Completed && activeMotionRun.SawFirmwareTrace)
+                    FinalizeActiveMotionRun("SUPERSEDED", -1);
+                MotionRunRecord run = EnsureActiveMotionRun(targetUm, startUm, raw);
+                run.SawFirmwareTrace = true;
+                run.StartPosUm = startUm;
+                run.CommandedTargetUm = targetUm;
+                run.StartRaw = raw;
+                run.LastPosUm = startUm;
+                run.LastRaw = raw;
+                if (raw >= 0) { run.MinRaw = Math.Min(run.MinRaw, raw); run.MaxRaw = Math.Max(run.MaxRaw, raw); }
+                AppendMotionSample(run, elapsed, "START", "MOVE", startUm, targetUm, errUm, raw,
+                    device != null ? device.Current : 0, 0, "", Math.Sign(errUm), run.SpeedPercent, 0,
+                    String.Format(CultureInfo.InvariantCulture, "控制板启动闭环运动: {0} mm -> {1} mm (初始误差 {2} mm)",
+                        FmtMm3(startUm), FmtMm3(targetUm), FmtSignedMm3(errUm)));
+                return;
+            }
+
+            MotionRunRecord cur = activeMotionRun;
+            if (cur == null || cur.Completed) return;
+            cur.SawFirmwareTrace = true;
+
+            if (tag == "NEAR" && p.Length >= 7)
+            {
+                int posUm, errUm, duty, velUmS;
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out posUm) ||
+                    !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out duty) ||
+                    !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out velUmS)) return;
+                cur.SawNear = true;
+                cur.NearElapsedMs = elapsed;
+                cur.NearPosUm = posUm;
+                cur.NearErrUm = errUm;
+                cur.NearDuty = duty;
+                cur.NearVelUmPerSec = velUmS;
+                cur.LastPosUm = posUm;
+                AppendMotionSample(cur, elapsed, "NEAR", "MOVE", posUm, cur.CommandedTargetUm, errUm, cur.LastRaw,
+                    device != null ? device.Current : 0, cur.Corrections.Count, "", Math.Sign(errUm), duty, 0,
+                    String.Format(CultureInfo.InvariantCulture, "进入接近比例减速区: 位置 {0} mm, 剩余 {1} mm, 减速起始 PWM {2}%, 速度 {3:0.0} mm/s",
+                        FmtMm3(posUm), FmtSignedMm3(errUm), duty, velUmS / 1000.0));
+            }
+            else if (tag == "BRAKE" && p.Length >= 7)
+            {
+                int attempt, posUm, errUm, leadUm;
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out attempt) ||
+                    !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out posUm) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm) ||
+                    !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out leadUm)) return;
+                if (attempt == 0 && !cur.SawFirstBrake)
+                {
+                    cur.SawFirstBrake = true;
+                    cur.FirstBrakeElapsedMs = elapsed;
+                    cur.FirstBrakePosUm = posUm;
+                    cur.FirstBrakeErrUm = errUm;
+                    cur.FirstBrakeLeadUm = leadUm;
+                }
+                cur.LastPosUm = posUm;
+                AppendMotionSample(cur, elapsed, "BRAKE", "SETTLE", posUm, cur.CommandedTargetUm, errUm, cur.LastRaw,
+                    device != null ? device.Current : 0, attempt, "", 0, 0, 0,
+                    String.Format(CultureInfo.InvariantCulture, "{0}断电并投入 H 桥双高短接制动: 位置 {1} mm, 瞬时偏差 {2} mm, PD 制动提前量 {3} mm",
+                        attempt == 0 ? "首次接近" : ("第 " + attempt + " 次纠偏"), FmtMm3(posUm), FmtSignedMm3(errUm), FmtMm3(leadUm)));
+            }
+            else if (tag == "SETTLE" && p.Length >= 7)
+            {
+                int attempt, posUm, errUm, raw;
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out attempt) ||
+                    !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out posUm) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm) ||
+                    !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out raw)) return;
+                cur.LastPosUm = posUm;
+                cur.LastRaw = raw;
+                if (raw >= 0) { cur.MinRaw = Math.Min(cur.MinRaw, raw); cur.MaxRaw = Math.Max(cur.MaxRaw, raw); }
+                bool inTol = Math.Abs(errUm) <= cur.ToleranceUm;
+                if (attempt == 0)
+                {
+                    cur.HasFirstSettle = true;
+                    cur.FirstSettleElapsedMs = elapsed;
+                    cur.FirstSettlePosUm = posUm;
+                    cur.FirstSettleErrUm = errUm;
+                    cur.FirstSettleRaw = raw;
+                    cur.FirstStopWithinTolerance = inTol;
+                }
+                else
+                {
+                    for (int i = cur.Corrections.Count - 1; i >= 0; i--)
+                    {
+                        if (cur.Corrections[i].Attempt == attempt)
+                        {
+                            cur.Corrections[i].HasSettled = true;
+                            cur.Corrections[i].SettledElapsedMs = elapsed;
+                            cur.Corrections[i].SettledPosUm = posUm;
+                            cur.Corrections[i].SettledErrUm = errUm;
+                            cur.Corrections[i].SettledRaw = raw;
+                            break;
+                        }
+                    }
+                }
+                AppendMotionSample(cur, elapsed, "SETTLE", "SETTLE", posUm, cur.CommandedTargetUm, errUm, raw,
+                    device != null ? device.Current : 0, attempt, "", 0, 0, 0,
+                    String.Format(CultureInfo.InvariantCulture, "{0}停稳复核: 位置 {1} mm (ADC {2}), 偏差 {3} mm ({4})",
+                        attempt == 0 ? "首次制动" : ("第 " + attempt + " 次纠偏后"),
+                        FmtMm3(posUm), raw, FmtSignedMm3(errUm),
+                        inTol ? "已入容差" : "超出容差，待纠偏"));
+            }
+            else if (tag == "CORR" && p.Length >= 10)
+            {
+                int attempt, dir, duty, pulseMs, posUm, errUm;
+                string mode = p[4];
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out attempt) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out dir) ||
+                    !Int32.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out duty) ||
+                    !Int32.TryParse(p[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out pulseMs) ||
+                    !Int32.TryParse(p[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out posUm) ||
+                    !Int32.TryParse(p[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm)) return;
+                if (cur.Corrections.Count > 0 && cur.Corrections[cur.Corrections.Count - 1].DirectionSign != 0 &&
+                    dir != 0 && cur.Corrections[cur.Corrections.Count - 1].DirectionSign != dir)
+                {
+                    cur.DirectionReversals++;
+                }
+                else if (cur.Corrections.Count == 0 && cur.StartPosUm >= 0)
+                {
+                    int mainDir = Math.Sign(cur.CommandedTargetUm - cur.StartPosUm);
+                    if (mainDir != 0 && dir != 0 && mainDir != dir) cur.DirectionReversals++;
+                }
+                cur.Corrections.Add(new MotionCorrectionStep
+                {
+                    Attempt = attempt,
+                    StartElapsedMs = elapsed,
+                    Mode = mode,
+                    DirectionSign = dir,
+                    DutyPercent = duty,
+                    PulseMs = pulseMs,
+                    TriggerPosUm = posUm,
+                    TriggerErrUm = errUm
+                });
+                AppendMotionSample(cur, elapsed, "CORR", "MOVE", posUm, cur.CommandedTargetUm, errUm, cur.LastRaw,
+                    device != null ? device.Current : 0, attempt, mode, dir, duty, pulseMs,
+                    String.Format(CultureInfo.InvariantCulture, "启动第 {0} 次纠偏 [{1}]: {2}, PWM {3}%{4}, 起始 {5} mm, 待纠偏差 {6} mm",
+                        attempt, mode == "P" ? "微脉冲步进" : "连续比例", dir >= 0 ? "伸出(+)" : "缩回(-)",
+                        duty, pulseMs > 0 ? (", 脉宽 " + pulseMs + " ms") : "", FmtMm3(posUm), FmtSignedMm3(errUm)));
+            }
+            else if (tag == "DONE" && p.Length >= 7)
+            {
+                int posUm, errUm, corrCount;
+                string reason = p[6].Trim();
+                if (!Int32.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out posUm) ||
+                    !Int32.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out errUm) ||
+                    !Int32.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out corrCount)) return;
+                cur.FinalPosUm = posUm;
+                cur.FinalErrUm = errUm;
+                cur.FinalRaw = cur.LastRaw;
+                AppendMotionSample(cur, elapsed, "DONE", "IDLE", posUm, cur.CommandedTargetUm, errUm, cur.LastRaw,
+                    device != null ? device.Current : 0, corrCount, "", 0, 0, 0,
+                    String.Format(CultureInfo.InvariantCulture, "行程控制结束 [{0}]: 最终位置 {1} mm, 最终偏差 {2} mm, 累计纠偏 {3} 次",
+                        OutcomeLabel(reason), FmtMm3(posUm), FmtSignedMm3(errUm), corrCount));
+                FinalizeActiveMotionRun(reason, elapsed);
+            }
+        }
+
+        private void RecordMotionTelemetry(Telemetry t)
+        {
+            if (t == null) return;
+            // Auto-attach if board is already in MOVE with a valid target when host connects
+            if (activeMotionRun == null && (t.State == "MOVE" || t.State == "SETTLE") && t.Target >= 0)
+                EnsureActiveMotionRun(t.Target, t.Position, t.Raw);
+            MotionRunRecord run = activeMotionRun;
+            if (run == null || run.Completed) return;
+
+            int elapsed = Math.Max(0, (int)(DateTime.UtcNow - run.StartUtc).TotalMilliseconds);
+            if (run.StartPosUm < 0 && t.PositionValid) { run.StartPosUm = t.Position; run.StartRaw = t.Raw; }
+            if (t.PositionValid) run.LastPosUm = t.Position;
+            if (t.Raw >= 0)
+            {
+                run.LastRaw = t.Raw;
+                run.MinRaw = Math.Min(run.MinRaw, t.Raw);
+                run.MaxRaw = Math.Max(run.MaxRaw, t.Raw);
+            }
+            if (t.Current > run.PeakCurrentMa) run.PeakCurrentMa = t.Current;
+            if (t.State == "MOVE" || t.State == "SETTLE")
+            {
+                run.SumCurrentMa += t.Current;
+                run.CurrentSamples++;
+                run.SawMotionOnTelemetry = true;
+            }
+
+            int errUm = (t.PositionValid && run.CommandedTargetUm >= 0) ? (run.CommandedTargetUm - t.Position) : 0;
+            AppendMotionSample(run, elapsed, "TELEM", t.State, t.Position,
+                t.Target >= 0 ? t.Target : run.CommandedTargetUm, errUm, t.Raw, t.Current,
+                run.Corrections.Count, "", 0, 0, 0,
+                t.Fault != "NONE" ? ("故障=" + t.Fault) : t.Status);
+
+            // Fallback state-transition reconstruction when M,* firmware trace is disabled or on older firmware
+            if (!run.SawFirmwareTrace)
+            {
+                if (run.LastTelemetryState == "MOVE" && t.State == "SETTLE" && t.PositionValid)
+                {
+                    if (!run.HasFirstSettle)
+                    {
+                        run.HasFirstSettle = true;
+                        run.FirstSettleElapsedMs = elapsed;
+                        run.FirstSettlePosUm = t.Position;
+                        run.FirstSettleErrUm = errUm;
+                        run.FirstSettleRaw = t.Raw;
+                        run.FirstStopWithinTolerance = Math.Abs(errUm) <= run.ToleranceUm;
+                    }
+                    else if (run.Corrections.Count > 0)
+                    {
+                        MotionCorrectionStep step = run.Corrections[run.Corrections.Count - 1];
+                        step.HasSettled = true;
+                        step.SettledElapsedMs = elapsed;
+                        step.SettledPosUm = t.Position;
+                        step.SettledErrUm = errUm;
+                        step.SettledRaw = t.Raw;
+                    }
+                }
+                else if (run.LastTelemetryState == "SETTLE" && t.State == "MOVE" && t.PositionValid)
+                {
+                    int dir = Math.Sign(errUm);
+                    if (run.Corrections.Count > 0 && run.Corrections[run.Corrections.Count - 1].DirectionSign != 0 &&
+                        dir != 0 && run.Corrections[run.Corrections.Count - 1].DirectionSign != dir)
+                        run.DirectionReversals++;
+                    run.Corrections.Add(new MotionCorrectionStep
+                    {
+                        Attempt = run.Corrections.Count + 1,
+                        StartElapsedMs = elapsed,
+                        Mode = "T",
+                        DirectionSign = dir,
+                        DutyPercent = t.NearTargetDuty,
+                        PulseMs = 0,
+                        TriggerPosUm = t.Position,
+                        TriggerErrUm = errUm
+                    });
+                }
+
+                if (t.Fault != "NONE")
+                {
+                    run.FinalPosUm = t.Position; run.FinalRaw = t.Raw; run.FinalErrUm = errUm;
+                    FinalizeActiveMotionRun(t.Fault, -1);
+                    return;
+                }
+                if (t.State == "IDLE" && t.Status == "TARGET_REACHED" && (run.SawMotionOnTelemetry || !moveAckPending))
+                {
+                    run.FinalPosUm = t.Position; run.FinalRaw = t.Raw; run.FinalErrUm = errUm;
+                    FinalizeActiveMotionRun("REACHED", -1);
+                    return;
+                }
+                if (run.SawMotionOnTelemetry && t.State == "IDLE" && t.Target < 0 && t.Status != "TARGET_REACHED")
+                {
+                    run.FinalPosUm = t.Position; run.FinalRaw = t.Raw; run.FinalErrUm = errUm;
+                    FinalizeActiveMotionRun(t.Status == "SENSOR_INVALID" || t.Status == "ADC_ERROR" ? "SENSOR_LOST" : "STOPPED", -1);
+                    return;
+                }
+            }
+            else if (t.Fault != "NONE")
+            {
+                run.FinalPosUm = t.Position; run.FinalRaw = t.Raw; run.FinalErrUm = errUm;
+                FinalizeActiveMotionRun(t.Fault, -1);
+                return;
+            }
+            run.LastTelemetryState = t.State;
+        }
+
+        private static string FmtMm3(int um)
+        {
+            return um < 0 ? "—" : (um / 1000m).ToString("0.000", CultureInfo.InvariantCulture);
+        }
+        private static string FmtSignedMm3(int um)
+        {
+            return (um / 1000m).ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture);
+        }
+        private static string OutcomeLabel(string code)
+        {
+            switch (code)
+            {
+                case "REACHED": return "到位停稳 (TARGET_REACHED)";
+                case "STOPPED": return "人工急停 (STOPPED)";
+                case "OVERCURRENT": return "过流保护停机 (OVERCURRENT)";
+                case "STALL": return "堵转保护停机 (STALL)";
+                case "MOVE_TIMEOUT": return "运动超时停机 (MOVE_TIMEOUT)";
+                case "POSITION_UNSTABLE": return "反复纠偏未稳停机 (POSITION_UNSTABLE)";
+                case "SENSOR_LOST": return "位置传感器反馈丢失 (SENSOR_LOST)";
+                case "SUPERSEDED": return "被新目标指令接替 (SUPERSEDED)";
+                case "DISCONNECTED": return "连接断开中止 (DISCONNECTED)";
+                case "RUNNING": return "正在运行中 (RUNNING)";
+                default: return code ?? "未知";
+            }
+        }
+        private static string CsvCell(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return "";
+            if (value.IndexOfAny(new[] { ',', '"', '\r', '\n' }) >= 0)
+                return "\"" + value.Replace("\"", "\"\"") + "\"";
+            return value;
+        }
+
+        internal void ExportMotionLog()
+        {
+            ExportMotionLogToDirectory(CustomMotionLogExportDir);
+        }
+
+        internal string ExportMotionLogToDirectory(string directory)
+        {
+            if (motionRuns.Count == 0)
+            {
+                Feedback("尚无推杆目标运动记录；请先执行至少一次“移动到目标位置”后再导出。", false);
+                Notify("尚无目标运动记录可导出", false);
+                return null;
+            }
+            try
+            {
+                string dir = String.IsNullOrEmpty(directory)
+                    ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs")
+                    : directory;
+                Directory.CreateDirectory(dir);
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                string stem = "StrokeLink_MotionLog_" + stamp;
+                string mdPath = Path.Combine(dir, stem + ".md");
+                string csvPath = Path.Combine(dir, stem + ".csv");
+                int suffix = 1;
+                while (File.Exists(mdPath) || File.Exists(csvPath))
+                {
+                    string nextStem = stem + "_" + suffix++;
+                    mdPath = Path.Combine(dir, nextStem + ".md");
+                    csvPath = Path.Combine(dir, nextStem + ".csv");
+                }
+
+                UTF8Encoding utf8Bom = new UTF8Encoding(true);
+                File.WriteAllText(mdPath, BuildMotionLogMarkdown(Path.GetFileName(csvPath)), utf8Bom);
+                File.WriteAllText(csvPath, BuildMotionLogCsv(), utf8Bom);
+                LastExportedMotionLogMdPath = mdPath;
+                LastExportedMotionLogCsvPath = csvPath;
+
+                string msg = "已导出 " + motionRuns.Count + " 次推杆运行日志：logs\\" + Path.GetFileName(mdPath) + "（含配套 CSV 轨迹表）";
+                Feedback(msg, false);
+                Notify("已导出运行日志：" + Path.GetFileName(mdPath), false);
+                return mdPath;
+            }
+            catch (Exception ex)
+            {
+                Feedback("导出运动日志失败：" + ex.Message, true);
+                Notify("导出失败：" + ex.Message, true);
+                return null;
+            }
+        }
+
+        private string BuildMotionLogMarkdown(string companionCsvName)
+        {
+            StringBuilder sb = new StringBuilder(8192);
+            int completed = 0, firstHit = 0, totalCorr = 0, maxAbsFinalErr = 0;
+            for (int i = 0; i < motionRuns.Count; i++)
+            {
+                MotionRunRecord r = motionRuns[i];
+                if (r.Completed && r.Outcome == "REACHED")
+                {
+                    completed++;
+                    if (r.FirstStopWithinTolerance && r.Corrections.Count == 0) firstHit++;
+                    totalCorr += r.Corrections.Count;
+                    int absErr = Math.Abs(r.FinalErrUm);
+                    if (absErr > maxAbsFinalErr) maxAbsFinalErr = absErr;
+                }
+            }
+
+            sb.AppendLine("# StrokeLink 推杆行程闭环控制运行诊断日志");
+            sb.AppendLine();
+            sb.AppendLine("- **导出时间**：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            sb.AppendLine("- **上位机版本**：StrokeLink " + AppInfo.Version + "（Protocol Rev 8 · 1 µm 精度）");
+            sb.AppendLine("- **配套轨迹数据表**：`" + companionCsvName + "`（可直接用 Excel / Python / VOFA+ 打开绘制位移-误差-电流曲线）");
+            sb.AppendLine("- **累计记录行程数**：" + motionRuns.Count + " 次（成功到位 " + completed + " 次，一次制动即入容差 " + firstHit +
+                " 次，平均纠偏 " + (completed > 0 ? ((double)totalCorr / completed).ToString("0.00", CultureInfo.InvariantCulture) : "0.00") +
+                " 次，到位最大剩余偏差 " + FmtMm3(maxAbsFinalErr) + " mm）");
+            sb.AppendLine();
+
+            for (int i = 0; i < motionRuns.Count; i++)
+            {
+                MotionRunRecord r = motionRuns[i];
+                int travelUm = (r.StartPosUm >= 0 && r.CommandedTargetUm >= 0) ? (r.CommandedTargetUm - r.StartPosUm) : 0;
+                int avgCurrent = r.CurrentSamples > 0 ? (int)(r.SumCurrentMa / r.CurrentSamples) : 0;
+                sb.AppendLine("## 运行 #" + r.RunId + " — 目标 " + FmtMm3(r.CommandedTargetUm) + " mm（" + OutcomeLabel(r.Outcome) + "）");
+                sb.AppendLine();
+                sb.AppendLine("- **启动时刻 / 数据源**：" + r.StartLocalTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) +
+                    " · " + r.PortLabel + (r.SawFirmwareTrace ? "（含固件 10 ms 级 `M,*` 实时伺服埋点）" : "（100 ms `T` 遥测重建）"));
+                sb.AppendLine("- **控制参数快照**：总行程 `" + FmtMm3(r.SpanUm) + " mm` | 运行 PWM `" + r.SpeedPercent +
+                    "%` | 接近减速区 `" + FmtMm3(r.NearTargetUm) + " mm @ " + r.NearTargetDuty + "%` | 到位容差 `" +
+                    FmtMm3(r.ToleranceUm) + " mm (" + r.ToleranceUm + " µm)` | 限流 `" + r.CurrentLimitMa + " mA` | 标定点数 `" + r.CalPointCount + "`");
+                sb.AppendLine("- **1. 启动状态**：起始位置 `" + FmtMm3(r.StartPosUm) + " mm`（ADC `" + (r.StartRaw >= 0 ? r.StartRaw.ToString(CultureInfo.InvariantCulture) : "—") +
+                    "`）→ 目标位置 `" + FmtMm3(r.CommandedTargetUm) + " mm`（计划位移 `" + FmtSignedMm3(travelUm) + " mm`，方向：**" +
+                    (travelUm >= 0 ? "伸出" : "缩回") + "**）");
+
+                if (r.SawNear)
+                {
+                    sb.AppendLine("- **2. 靠近减速**：`+" + r.NearElapsedMs + " ms` 进入接近区，位置 `" + FmtMm3(r.NearPosUm) +
+                        " mm`，剩余误差 `" + FmtSignedMm3(r.NearErrUm) + " mm`，比例减速起始 PWM `" + r.NearDuty + "%`，接近速度 `" +
+                        (r.NearVelUmPerSec / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " mm/s`");
+                }
+                else
+                {
+                    sb.AppendLine("- **2. 靠近减速**：起始点已在接近减速区内（直接按比例斜坡/微步驱动）");
+                }
+
+                if (r.SawFirstBrake)
+                {
+                    sb.AppendLine("- **3. 首次制动点**：`+" + r.FirstBrakeElapsedMs + " ms` 切断驱动并投入 H 桥短接制动，触发位置 `" +
+                        FmtMm3(r.FirstBrakePosUm) + " mm`，瞬时误差 `" + FmtSignedMm3(r.FirstBrakeErrUm) + " mm`，PD 速度制动提前量 `" +
+                        FmtMm3(r.FirstBrakeLeadUm) + " mm`");
+                }
+
+                if (r.HasFirstSettle)
+                {
+                    sb.AppendLine("- **4. 首次停稳结果**：`+" + r.FirstSettleElapsedMs + " ms` 停稳于 **`" + FmtMm3(r.FirstSettlePosUm) +
+                        " mm`**（ADC `" + r.FirstSettleRaw + "`），初停误差 **`" + FmtSignedMm3(r.FirstSettleErrUm) + " mm`（`" +
+                        r.FirstSettleErrUm + " µm`）** → " +
+                        (r.FirstStopWithinTolerance ? "**一次停准（已在设定容差内）**" : "**首次未停准（超出容差，进入微脉冲纠偏）**"));
+                }
+
+                if (r.Corrections.Count > 0)
+                {
+                    sb.AppendLine("- **5. 纠偏全过程明细**（共 **" + r.Corrections.Count + "** 次纠偏，正反向换向 **" + r.DirectionReversals + "** 次）：");
+                    sb.AppendLine();
+                    sb.AppendLine("| 纠偏序号 | 触发时刻 | 模式 | 方向 | PWM | 脉宽 | 纠偏前位置 | 纠偏前误差 | 纠偏停稳位置 | 纠偏后剩余误差 | 单步实际位移 |");
+                    sb.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+                    for (int c = 0; c < r.Corrections.Count; c++)
+                    {
+                        MotionCorrectionStep s = r.Corrections[c];
+                        string modeName = s.Mode == "P" ? "微脉冲" : s.Mode == "C" ? "连续比例" : "遥测推断";
+                        string settledPos = s.HasSettled ? (FmtMm3(s.SettledPosUm) + " mm") : "—";
+                        string settledErr = s.HasSettled ? (FmtSignedMm3(s.SettledErrUm) + " mm") : "—";
+                        string stepMove = s.HasSettled ? (FmtSignedMm3(s.SettledPosUm - s.TriggerPosUm) + " mm") : "—";
+                        sb.AppendLine(String.Format(CultureInfo.InvariantCulture,
+                            "| #{0} | +{1} ms | {2} | {3} | {4}% | {5} | {6} mm | {7} mm | {8} | {9} | {10} |",
+                            s.Attempt, s.StartElapsedMs, modeName, s.DirectionSign >= 0 ? "伸出(+)" : "缩回(-)",
+                            s.DutyPercent, s.PulseMs > 0 ? (s.PulseMs + " ms") : "连续",
+                            FmtMm3(s.TriggerPosUm), FmtSignedMm3(s.TriggerErrUm), settledPos, settledErr, stepMove));
+                    }
+                    sb.AppendLine();
+                }
+                else
+                {
+                    sb.AppendLine("- **5. 纠偏全过程明细**：0 次纠偏（一次制动直接停稳到位）");
+                }
+
+                sb.AppendLine("- **6. 最终结果与电控指标**：最终位置 **`" + FmtMm3(r.FinalPosUm) + " mm`** | 最终误差 **`" +
+                    FmtSignedMm3(r.FinalErrUm) + " mm`（`" + r.FinalErrUm + " µm`）** | 总耗时 `" + r.TotalDurationMs +
+                    " ms` | 峰值/平均电流 `" + r.PeakCurrentMa + " / " + avgCurrent + " mA` | ADC 变化区间 `" +
+                    (r.MaxRaw >= 0 ? (r.MinRaw + " .. " + r.MaxRaw) : "—") + "`");
+
+                // Automated engineering tuning hint based on measured run physics
+                sb.AppendLine("- **算法调参诊断建议**：" + BuildRunDiagnosticAdvice(r, travelUm));
+                sb.AppendLine();
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildRunDiagnosticAdvice(MotionRunRecord r, int travelUm)
+        {
+            List<string> notes = new List<string>();
+            int singleCodeUm = Math.Max(10, r.SpanUm / 2000);
+            if (r.ToleranceUm < singleCodeUm / 2)
+                notes.Add("当前到位容差 (" + FmtMm3(r.ToleranceUm) + " mm) 小于机械单步微脉冲分辨率，建议实机将到位容差设为 0.015–0.030 mm 以兼顾精度与停稳速度。");
+            if (r.HasFirstSettle && travelUm != 0 && Math.Sign(r.FirstSettleErrUm) != 0 &&
+                Math.Sign(r.FirstSettleErrUm) != Math.Sign(travelUm) && Math.Abs(r.FirstSettleErrUm) > Math.Max(80, r.ToleranceUm))
+            {
+                notes.Add("首次停稳沿原运动方向过冲了 " + FmtMm3(Math.Abs(r.FirstSettleErrUm)) +
+                    " mm，说明机构高速惯性较大；可适当增大【接近距离】（如 +1.0 mm）或降低【接近 PWM】（如 -10%）。");
+            }
+            if (r.DirectionReversals >= 2)
+                notes.Add("纠偏阶段出现 " + r.DirectionReversals + " 次正反向换向，建议降低【接近 PWM】或检查丝母/齿轮机械回差。");
+            bool sawStiction = false;
+            for (int i = 0; i < r.Corrections.Count; i++)
+            {
+                if (r.Corrections[i].HasSettled && Math.Abs(r.Corrections[i].SettledPosUm - r.Corrections[i].TriggerPosUm) < 8)
+                { sawStiction = true; break; }
+            }
+            if (sawStiction)
+                notes.Add("检测到部分微脉冲位移 < 0.008 mm（静摩擦死区或换向空程吃掉脉冲），固件自适应增益已自动抬升后续脉宽破除静摩擦。");
+            if (r.Outcome == "REACHED" && notes.Count == 0)
+                notes.Add("本次减速、短接制动与停稳收敛理想，无往复振荡，参数匹配良好。");
+            else if (r.Outcome != "REACHED" && notes.Count == 0)
+                notes.Add("本次未以正常到位结束（状态：" + OutcomeLabel(r.Outcome) + "），请结合上方轨迹与电流峰值排查负载或线束接触。");
+            return String.Join(" ", notes.ToArray());
+        }
+
+        private string BuildMotionLogCsv()
+        {
+            StringBuilder sb = new StringBuilder(16384);
+            sb.AppendLine("RunId,StartTime,ElapsedMs,EventType,State,StartMm,TargetMm,PositionMm,PositionUm,ErrorMm,ErrorUm,ToleranceMm,RawAdc,CurrentMa,CorrAttempt,CorrMode,CorrDir,DutyPct,PulseMs,Outcome,Detail");
+            for (int i = 0; i < motionRuns.Count; i++)
+            {
+                MotionRunRecord r = motionRuns[i];
+                string startStr = r.StartLocalTime.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+                string startMm = r.StartPosUm >= 0 ? FmtMm3(r.StartPosUm) : "";
+                string targetMm = r.CommandedTargetUm >= 0 ? FmtMm3(r.CommandedTargetUm) : "";
+                string tolMm = FmtMm3(r.ToleranceUm);
+                for (int j = 0; j < r.Timeline.Count; j++)
+                {
+                    MotionSampleEntry e = r.Timeline[j];
+                    sb.Append(r.RunId.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(CsvCell(startStr)).Append(',');
+                    sb.Append(e.ElapsedMs.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(CsvCell(e.Kind)).Append(',');
+                    sb.Append(CsvCell(e.State)).Append(',');
+                    sb.Append(startMm).Append(',');
+                    sb.Append(targetMm).Append(',');
+                    sb.Append(e.PosUm >= 0 ? FmtMm3(e.PosUm) : "").Append(',');
+                    sb.Append(e.PosUm.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(e.PosUm >= 0 && e.TargetUm >= 0 ? FmtSignedMm3(e.ErrUm) : "").Append(',');
+                    sb.Append(e.ErrUm.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(tolMm).Append(',');
+                    sb.Append(e.Raw.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(e.CurrentMa.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(e.CorrAttempt.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(CsvCell(e.CorrMode)).Append(',');
+                    sb.Append(e.CorrDir.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(e.DutyPct.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(e.PulseMs.ToString(CultureInfo.InvariantCulture)).Append(',');
+                    sb.Append(CsvCell(r.Outcome)).Append(',');
+                    sb.AppendLine(CsvCell(e.Detail));
+                }
+            }
+            return sb.ToString();
+        }
 
         internal bool DemoMode { get { return demo; } }
         internal int PointCount { get { return points.Count; } }

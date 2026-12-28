@@ -31,7 +31,31 @@ void MX_TIM3_Init(void)
 {
 
   /* USER CODE BEGIN TIM3_Init 0 */
-
+#ifndef SERIAL_DIAGNOSTIC
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  htim3.Instance = TIM3;
+  __HAL_RCC_TIM3_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  TIM3->CR1 = 0U;
+  TIM3->CR2 = 0U;
+  TIM3->SMCR = 0U;
+  TIM3->PSC = 0U;
+  TIM3->ARR = 2399U;
+  TIM3->CCR1 = 0U;
+  TIM3->CCR2 = 0U;
+  TIM3->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1PE |
+                TIM_CCMR1_OC2M_2 | TIM_CCMR1_OC2M_1 | TIM_CCMR1_OC2PE;
+  TIM3->CCER = 0U;
+  TIM3->EGR = TIM_EGR_UG;
+  TIM3->SR = 0U;
+  GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.Alternate = GPIO_AF1_TIM3;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  return;
+#endif
   /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};

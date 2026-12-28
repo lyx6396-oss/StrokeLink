@@ -166,6 +166,10 @@ void USART1_IRQHandler(void)
     USART1->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
     Control_UartRxErrorFromIsr();
   }
+  if (((USART1->CR1 & USART_CR1_TXEIE) != 0U) && ((status & USART_ISR_TXE) != 0U))
+  {
+    Control_UartTxFromIsr();
+  }
 #endif
   /* USER CODE BEGIN USART1_IRQn 1 */
 

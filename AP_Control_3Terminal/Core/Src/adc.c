@@ -31,7 +31,26 @@ void MX_ADC_Init(void)
 {
 
   /* USER CODE BEGIN ADC_Init 0 */
-
+#ifndef SERIAL_DIAGNOSTIC
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  hadc.Instance = ADC1;
+  __HAL_RCC_ADC1_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  if ((ADC1->CR & ADC_CR_ADEN) != 0U)
+  {
+    ADC1->CR |= ADC_CR_ADDIS;
+    while ((ADC1->CR & ADC_CR_ADEN) != 0U) {}
+  }
+  ADC1->CFGR2 = 0U;
+  ADC1->CFGR1 = 0U;
+  ADC1->SMPR = ADC_SMPR_SMP;
+  ADC1->CHSELR = ADC_CHSELR_CHSEL0 | ADC_CHSELR_CHSEL1;
+  return;
+#endif
   /* USER CODE END ADC_Init 0 */
 
   ADC_ChannelConfTypeDef sConfig = {0};
