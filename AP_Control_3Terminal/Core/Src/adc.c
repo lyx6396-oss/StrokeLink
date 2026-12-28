@@ -43,7 +43,11 @@ void MX_ADC_Init(void)
   if ((ADC1->CR & ADC_CR_ADEN) != 0U)
   {
     ADC1->CR |= ADC_CR_ADDIS;
-    while ((ADC1->CR & ADC_CR_ADEN) != 0U) {}
+    uint32_t timeout = 100000U;
+    while ((ADC1->CR & ADC_CR_ADEN) != 0U)
+    {
+      if (--timeout == 0U) { Error_Handler(); }
+    }
   }
   ADC1->CFGR2 = 0U;
   ADC1->CFGR1 = 0U;

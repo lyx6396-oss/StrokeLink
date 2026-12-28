@@ -610,10 +610,17 @@ namespace StrokeController
         private void PaintMonitor(Graphics g, RectangleF body)
         {
             float x = body.X, y = body.Y, W = body.Width;
-            Dp.Text(g, "串口原始帧", UiFonts.Strong, theme.Text, x, y, Math.Max(80f, W - 278f), 30f, Dp.LeftMid);
-            RectangleF exportR = new RectangleF(x + W - 272f, y + 1f, 110f, 28f);
-            RectangleF clearR = new RectangleF(x + W - 156f, y + 1f, 62f, 28f);
-            RectangleF pauseR = new RectangleF(x + W - 88f, y + 1f, 88f, 28f);
+            bool narrowDrawer = W < 368f;
+            float exportW = narrowDrawer ? 92f : 110f;
+            float pauseW = narrowDrawer ? 72f : 88f;
+            float clearW = narrowDrawer ? 52f : 62f;
+            float gap = 6f;
+            RectangleF pauseR = new RectangleF(x + W - pauseW, y + 1f, pauseW, 28f);
+            RectangleF clearR = new RectangleF(pauseR.X - gap - clearW, y + 1f, clearW, 28f);
+            RectangleF exportR = new RectangleF(clearR.X - gap - exportW, y + 1f, exportW, 28f);
+            float titleW = exportR.X - x - gap;
+            if (titleW >= 48f)
+                Dp.Text(g, narrowDrawer ? "原始帧" : "串口原始帧", UiFonts.Strong, theme.Text, x, y, titleW, 30f, Dp.LeftMidEllipsis);
             string exportLabel = MotionRunCount > 0 ? ("导出日志 (" + MotionRunCount + ")") : "导出运动日志";
             BtnTone exportTone = MotionRunCount > 0 ? BtnTone.SoftPrimary : BtnTone.Neutral;
             DrawButton(g, "exportMotionLog", exportR, exportLabel, null, exportTone, true, ExportMotionLog, 999f, UiFonts.Small, false, null, false, null, theme.Panel);

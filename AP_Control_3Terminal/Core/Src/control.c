@@ -23,6 +23,10 @@
 #define STATIC_HYST_IDLE_Q8  90U
 #define STATIC_HYST_SETTLE_Q8 44U
 #define BRAKE_HOLD_MS        60U
+/* Set to 0 for coast-stop drivers (e.g. L9110S); keep 1 for IN1=1/IN2=1 active brake (e.g. DRV8833/RZ7889). */
+#ifndef MOTOR_BRAKE_HIGH_HIGH
+#define MOTOR_BRAKE_HIGH_HIGH 1
+#endif
 #define MICRO_SETTLE_MS      160U
 #define MIN_CREEP_DUTY       26U
 #define PWM_PERIOD_COUNTS    2400U
@@ -712,9 +716,15 @@ CONTROL_NOINLINE static void EngageShortBrake(uint32_t now)
   g_pulseActive = 0U;
   if (g_pwmStarted && g_driveOutputActive)
   {
+#if MOTOR_BRAKE_HIGH_HIGH
     /* Active H-bridge armature short-brake (IN1=1, IN2=1) damps rotor inertia quickly. */
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_PERIOD_COUNTS);
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, PWM_PERIOD_COUNTS);
+#else
+    /* Coast-stop fallback (IN1=0, IN2=0) for drivers where 1/1 is not active brake. */
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0U);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0U);
+#endif
     g_driveOutputActive = 0U;
     g_brakingActive = 1U;
     g_brakeUntilTick = now + BRAKE_HOLD_MS;
@@ -964,7 +974,7 @@ static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burstRawOut,
     *posQ8Out = posQ8;
     *burstRawOut = burstRaw;
     *currentOut = (uint16_t)((curSum + (ADC_BURST_COUNT / 2U)) / ADC_BURST_COUNT);
-    *plausibleOut = (uint8_t)(invalidCount <= 4U && IsRawPositionPlausible(burstRaw));
+    *plausibleOut = (uint8_t)(invalidCount <= 2U && IsRawPositionPlausible(burstRaw));
   }
   return 1U;
 }
@@ -1100,13 +1110,13 @@ static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t burstPlausible, uin
     /* Slew-rate glitch gate during closed-loop MOVE / SETTLE: reject sudden wiper jumps. */
     if (g_mode == MODE_MOVE || g_mode == MODE_SETTLE)
     {
-      uint32_t maxStepQ8 = 80UL << 8;
+      uint32_t maxStepQ8 = 32UL << 8;
       if (g_parameters.calibrationMask == 3U)
       {
         int32_t r0 = PointRaw(g_parameters.points[0]);
         int32_t r1 = PointRaw(g_parameters.points[g_parameters.pointCount - 1U]);
         uint32_t spanRaw = (uint32_t)(r1 > r0 ? (r1 - r0) : (r0 - r1));
-        uint32_t dynStep = spanRaw * 16U; /* 1/16 of full stroke per 10 ms */
+        uint32_t dynStep = spanRaw * 4U; /* 1/64 of full stroke per 10 ms */
         if (dynStep > maxStepQ8) { maxStepQ8 = dynStep; }
       }
       diff = (int32_t)medianQ8 - (int32_t)g_iirRawQ8;

@@ -765,6 +765,7 @@ namespace StrokeController
             if (!WriteCommand(pending.Text, true))
             {
                 CancelCommands();
+                Feedback(errorMessage + "（自动恢复控制板内存标定指令发送失败，请重新连接后核对。）", true);
                 return false;
             }
             UpdateControls();
@@ -2733,7 +2734,8 @@ namespace StrokeController
                 LastExportedMotionLogMdPath = mdPath;
                 LastExportedMotionLogCsvPath = csvPath;
 
-                string msg = "已导出 " + motionRuns.Count + " 次推杆运行日志：logs\\" + Path.GetFileName(mdPath) + "（含配套 CSV 轨迹表）";
+                string dirLabel = String.IsNullOrEmpty(directory) ? "logs" : dir;
+                string msg = "已导出 " + motionRuns.Count + " 次推杆运行日志：" + Path.Combine(dirLabel, Path.GetFileName(mdPath)) + "（含配套 CSV 轨迹表）";
                 Feedback(msg, false);
                 Notify("已导出运行日志：" + Path.GetFileName(mdPath), false);
                 return mdPath;
