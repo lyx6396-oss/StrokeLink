@@ -1,0 +1,37 @@
+name: Create StrokeLink 1.0.5 release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-105.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify StrokeLink 1.0.5 executable
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          curl -fsSL -o bin/StrokeLink-1.0.5.exe 'https://aka.doubaocdn.com/s/MbMdbuNHbJ'
+          echo 'AC588FE9829CE94695B14D7BCFFA6A05B6B94F8DE2CABCD324ABC61812288ECE  bin/StrokeLink-1.0.5.exe' | sha256sum -c -
+          ls -l bin/StrokeLink-1.0.5.exe
+      - name: Publish release 1.0.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view 1.0.5 >/dev/null 2>&1; then
+            gh release upload 1.0.5 bin/StrokeLink-1.0.5.exe --clobber
+          else
+            gh release create 1.0.5 bin/StrokeLink-1.0.5.exe \
+              --target ddfd9fd3dce57a065da1ce712e2a6532d1b9ade5 \
+              --title 'StrokeLink 1.0.5' \
+              --notes-file docs/RELEASE_NOTES_1.0.5.md
+          fi
+          gh release view 1.0.5 --json tagName,name,url,assets
