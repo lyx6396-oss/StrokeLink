@@ -78,8 +78,22 @@ namespace StrokeController
         public static Font Position { get { return Get("Segoe UI", 37f, FontStyle.Bold); } }
         public static Font PositionUnit { get { return Get("Segoe UI", 14f, FontStyle.Regular); } }
         public static Font MeasureValue { get { return Get("Consolas", 18f, FontStyle.Bold); } }
-        public static Font StatValue { get { return Get("Consolas", 9.5f, FontStyle.Bold); } }
+        public static Font StatLabel { get { return Get("Microsoft YaHei UI", 9.5f); } }
+        public static Font StatValue { get { return Get("Consolas", 17f, FontStyle.Bold); } }
+        public static Font StatUnit { get { return Get("Microsoft YaHei UI", 9.5f); } }
+        public static Font SettingsGroup { get { return Get("Microsoft YaHei UI", 10.5f, FontStyle.Bold); } }
+        public static Font ParamValue { get { return Get("Consolas", 15f, FontStyle.Bold); } }
+        public static Font ParamUnit { get { return Get("Microsoft YaHei UI", 9.5f); } }
+        public static Font ParamState { get { return Get("Microsoft YaHei UI", 11f, FontStyle.Bold); } }
         public static Font GaugeLabel { get { return Get("Consolas", 9f); } }
+        public static Font ModalTitle { get { return Get("Microsoft YaHei UI", 15f, FontStyle.Bold); } }
+        public static Font ModalPill { get { return Get("Microsoft YaHei UI", 11f, FontStyle.Bold); } }
+        public static Font ModalLabel { get { return Get("Microsoft YaHei UI", 9.5f); } }
+        public static Font ModalHint { get { return Get("Microsoft YaHei UI", 9.5f); } }
+        public static Font ModalOldValue { get { return Get("Consolas", 19f); } }
+        public static Font ModalNewValue { get { return Get("Consolas", 21f, FontStyle.Bold); } }
+        public static Font ModalDelta { get { return Get("Consolas", 9.5f, FontStyle.Bold); } }
+        public static Font ModalButton { get { return Get("Microsoft YaHei UI", 10f, FontStyle.Bold); } }
     }
 
     internal static class Dp
@@ -213,10 +227,6 @@ namespace StrokeController
                         Path(g, p, 6, 7, 7, 20, 17, 20, 18, 7);
                         Path(g, p, 10, 10.5f, 10, 17); Path(g, p, 14, 10.5f, 14, 17);
                         break;
-                    case "undo":
-                        Path(g, p, 4.5f, 4f, 4.5f, 9.5f, 10f, 9.5f);
-                        g.DrawArc(p, 5f, 5.5f, 14f, 14f, 110f, 280f);
-                        break;
                     case "shield":
                         Path(g, p, 12, 3, 19, 6, 19, 13, 17, 17, 12, 21, 7, 17, 5, 13, 5, 6, 12, 3);
                         Path(g, p, 9, 12, 11, 14, 15, 10); break;
@@ -273,6 +283,40 @@ namespace StrokeController
                 path.AddArc(cx2 - r, cy2 - r, r * 2f, r * 2f, innerStart, innerSweep);
                 path.CloseFigure();
                 g.DrawPath(pen, path);
+            }
+        }
+
+        internal static void DrawUndoIcon(Graphics g, Color color, float cx, float cy, float size, float strokeWidth)
+        {
+            // 基于 24x24 标准网格归一化缩放
+            float u = size / 24f;
+            float ox = cx - 12f * u;
+            float oy = cy - 12f * u;
+
+            using (var pen = new Pen(color, strokeWidth)
+            {
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap   = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+            })
+            {
+                // 1. U 型主干：上方水平线 (4,9)->(14.5,9) + 右侧 180 度半圆弧 + 下方水平尾线 (14.5,20)->(9.5,20)
+                using (var bodyPath = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    bodyPath.AddLine(ox + 4.5f * u, oy + 9f * u, ox + 14.5f * u, oy + 9f * u);
+                    bodyPath.AddArc(ox + 9f * u, oy + 9f * u, 11f * u, 11f * u, -90f, 180f);
+                    bodyPath.AddLine(ox + 14.5f * u, oy + 20f * u, ox + 9.5f * u, oy + 20f * u);
+                    g.DrawPath(pen, bodyPath);
+                }
+
+                // 2. 左侧水平箭头双翼：(8.5, 5) -> (4, 9) -> (8.5, 13)
+                PointF[] arrowHead = new PointF[]
+                {
+                    new PointF(ox + 8.5f * u, oy + 4.8f * u),
+                    new PointF(ox + 4.0f * u, oy + 9.0f * u),
+                    new PointF(ox + 8.5f * u, oy + 13.2f * u)
+                };
+                g.DrawLines(pen, arrowHead);
             }
         }
     }

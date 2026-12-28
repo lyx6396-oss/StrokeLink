@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using StrokeController;
 
@@ -77,7 +78,18 @@ internal static class CanvasTests
     }
     private static void Section(string name) { Console.WriteLine("-- " + name); }
     private static bool Near(float a, float b, float eps = 0.02f) { return Math.Abs(a - b) <= eps; }
+    private static bool CloseColor(Color a, Color b, int tol = 4)
+    {
+        return Math.Abs(a.R - b.R) <= tol && Math.Abs(a.G - b.G) <= tol && Math.Abs(a.B - b.B) <= tol;
+    }
     private static bool Near(decimal a, decimal b) { return Math.Abs(a - b) <= 0.0001m; }
+    private static bool HasLitPixel(Bitmap bmp, int x, int y, int radius, int threshold)
+    {
+        for (int yy = Math.Max(0, y - radius); yy <= Math.Min(bmp.Height - 1, y + radius); yy++)
+            for (int xx = Math.Max(0, x - radius); xx <= Math.Min(bmp.Width - 1, x + radius); xx++)
+                if (bmp.GetPixel(xx, yy).R >= threshold) return true;
+        return false;
+    }
 
     // ---------------- Telemetry & protocol helpers ----------------
     private static string Frame(int raw, int pos, int target, string state, string status, string fault, int current, int mask, int span, int speed, int tol, int limit, int invert, int count, int dirty, int cap, int nearUm, int nearDuty, int startup, int overConfirm)
@@ -202,7 +214,11 @@ internal static class CanvasTests
             PrecisionTests();
             CalibrationUpdateTests();
             FeedbackAndIconTests();
+            VisualRegressionTests();
             SerialMonitorTests();
+            CalibrationSyncTests();
+            Version104VisualTests();
+            Version105VisualTests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -564,11 +580,12 @@ internal static class CanvasTests
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Render(f);
-            Check(f.PointCount == 6 && (bool)Get(f, "listReceived") && !f.HasCalibrationChanges && Str(f, "calibrationText") == "6 / 249" && Str(f, "savedValueText") == "已保存",
-                "demo init auto-reads 6 board calibration points and starts clean");
+            Check(f.PointCount == 6 && (bool)Get(f, "listReceived") && !f.HasCalibrationChanges && Str(f, "calibrationText") == "" && Str(f, "savedValueText") == "已保存",
+                "demo init auto-reads 6 board calibration points and starts clean without count text");
             RectangleF body = (RectangleF)Get(f, "calBodyRect"), table = (RectangleF)Get(f, "calTableRect");
-            Check(body.Height > 400f && table.Top >= body.Y + 195f && table.Bottom <= body.Bottom - 62f, "fixed top entry and fixed bottom bar leave the table between them without outer scrolling");
-            Check((int)Get(f, "calVisibleRows") == 6 && Near(table.Height, 195f, 8f), "default table fits 6 rows without scrolling");
+            Check(body.Height > 400f && table.Top >= body.Y + 195f && table.Bottom <= body.Bottom - 44f, "fixed top entry and fixed bottom bar leave the table between them without outer scrolling");
+            Check((int)Get(f, "calVisibleRows") == 6 && Near(table.Height, 217f, 8f) && f.RenderedCalibrationRowCount == 6,
+                "default table fits 6 rows and reclaims the hidden saved-badge height without scrolling");
             bool removed = HasZone(f, "clearCal") && HasZone(f, "saveCal")
                 && !HasZone(f, "calManageHeader") && !HasZone(f, "deletePoint") && !HasZone(f, "undoPoint") && !HasZone(f, "reloadCal")
                 && !HasZone(f, "drawerScrollDrag") && !HasZone(f, "tableScrollDrag");
@@ -663,7 +680,21 @@ internal static class CanvasTests
             Click(f, "calTrash2");
             Check(writes.Count == 0 && f.PointCount == 6 && f.EffectivePointCount == 5 && f.IsCalibrationRowSoftDeleted(f.Points[2]) && f.HasCalibrationChanges && Str(f, "savedValueText") == "● 有未保存更改",
                 "trash soft-deletes row locally at 20.0 mm without sending any board command");
+            Check(Str(f, "feedbackText") == "已标记待删除：点击该行右侧撤回图标可恢复，保存到控制板后生效。" && !Str(f, "feedbackText").Contains("\u21BA"),
+                "soft-delete footer copy is clear and contains no legacy Unicode undo glyph");
             Render(f);
+            RectangleF strikeTable = (RectangleF)Get(f, "calTableRect"), strikeBody = (RectangleF)Get(f, "calTableBodyRect");
+            float strikeUsable = strikeTable.Width - 80f, strikeCol2 = strikeTable.X + strikeUsable * 0.42f, strikeCol3 = strikeTable.X + strikeUsable * 0.72f;
+            int strikeRowY = (int)Math.Round(strikeBody.Y + 2 * 27f + 13.5f) + 8;
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Color gap1 = bmp.GetPixel((int)Math.Round(strikeTable.X + 85f) + 8, strikeRowY);
+                Color gap2 = bmp.GetPixel((int)Math.Round(strikeCol2 + 70f) + 8, strikeRowY);
+                Color gap3 = bmp.GetPixel((int)Math.Round(strikeCol3 + 65f) + 8, strikeRowY);
+                Check(gap1.R < 45 && gap1.G < 45 && gap1.B < 50 && gap2.R < 45 && gap2.G < 45 && gap2.B < 50
+                    && gap3.R < 45 && gap3.G < 45 && gap3.B < 50,
+                    "soft-deleted row strikethrough is segmented per cell and leaves column gaps clear (" + gap1 + "/" + gap2 + "/" + gap3 + ")");
+            }
             RectangleF restoreRect = Zone(f, "calRestore2");
             Check(HasZone(f, "calRestore2") && !HasZone(f, "calTrash2") && !HasZone(f, "calRevert2") && Near(restoreRect.X, trashRect.X) && Near(restoreRect.Y, trashRect.Y),
                 "pending-delete row stays visible with restore icon in the exact same operation hot zone");
@@ -686,7 +717,7 @@ internal static class CanvasTests
             Render(f); writes.Clear(); Click(f, "saveCal");
             DriveCalibrationSave(f, writes, 0, "C,5,0,1390,10000,1910,30000,2760,40000,3090,50000,3355", false);
             Check(writes.Count == 8 && writes[7] == "CAL_LIST" && f.PointCount == 5 && f.EffectivePointCount == 5 && HasPoint(f, 30000, 2760)
-                && !f.HasCalibrationChanges && Str(f, "savedValueText") == "已保存" && Str(f, "calibrationText") == "5 / 249"
+                && !f.HasCalibrationChanges && Str(f, "savedValueText") == "已保存" && Str(f, "calibrationText") == ""
                 && Str(f, "feedbackText").Contains("保存标定到控制板完成"),
                 "successful save removes soft-deleted row, updates baseline and completes CAL_LIST sync");
             Render(f);
@@ -706,7 +737,7 @@ internal static class CanvasTests
             Render(f);
             Check(HasZone(f, "calRestore0") && !HasZone(f, "calTrash0") && HasZone(f, "saveCal") && !HasZone(f, "clearCal"), "all-cleared state shows restore icons and disables 清空标定");
             Click(f, "saveCal");
-            Check(f.PointCount == 0 && f.EffectivePointCount == 0 && !f.HasCalibrationChanges && Str(f, "calibrationText") == "0 / 249" && Str(f, "savedValueText") == "已保存"
+            Check(f.PointCount == 0 && f.EffectivePointCount == 0 && !f.HasCalibrationChanges && Str(f, "calibrationText") == "" && Str(f, "savedValueText") == "已保存"
                 && ((IList)Get(f, "demoBoard")).Count == 0 && (int)Get(f, "demoDirty") == 0,
                 "saving the cleared table empties both working rows and demo board");
             Render(f);
@@ -727,8 +758,9 @@ internal static class CanvasTests
             if (newRow >= 0) Click(f, "calRevert" + newRow);
             Check(f.PointCount == 6 && !f.HasCalibrationChanges, "revert on a new draft row discards it");
             SetText(f, "point", "12.5"); Render(f); Click(f, "addPoint");
-            Render(f); Click(f, "addPoint");
-            Check(f.PointCount == 7 && f.HasConfirmation && f.ConfirmationTitle.Contains("更新标定点"), "a duplicate asks for confirmation");
+            f.FieldById("pointRaw").Text = "2300"; Update(f); Render(f); Click(f, "addPoint");
+            Check(f.PointCount == 7 && f.HasConfirmation && f.ConfirmationIsOverwrite && f.ConfirmationTitle == "覆盖已有标定点？",
+                "a duplicate with a different ADC asks for overwrite confirmation");
             f.CancelCurrentDialog();
             SetText(f, "point", "60.0"); Render(f);
             Check(!(bool)Get(f, "addPointEnabled") && !HasZone(f, "addPoint"), "out-of-range point disables 增加点位");
@@ -809,8 +841,15 @@ internal static class CanvasTests
             Feed(f, IdleFrame());
             Feed(f, "A,OK,READY_3PIN_V8");
             Check((bool)Get(f, "needList"), "serial handshake ACK READY_3PIN_V8 arms automatic board calibration read");
+            DateTime due = (DateTime)Get(f, "calListNextSendAt");
+            Check(due > DateTime.UtcNow.AddMilliseconds(40) && due <= DateTime.UtcNow.AddMilliseconds(140),
+                "first board calibration read is delayed ~100 ms after handshake to avoid DTR/RTS and boot telemetry burst");
             Call(f, "PollSerial", f, EventArgs.Empty);
-            Check(log.Count == 1 && log[0] == "CAL_LIST" && !(bool)Get(f, "needList"), "next poll automatically sends CAL_LIST without any manual button");
+            Check(log.Count == 0 && (bool)Get(f, "needList"), "poll before the 100 ms delay does not send CAL_LIST early");
+            Set(f, "calListNextSendAt", DateTime.UtcNow.AddMilliseconds(-1));
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 1 && log[0] == "CAL_LIST" && !(bool)Get(f, "needList") && (bool)Get(f, "calListAwaitingList"),
+                "delayed first poll automatically sends CAL_LIST and enters 350 ms retry state machine");
         }
     }
 
@@ -898,12 +937,56 @@ internal static class CanvasTests
         using (MainForm f = NewConnected(out writes))
         {
             Feed(f, Frame(1800, 20000, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 6, 3000, 75, 0, 80));
-            SetText(f, "point", "10"); SetText(f, "pointRaw", "1950"); Render(f); Click(f, "addPoint");
-            Check(f.HasConfirmation && f.ConfirmationText.Contains("1910") && f.ConfirmationText.Contains("1950") && HasPoint(f, 10000, 1910), "full table allows update and shows old/new ADC without changing it");
-            f.CancelCurrentDialog();
-            Check(!f.HasCalibrationChanges && HasPoint(f, 10000, 1910), "cancel is side-effect free");
-            Render(f); Click(f, "addPoint"); f.ConfirmCurrentDialog();
-            Check(HasPoint(f, 10000, 1950) && f.PointCount == 6 && f.HasCalibrationChanges && writes.Count == 0, "manual update stays local and preserves capacity");
+            Render(f);
+            Color basePixel;
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false)) basePixel = bmp.GetPixel(28, 308);
+
+            SetText(f, "point", "10"); SetText(f, "pointRaw", "1910"); Render(f); Click(f, "addPoint");
+            Check(!f.HasConfirmation && HasPoint(f, 10000, 1910) && f.PointCount == 6 && !f.HasCalibrationChanges &&
+                Str(f, "feedbackText") == "位置 10.00 mm 标定值未变化（1910 ADC）",
+                "same ADC at an existing position skips overwrite modal and reports unchanged in footer");
+
+            SetText(f, "pointRaw", "1950"); Render(f); Click(f, "addPoint");
+            Check(f.HasConfirmation && f.ConfirmationIsOverwrite && f.ConfirmationTitle == "覆盖已有标定点？" && f.ConfirmationVerb == "确认覆盖"
+                && !f.ConfirmationIsMeasure && f.ConfirmationOldAdc == 1910 && f.ConfirmationNewAdc == 1950 && f.ConfirmationPositionUm == 10000
+                && f.ConfirmationText.Contains("1910") && f.ConfirmationText.Contains("1950") && HasPoint(f, 10000, 1910),
+                "different ADC opens overwrite modal with old/new values and keeps the record until confirmed");
+            Render(f);
+            RectangleF modal = f.OverwriteModalRect;
+            float winW = (float)Get(f, "winW"), winH = (float)Get(f, "winH");
+            Check(Near(modal.Width, 410f) && Near(modal.Height, 204f) && Near(modal.X, (winW - 410f) / 2f) && Near(modal.Y, (winH - 204f) / 2f),
+                "overwrite modal is 410x204 and centered in the window");
+            RectangleF oldCard = f.OverwriteOldCardRect, newCard = f.OverwriteNewCardRect;
+            Check(Near(oldCard.Width, 370f * 0.44f) && Near(newCard.Width, 370f * 0.44f) && Near(oldCard.Height, 78f) && Near(newCard.Height, 78f)
+                && Near(oldCard.X, modal.X + 20f) && Near(newCard.X - oldCard.Right, 370f * 0.12f) && Near(newCard.Right, modal.Right - 20f),
+                "overwrite modal comparison cards use 44/12/44 split at 78px height inside 20px padding");
+            Check(HasZone(f, "calRow0") && HasZone(f, "calRow1") && ((RectangleF)Get(f, "calTableBodyRect")).Height > 0f,
+                "underlying calibration table page stays painted behind the overwrite modal");
+            RectangleF cancelZ = Zone(f, "confirmCancel"), okZ = Zone(f, "confirmOk");
+            Check(HasZone(f, "modalScrim") && Near(cancelZ.Width, 84f) && Near(cancelZ.Height, 36f) && Near(okZ.Width, 108f) && Near(okZ.Height, 36f)
+                && Near(okZ.Right, modal.Right - 20f) && Near(okZ.Bottom, modal.Bottom - 20f) && Near(cancelZ.Y, okZ.Y),
+                "overwrite modal buttons are 84x36 cancel + 108x36 confirm, right aligned in card padding");
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Color c = bmp.GetPixel(28, 308);
+                Check(Math.Abs(c.R - Math.Round(basePixel.R * 110.0 / 255.0)) <= 2 && Math.Abs(c.G - Math.Round(basePixel.G * 110.0 / 255.0)) <= 2
+                    && Math.Abs(c.B - Math.Round(basePixel.B * 110.0 / 255.0)) <= 2,
+                    "dark overwrite scrim blends 145-alpha black across the whole window (" + basePixel + " -> " + c + ")");
+                Color oldFill = bmp.GetPixel((int)Math.Round(oldCard.Right - 14f) + 8, (int)Math.Round(oldCard.Bottom - 12f) + 8);
+                Color newFill = bmp.GetPixel((int)Math.Round(newCard.Right - 14f) + 8, (int)Math.Round(newCard.Bottom - 12f) + 8);
+                Color okFill = bmp.GetPixel((int)Math.Round(okZ.X + okZ.Width / 2f) + 8, (int)Math.Round(okZ.Y + 6f) + 8);
+                Check(oldFill.R == 0x20 && oldFill.G == 0x21 && oldFill.B == 0x24, "dark old-value card uses #202124 fill (" + oldFill + ")");
+                Check(newFill.B >= newFill.R + 15 && newFill.R > 40, "dark new-value card uses blue highlight fill (" + newFill + ")");
+                Check(okFill.R == 0x8A && okFill.G == 0xB4 && okFill.B == 0xF8, "dark confirm button uses #8AB4F8 primary fill (" + okFill + ")");
+            }
+            KeyDown(f, Keys.Escape);
+            Check(!f.HasConfirmation && HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges && writes.Count == 0,
+                "Esc cancels overwrite modal without changing the point or sending STOP");
+            Render(f); Click(f, "addPoint");
+            Check(f.HasConfirmation && f.ConfirmationIsOverwrite, "overwrite modal reopens for Enter confirmation");
+            KeyDown(f, Keys.Enter);
+            Check(!f.HasConfirmation && HasPoint(f, 10000, 1950) && f.PointCount == 6 && f.HasCalibrationChanges && writes.Count == 0,
+                "Enter confirms overwrite into local draft without board traffic");
             f.RevertCalibrationPoint(1);
             SetText(f, "pointRaw", "3900"); Render(f); Click(f, "addPoint"); f.ConfirmCurrentDialog();
             Check(HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges && f.feedbackError, "non-monotone update rolls back cleanly");
@@ -912,7 +995,7 @@ internal static class CanvasTests
             Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
             Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.FieldById("measurePos").Text == "13.74", "measurement estimate uses returned ADC instead of the command tag or live sample");
             SetText(f, "measurePos", "10.00"); f.ConfirmCurrentDialog();
-            Check(f.HasConfirmation && !f.ConfirmationIsMeasure && HasPoint(f, 10000, 1910), "measured duplicate requires a separate consent");
+            Check(f.HasConfirmation && f.ConfirmationIsOverwrite && !f.ConfirmationIsMeasure && HasPoint(f, 10000, 1910), "measured duplicate requires a separate consent");
             f.CancelCurrentDialog(); Check(!f.HasCalibrationChanges, "cancelling the measured update preserves the original");
             Render(f); Click(f, "captureAdc"); Feed(f, "A,OK,CAL_MEASURED,10433,1930,1929,1931");
             SetText(f, "measurePos", "10"); f.ConfirmCurrentDialog(); f.ConfirmCurrentDialog();
@@ -920,6 +1003,44 @@ internal static class CanvasTests
             f.RevertCalibrationPoint(1); f.SoftDeleteCalibrationPoint(1);
             SetText(f, "point", "10"); SetText(f, "pointRaw", "1935"); Render(f); Click(f, "addPoint");
             Check(f.PointCount == 6 && f.EffectivePointCount == 6 && HasPoint(f, 10000, 1935), "re-adding a deleted location reuses its baseline");
+        }
+        using (MainForm f = NewConnected(out writes))
+        {
+            // 测量值与原 ADC 相同：同样免弹窗，只提示未变化。
+            Render(f); Click(f, "captureAdc");
+            int sameAdcEstimate = (int)Call(f, "EstimatePositionUm", 2000);
+            Feed(f, String.Format(CultureInfo.InvariantCulture, "A,OK,CAL_MEASURED,{0},1910,1909,1911", sameAdcEstimate));
+            Check(f.HasConfirmation && f.ConfirmationIsMeasure, "measurement result opens its own confirmation first");
+            SetText(f, "measurePos", "10.00"); f.ConfirmCurrentDialog();
+            Check(!f.HasConfirmation && !f.ConfirmationIsOverwrite && HasPoint(f, 10000, 1910) && !f.HasCalibrationChanges
+                && Str(f, "feedbackText") == "位置 10.00 mm 标定值未变化（1910 ADC）" && writes.Count == 1,
+                "measured sample equal to existing ADC skips overwrite modal and reports unchanged");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            f.SetTheme(true); f.TestConnected = true; List<string> lightWrites = new List<string>();
+            f.TestWrite = delegate(string cmd) { lightWrites.Add(cmd); };
+            Feed(f, IdleFrame()); Feed(f, CalListLine()); Render(f);
+            Color basePixel;
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false)) basePixel = bmp.GetPixel(28, 308);
+            SetText(f, "point", "10"); SetText(f, "pointRaw", "1990"); Render(f); Click(f, "addPoint"); Render(f);
+            RectangleF modal = f.OverwriteModalRect, oldCard = f.OverwriteOldCardRect, newCard = f.OverwriteNewCardRect, okZ = Zone(f, "confirmOk");
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                int a = 90, sr = 32, sg = 33, sb = 36;
+                Color c = bmp.GetPixel(28, 308);
+                Check(Math.Abs(c.R - Math.Round(basePixel.R * (255.0 - a) / 255.0 + sr * a / 255.0)) <= 2
+                    && Math.Abs(c.G - Math.Round(basePixel.G * (255.0 - a) / 255.0 + sg * a / 255.0)) <= 2
+                    && Math.Abs(c.B - Math.Round(basePixel.B * (255.0 - a) / 255.0 + sb * a / 255.0)) <= 2,
+                    "light overwrite scrim blends Color.FromArgb(90, 32, 33, 36) across the whole window");
+                Color oldFill = bmp.GetPixel((int)Math.Round(oldCard.Right - 14f) + 8, (int)Math.Round(oldCard.Bottom - 12f) + 8);
+                Color newFill = bmp.GetPixel((int)Math.Round(newCard.Right - 14f) + 8, (int)Math.Round(newCard.Bottom - 12f) + 8);
+                Color okFill = bmp.GetPixel((int)Math.Round(okZ.X + okZ.Width / 2f) + 8, (int)Math.Round(okZ.Y + 6f) + 8);
+                Check(oldFill.R == 0xF1 && oldFill.G == 0xF3 && oldFill.B == 0xF4, "light old-value card uses #F1F3F4 fill (" + oldFill + ")");
+                Check(newFill.R == 0xE8 && newFill.G == 0xF0 && newFill.B == 0xFE, "light new-value card uses #E8F0FE highlight fill (" + newFill + ")");
+                Check(okFill.R == 0x0B && okFill.G == 0x57 && okFill.B == 0xD0, "light confirm button uses #0B57D0 primary fill (" + okFill + ")");
+            }
+            f.CancelCurrentDialog();
         }
         using (MainForm f = NewConnected(out writes))
         {
@@ -996,8 +1117,217 @@ internal static class CanvasTests
             for (int y = 0; y < 96; y++) for (int x = 0; x < 96; x++) if (bmp.GetPixel(x, y).R > 60) lit++;
             Check(moon != null && moon.IsStatic && lit > 120, "moon icon is drawn via exact two-circle intersection DrawCrescentMoon (no estimated AddArc)");
         }
+        MethodInfo undo = dp == null ? null : dp.GetMethod("DrawUndoIcon", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        using (Bitmap bmp = new Bitmap(96, 96))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Black); g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (undo != null) undo.Invoke(null, new object[] { g, Color.White, 48f, 48f, 24f, 2.4f });
+            }
+            // size=24 -> u=1, ox=36, oy=36: 顶部横线(9,9)、右侧半圆弧(20,14.5)、底尾(12,20)、左箭头尖(4,9)、箭翼(6.25,6.9)
+            Check(undo != null && undo.IsStatic && undo.GetParameters().Length == 6 && undo.GetParameters()[4].ParameterType == typeof(float)
+                && undo.GetParameters()[5].ParameterType == typeof(float),
+                "DrawUndoIcon is an absolute-coordinate zero-crossing vector helper (cx, cy, size, strokeWidth)");
+            Check(HasLitPixel(bmp, 45, 45, 1, 150) && HasLitPixel(bmp, 49, 45, 1, 150) && HasLitPixel(bmp, 56, 50, 2, 120)
+                && HasLitPixel(bmp, 48, 56, 1, 150) && HasLitPixel(bmp, 40, 45, 1, 150) && HasLitPixel(bmp, 42, 43, 1, 120),
+                "Undo2 geometry draws U-shaped body, right 180-degree arc, bottom tail and left arrow wings");
+            Check(!HasLitPixel(bmp, 48, 50, 1, 60) && !HasLitPixel(bmp, 39, 50, 1, 60),
+                "Undo2 interior and open left side stay clear of crossing strokes");
+        }
         Version ver = typeof(MainForm).Assembly.GetName().Version;
-        Check(ver != null && ver.Major == 1 && ver.Minor == 1 && ver.Build == 0, "assembly version is 1.1.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
+        Check(ver != null && ver.Major == 1 && ver.Minor == 0 && ver.Build == 5 && ver.Revision == 0,
+            "assembly version is 1.0.5.0 (actual " + (ver == null ? "null" : ver.ToString()) + ")");
+        AssemblyFileVersionAttribute fileVer = null; AssemblyInformationalVersionAttribute infoVer = null;
+        foreach (object attr in typeof(MainForm).Assembly.GetCustomAttributes(false))
+        {
+            if (attr is AssemblyFileVersionAttribute) fileVer = (AssemblyFileVersionAttribute)attr;
+            if (attr is AssemblyInformationalVersionAttribute) infoVer = (AssemblyInformationalVersionAttribute)attr;
+        }
+        Check(fileVer != null && fileVer.Version == "1.0.5.0", "file version is 1.0.5.0 (actual " + (fileVer == null ? "null" : fileVer.Version) + ")");
+        Check(infoVer != null && infoVer.InformationalVersion == "1.0.5", "informational version is 1.0.5 (actual " + (infoVer == null ? "null" : infoVer.InformationalVersion) + ")");
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            string badgeReady = Str(f, "sessionBadgeText");
+            Check(Regex.IsMatch(badgeReady, @"^1\.0\.5 · \d{2}:\d{2}:\d{2}$") && !badgeReady.Contains("V7") && !badgeReady.Contains("V8"),
+                "status-bar version pill shows 1.0.5 + HH:mm:ss without legacy V7/V8 (" + badgeReady + ")");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            string badgeIdle = Str(f, "sessionBadgeText");
+            Check(Regex.IsMatch(badgeIdle, @"^1\.\d+\.\d+") && !badgeIdle.Contains("V7") && !badgeIdle.Contains("V8"),
+                "disconnected status-bar version text matches ^1\\.\\d+\\.\\d+ and has no V7/V8 (" + badgeIdle + ")");
+            f.TestConnected = true; Update(f);
+            string badgeWaiting = Str(f, "sessionBadgeText");
+            Check(Regex.IsMatch(badgeWaiting, @"^1\.\d+\.\d+") && !badgeWaiting.Contains("V7") && !badgeWaiting.Contains("V8"),
+                "waiting-for-telemetry status-bar version text keeps semantic version without V7/V8 (" + badgeWaiting + ")");
+        }
+    }
+
+    private static void VisualRegressionTests()
+    {
+        Section("visual regressions: stats dock / inline edit / hover press / clear-fault fade");
+        List<string> writes;
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, Frame(2000, 28400, 35000, "MOVE", "OK", "NONE", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            RectangleF dock = (RectangleF)Get(f, "statsDockRect");
+            RectangleF jl = (RectangleF)Get(f, "jogRetractRect"), jr = (RectangleF)Get(f, "jogExtendRect");
+            Check(Near(dock.X, jl.X) && Near(dock.Right, jr.Right) && Near(dock.Height, 68f) && dock.Bottom < jl.Top,
+                "metric cluster is a single 68px recessed dock whose outer edges align with the 4-column grid");
+            Check(UiFonts.StatValue.Size == 17f && UiFonts.StatValue.Bold && UiFonts.StatValue.FontFamily.Name == "Consolas"
+                && UiFonts.StatLabel.Size == 9.5f && UiFonts.StatUnit.Size == 9.5f,
+                "stats dock uses 17pt Consolas Bold values, 9.5pt labels and 9.5pt units");
+            RectangleF bar = (RectangleF)Get(f, "currentBarRect");
+            Color barColor = (Color)Get(f, "currentBarColor");
+            float barRatio = (float)Get(f, "currentBarRatio");
+            Check(Near(bar.Height, 2f) && Near(barRatio, 238f / 660f, 0.001f) && barColor == CanvasTheme.Dark().Success,
+                "current bar uses 2px track and normal #81C995 color below 75% of limit");
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Color dockFill = bmp.GetPixel((int)Math.Round(dock.X + 50f) + 8, (int)Math.Round(dock.Bottom - 3f) + 8);
+                Check(dockFill.R == 0x20 && dockFill.G == 0x21 && dockFill.B == 0x24, "dark recessed stats dock uses #202124 fill (" + dockFill + ")");
+                int barX = (int)Math.Round(bar.X + 5f) + 8, barY = (int)Math.Round(bar.Y + 0.8f) + 8;
+                bool green = false;
+                for (int dy = -1; dy <= 2 && !green; dy++) for (int dx = -1; dx <= 1 && !green; dx++)
+                {
+                    Color c = bmp.GetPixel(barX + dx, barY + dy);
+                    if (Math.Abs(c.G - 0xC9) < 45 && Math.Abs(c.R - 0x81) < 45 && Math.Abs(c.B - 0x95) < 45) green = true;
+                }
+                Check(green, "current bar paints visible green fill at the start of the track");
+            }
+            Feed(f, Frame(2000, 28400, 35000, "MOVE", "OK", "NONE", 500, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check((Color)Get(f, "currentBarColor") == CanvasTheme.Dark().Warning && Near((float)Get(f, "currentBarRatio"), 500f / 660f, 0.001f),
+                "current bar switches to amber above 75% of protection limit");
+            Feed(f, Frame(2000, 28400, 35000, "MOVE", "OK", "NONE", 660, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check((Color)Get(f, "currentBarColor") == CanvasTheme.Dark().Danger && Near((float)Get(f, "currentBarRatio"), 1f, 0.001f),
+                "current bar turns red at 100% when current reaches the protection limit");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            Render(f);
+            Check(!((RectangleF)Get(f, "currentBarRect")).IsEmpty && (Color)Get(f, "currentBarColor") == Color.Transparent && Near((float)Get(f, "currentBarRatio"), 0f),
+                "no-value state leaves the dock bar empty and ready for -- placeholders");
+        }
+
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF body = (RectangleF)Get(f, "calTableBodyRect");
+            f.BeginCalibrationEdit(1, 0);
+            Render(f);
+            Check(HasZone(f, "tableCell") && !HasZone(f, "calRow1"), "inline edit exposes tableCell and removes the row click hot zone");
+            int px = (int)Math.Round(body.Right - 6f) + 8, py = (int)Math.Round(body.Y + 27f + 13f) + 8;
+            Set(f, "hoverId", "calRow1"); Render(f);
+            Color withHover;
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false)) withHover = bmp.GetPixel(px, py);
+            Set(f, "hoverId", ""); Render(f);
+            Color noHover;
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false)) noHover = bmp.GetPixel(px, py);
+            Color selected = CanvasTheme.Dark().RowSelected;
+            Check(withHover == noHover && Math.Abs(withHover.R - selected.R) <= 2 && Math.Abs(withHover.G - selected.G) <= 2 && Math.Abs(withHover.B - selected.B) <= 2,
+                "row in inline-edit state locks its background against hover changes (" + withHover + " / " + noHover + ")");
+        }
+
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF move = Zone(f, "move");
+            MethodInfo oldHover = typeof(MainForm).GetMethod("BeginButtonHover", Flags);
+            MethodInfo press = typeof(MainForm).GetMethod("BeginButtonPress", Flags);
+            float hoverScale, pressedScale, hoverPressedScale;
+            using (Bitmap bmp = new Bitmap(16, 16))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                Set(f, "hoverId", "move");
+                GraphicsState hs = (GraphicsState)press.Invoke(f, new object[] { g, "move", move, false });
+                hoverScale = hs == null ? 1f : g.Transform.Elements[0];
+            }
+            using (Bitmap bmp = new Bitmap(16, 16))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                Set(f, "hoverId", "");
+                GraphicsState ps = (GraphicsState)press.Invoke(f, new object[] { g, "move", move, true });
+                pressedScale = ps == null ? 1f : g.Transform.Elements[0];
+            }
+            using (Bitmap bmp = new Bitmap(16, 16))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                Set(f, "hoverId", "move");
+                GraphicsState hps = (GraphicsState)press.Invoke(f, new object[] { g, "move", move, true });
+                hoverPressedScale = hps == null ? 1f : g.Transform.Elements[0];
+            }
+            Set(f, "hoverId", "");
+            Check(oldHover == null && press != null && Near(hoverScale, 1.028f, 0.0005f) && Near(pressedScale, 0.98f, 0.0005f)
+                && Near(hoverPressedScale, 1.028f * 0.98f, 0.0008f) && Zone(f, "move") == move,
+                "buttons restore smooth hover scale 1.028x, pressed 0.98x and keep the original layout hit region");
+        }
+
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            Check(!HasZone(f, "clearFault") && ((RectangleF)Get(f, "clearFaultRect")) == RectangleF.Empty && !(bool)Get(f, "clearFaultDanger"),
+                "no-fault state hides 清除故障 completely without a layout hit zone");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            f.TestConnected = true; List<string> log = new List<string>(); f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            RectangleF cf = (RectangleF)Get(f, "clearFaultRect");
+            Check(HasZone(f, "clearFault") && Near(cf.Height, 26f) && Near(cf.Width, 100f) && (bool)Get(f, "clearFaultDanger") && Near((float)Get(f, "clearFaultAlpha"), 1f),
+                "fault state paints the red warning capsule 清除故障 button left of the state badge");
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Color c = bmp.GetPixel((int)Math.Round(cf.Right - 8f) + 8, (int)Math.Round(cf.Y + cf.Height / 2f) + 8);
+                Check(c.R > c.G + 10 && c.R > c.B + 10, "clear-fault capsule uses red warning tint fill (" + c + ")");
+            }
+            Set(f, "motionEnabled", true);
+            Render(f); log.Clear(); Click(f, "clearFault");
+            Check(log.Count == 2 && log[0] == "STOP" && log[1] == "CLEAR_FAULT" && (bool)Get(f, "clearFaultPending"),
+                "clear fault sends STOP + CLEAR_FAULT and waits for confirmation");
+            Feed(f, "A,OK,FAULT_CLEARED");
+            Check(!(bool)Get(f, "clearFaultPending") && (bool)Get(f, "clearFaultFadeActive") && !(bool)Get(f, "clearFaultHidden") && Str(f, "feedbackText").Contains("故障已清除"),
+                "FAULT_CLEARED starts the 320ms fade-out and reports clearing");
+            Render(f);
+            Check(!HasZone(f, "clearFault"), "fading clear-fault capsule releases its hit zone immediately");
+            Set(f, "clearFaultFadeStarted", Environment.TickCount - 160);
+            Render(f);
+            float midAlpha = (float)Get(f, "clearFaultAlpha"), midOffset = (float)Get(f, "clearFaultOffsetX");
+            Check(midAlpha > 0.02f && midAlpha < 0.5f && midOffset > 5f && midOffset < 8f,
+                "fade midpoint uses EaseOutCubic alpha and rightward 8px drift (" + midAlpha.ToString("0.000", CultureInfo.InvariantCulture) + ", " + midOffset.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+            Set(f, "clearFaultFadeStarted", Environment.TickCount - 400);
+            Render(f);
+            Check((bool)Get(f, "clearFaultHidden") && !(bool)Get(f, "clearFaultFadeActive") && ((RectangleF)Get(f, "clearFaultRect")) == RectangleF.Empty && !HasZone(f, "clearFault"),
+                "fade completion removes the clear-fault button and its hot zone completely");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            f.TestConnected = true; List<string> log = new List<string>(); f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Set(f, "motionEnabled", true); Render(f); Click(f, "clearFault");
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Feed(f, "A,OK,FAULT_CLEARED");
+            Render(f);
+            Check(!(bool)Get(f, "clearFaultFadeActive") && !(bool)Get(f, "clearFaultHidden") && (bool)Get(f, "feedbackError")
+                && Str(f, "feedbackText").Contains("仍未解除") && HasZone(f, "clearFault"),
+                "clear-fault button stays visible and footer warns when post-request telemetry still reports a hardware fault");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            f.TestConnected = true; List<string> log = new List<string>(); f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Set(f, "motionEnabled", true); Render(f); Click(f, "clearFault");
+            Feed(f, "A,OK,FAULT_CLEARED");
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(!(bool)Get(f, "clearFaultFadeActive") && !(bool)Get(f, "clearFaultHidden") && Str(f, "feedbackText").Contains("仍未解除") && HasZone(f, "clearFault"),
+                "a still-active fault telemetry during fade cancels the fade and restores the clear-fault button");
+        }
     }
 
     private static void SerialMonitorTests()
@@ -1006,7 +1336,7 @@ internal static class CanvasTests
         List<string> writes;
         using (MainForm f = NewConnected(out writes))
         {
-            Check(Str(f, "linkText") == "界面模拟" && f.MoveEnabled && Str(f, "positionValueText") == "28.40" && Str(f, "stateText") == "待机" && Str(f, "calibrationText") == "6 / 249", "valid telemetry renders simulated-connection state, stats and calibration count");
+            Check(Str(f, "linkText") == "界面模拟" && f.MoveEnabled && Str(f, "positionValueText") == "28.40" && Str(f, "stateText") == "待机" && Str(f, "calibrationText") == "", "valid telemetry renders simulated-connection state, stats and no calibration count");
             f.ProcessSerialInput(IdleFrame().Substring(0, 18));
             f.ProcessSerialInput(IdleFrame().Substring(18) + "\r\n");
             Check(Near((decimal)Get(f, "gaugePosition"), 28.4m) && Str(f, "positionValueText") == "28.40", "fragmented serial chunks + CRLF assemble exactly one telemetry frame");
@@ -1054,6 +1384,410 @@ internal static class CanvasTests
             Check(f.MonitorPaused && f.MonitorStatusText.Contains("已暂停显示"), "monitor pause toggles status");
             f.ToggleMonitorPause(); f.ClearWire();
             Check(!f.MonitorPaused && f.wireSnapshot == "没有真实串口帧。", "monitor resume/clear resets view");
+        }
+    }
+
+    private static void CalibrationSyncTests()
+    {
+        Section("1.0.4 calibration self-healing sync / async frame marshaling / scroll clamp");
+        // 1) 100 ms 延迟首读 + 350 ms 超时自动重试，最多 4 次。
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, IdleFrame());
+            Feed(f, "A,OK,READY_3PIN_V8");
+            Set(f, "calListNextSendAt", DateTime.UtcNow.AddMilliseconds(-1));
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 1 && log[0] == "CAL_LIST" && (bool)Get(f, "calListAwaitingList") && (int)Get(f, "calListRetryCount") == 0,
+                "first CAL_LIST request starts the retry state machine at retry index 0");
+            for (int i = 1; i <= 4; i++)
+            {
+                Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-400));
+                Call(f, "PollSerial", f, EventArgs.Empty);
+                Check(log.Count == i + 1 && log[i] == "CAL_LIST" && (int)Get(f, "calListRetryCount") == i && (bool)Get(f, "calListAwaitingList"),
+                    "missing complete CAL_LIST reply retries automatically after 350 ms (" + i + "/4)");
+            }
+            Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-400));
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 5 && !(bool)Get(f, "calListAwaitingList") && (bool)Get(f, "feedbackError")
+                && Str(f, "feedbackText").Contains("超时") && Str(f, "feedbackText").Contains("4")
+                && (DateTime)Get(f, "calListCooldownUntil") > DateTime.UtcNow,
+                "after 4 automatic retries the request stops with timeout feedback and a self-heal cooldown");
+        }
+
+        // 2) 遥测自愈补读：板上有效标定但上位机 boardPoints 为空，且不在冷却期时自动补发 CAL_LIST。
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, IdleFrame());
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 1 && log[0] == "CAL_LIST" && (bool)Get(f, "calListAwaitingList"),
+                "valid telemetry with empty host board snapshot arms a self-healing CAL_LIST request");
+            Feed(f, "C,0"); Feed(f, "A,OK,CAL_LIST");
+            log.Clear();
+            Feed(f, IdleFrame());
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(f.BoardPointCount == 0 && log.Count == 0 && !(bool)Get(f, "needList"),
+                "self-heal cooldown prevents a duplicate CAL_LIST request immediately after an empty list reply");
+            Set(f, "calListCooldownUntil", DateTime.UtcNow.AddMilliseconds(-1));
+            Feed(f, IdleFrame());
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 1 && log[0] == "CAL_LIST",
+                "after cooldown expires valid telemetry with an empty board snapshot self-heals by re-reading CAL_LIST");
+        }
+
+        // 3) 异步收到标定帧：环形缓冲完整拼包 -> UI 封送队列 -> 渲染行集合非空且滚动偏移合法钳制。
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Render(f);
+            Feed(f, IdleFrame());
+            Feed(f, "A,OK,READY_3PIN_V8");
+            Set(f, "calListNextSendAt", DateTime.UtcNow.AddMilliseconds(-1));
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            string nine = "C,9,0,1390,5000,1500,10000,1610,15000,1720,20000,1830,25000,1940,30000,2050,35000,2160,50000,2350";
+            Feed(f, nine); Feed(f, "A,OK,CAL_LIST");
+            Render(f);
+            Check(f.PointCount == 9 && f.BoardPointCount == 9 && f.RenderedCalibrationRowCount == 6
+                && Near(f.tableScrollOffset, 0f) && Near(f.tableMaxScroll, 81f),
+                "first board list sync fills the row cache and starts clamped at the top (9 rows, 6 visible, maxScroll 81)");
+            RectangleF tbl = (RectangleF)Get(f, "calTableRect");
+            int wx = (int)Math.Round(tbl.X + tbl.Width / 2f) + 8, wy = (int)Math.Round(tbl.Y + tbl.Height / 2f) + 8;
+            Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, wx, wy, -120));
+            Render(f);
+            Check((int)Get(f, "calFirstRow") == 3 && Near(f.tableScrollOffset, 81f) && Near(f.tableScrollOffset, f.tableMaxScroll),
+                "wheel scrolling bottoms out at the last 6 of 9 rows with tableScrollOffset synced to maxScroll (81)");
+
+            Queue<Action> posted = new Queue<Action>();
+            f.TestUiPost = delegate(Action action) { posted.Enqueue(action); };
+            string two = "C,2,0,1000,50000,3200";
+            f.ProcessSerialChunkForTest(two.Substring(0, 13));
+            Check(posted.Count == 0 && f.PointCount == 9 && f.RenderedCalibrationRowCount == 6 && Near(f.tableScrollOffset, 81f),
+                "fragmented calibration frame stays in the ring buffer without prematurely touching UI collections");
+            f.ProcessSerialChunkForTest(two.Substring(13) + "\r");
+            f.ProcessSerialChunkForTest("\n");
+            Check(posted.Count == 1 && f.PointCount == 9 && ((IList)Get(f, "boardPoints")).Count == 9 && f.RenderedCalibrationRowCount == 6,
+                "background serial chunk completes the frame and posts exactly one UI callback without writing render collections off-thread");
+            while (posted.Count > 0) posted.Dequeue()();
+            List<RectangleF> cache = (List<RectangleF>)Get(f, "calRowRectCache");
+            bool cacheValid = cache != null && cache.Count == 2;
+            if (cacheValid) foreach (RectangleF rr in cache) if (rr.Width <= 0f || rr.Height <= 0f) cacheValid = false;
+            Check(f.PointCount == 2 && f.BoardPointCount == 2 && f.RenderedCalibrationRowCount == 2 && cacheValid
+                && f.tableScrollOffset >= 0f && f.tableScrollOffset <= f.tableMaxScroll
+                && Near(f.tableScrollOffset, 0f) && Near(f.tableMaxScroll, 0f) && (int)Get(f, "calFirstRow") == 0,
+                "async calibration frame marshaled to UI updates display rows, rebuilds non-empty row rectangles and clamps stale scroll offset to 0");
+            Render(f);
+            Check(HasZone(f, "calRow0") && HasZone(f, "calRow1") && !HasZone(f, "calRow2"),
+                "after the async sync the visible table paints exactly the two received rows (no blank table caused by stale scroll offset)");
+        }
+    }
+
+    private static void Version104VisualTests()
+    {
+        Section("1.0.4 layout slimming / saved badge / modal shadow & arrow / endpoint capsule / header polish");
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF card = (RectangleF)Get(f, "leftCardRect"), spark = (RectangleF)Get(f, "sparkRect"), dock = (RectangleF)Get(f, "statsDockRect");
+            RectangleF jl = (RectangleF)Get(f, "jogRetractRect");
+            RectangleF[] presets = (RectangleF[])Get(f, "presetRects");
+            float innerBottom = card.Bottom - 13f, divY = card.Y + 14f + 35f;
+            Check(presets[2].Bottom <= innerBottom - 24f && spark.Top > divY && dock.Top > spark.Bottom + 8f && jl.Top > dock.Bottom + 64f + 14f,
+                "left-card modules remain ordered and breathe above the bottom edge under the 1.0.5 vertical elastic layout");
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                int minY = int.MaxValue, maxY = int.MinValue;
+                int x0 = (int)Math.Round(card.X) + 8, x1 = (int)Math.Round(spark.X - 4f) + 8;
+                int y0 = (int)Math.Round(spark.Top) + 8, y1 = (int)Math.Round(spark.Bottom) + 8;
+                for (int y = y0; y <= y1; y++)
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        if (c.R > 180 && c.G > 180 && c.B > 180)
+                        {
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                float glyphCenter = (minY + maxY) / 2f;
+                float sparkCenter = spark.Y + 8f + spark.Height / 2f;
+                Check(minY < maxY && Math.Abs(glyphCenter - sparkCenter) <= 1.5f,
+                    "main position digits use cap-height baseline so their visual center aligns with the sparkline frame (" + glyphCenter + " vs " + sparkCenter + ")");
+            }
+            Check(Str(f, "calibrationText") == "" && !HasZone(f, "clearFault"),
+                "calibration/endpoint count text is gone and spare counter space stays clean");
+        }
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF clean = (RectangleF)Get(f, "calTableRect");
+            Check(Str(f, "connectionHintText") == "" && Str(f, "savedValueText") == "已保存" && clean.Height >= 212f,
+                "clean calibration page hides the saved badge text and gives its 22 px line to the table viewport (" + clean.Height + ")");
+            f.SoftDeleteCalibrationPoint(2); Render(f);
+            RectangleF dirty = (RectangleF)Get(f, "calTableRect");
+            Check(Str(f, "savedValueText") == "● 有未保存更改" && Near(dirty.Height, 195f, 8f) && clean.Height - dirty.Height >= 18f && clean.Height - dirty.Height <= 26f,
+                "unsaved draft reserves the amber badge row again and shrinks the table viewport by ~22 px (" + clean.Height + " -> " + dirty.Height + ")");
+        }
+
+        // 浅色模式：弹窗阴影柔和（最大 Alpha <= 26）、箭头对齐新旧 ADC 大数字几何中心。
+        using (MainForm f = new MainForm(true, true))
+        {
+            f.SetTheme(true); Refresh(f); Render(f);
+            float winW = (float)Get(f, "winW"), winH = (float)Get(f, "winH");
+            int sx = (int)Math.Round((winW - 410f) / 2f - 3f) + 8, sy = (int)Math.Round((winH - 204f) / 2f + 102f) + 8;
+            Color basePixel; using (Bitmap b = f.RenderSceneBitmap(1136, 696, false)) basePixel = b.GetPixel(sx, sy);
+            SetText(f, "point", "10"); SetText(f, "pointRaw", "1990"); Render(f); Click(f, "addPoint"); Render(f);
+            RectangleF modal = f.OverwriteModalRect, oldCard = f.OverwriteOldCardRect, newCard = f.OverwriteNewCardRect;
+            using (Bitmap b = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Color actual = b.GetPixel(sx, sy);
+                int er = (int)Math.Round(basePixel.R * 165.0 / 255.0 + 32 * 90.0 / 255.0);
+                int eg = (int)Math.Round(basePixel.G * 165.0 / 255.0 + 33 * 90.0 / 255.0);
+                int eb = (int)Math.Round(basePixel.B * 165.0 / 255.0 + 36 * 90.0 / 255.0);
+                Check(er - actual.R >= 0 && er - actual.R <= 26 && eg - actual.G <= 26 && eb - actual.B <= 26,
+                    "light modal outer shadow at 3 px is subtle (alpha <= 26; scrim " + er + " -> " + actual.R + ")");
+                Color bg = b.GetPixel((int)Math.Round((oldCard.Right + newCard.X) / 2f) + 8, (int)Math.Round(oldCard.Top + 8f) + 8);
+                int minY = int.MaxValue, maxY = int.MinValue;
+                int x0 = (int)Math.Round(oldCard.Right) + 10, x1 = (int)Math.Round(newCard.X) + 6;
+                int y0 = (int)Math.Round(oldCard.Top + 6f) + 8, y1 = (int)Math.Round(oldCard.Bottom - 6f) + 8;
+                for (int y = y0; y <= y1; y++)
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        Color c = b.GetPixel(x, y);
+                        if (Math.Abs(c.R - bg.R) + Math.Abs(c.G - bg.G) + Math.Abs(c.B - bg.B) > 45)
+                        {
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                float arrowCenter = (minY + maxY) / 2f, numCenter = oldCard.Y + 47f + 8f;
+                Check(minY < maxY && Math.Abs(arrowCenter - numCenter) <= 1.5f,
+                    "overwritten-value arrow is lowered to the geometric center of the old/new ADC big digits (" + arrowCenter + " vs " + numCenter + ")");
+            }
+            Check(Near(modal.Height, 204f) && Near(oldCard.Y, modal.Y + 58f) && Near(newCard.Y, modal.Y + 58f) && HasZone(f, "confirmCancel") && HasZone(f, "confirmOk"),
+                "light overwrite modal keeps 410x204 compact geometry without the removed helper line");
+        }
+
+        // 浅色模式：采集胶囊纯白底 / hover #F1F3F4、顶栏串口下拉收窄 24px、月亮图标中性深灰。
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            f.SetTheme(true); Feed(f, IdleFrame()); Feed(f, CalListLine()); Render(f);
+            RectangleF cap = Zone(f, "calMin"), pp = (RectangleF)Get(f, "portPickerRect"), themeR = Zone(f, "theme");
+            int px = (int)Math.Round(cap.X + 7f) + 8, py = (int)Math.Round(cap.Y + cap.Height / 2f) + 8;
+            Set(f, "motionEnabled", false);
+            Color idleFill; using (Bitmap b = f.RenderSceneBitmap(1136, 696, false)) idleFill = b.GetPixel(px, py);
+            Check(idleFill.R >= 250 && idleFill.G >= 250 && idleFill.B >= 250,
+                "light endpoint 采集 capsule uses pure white #FFFFFF fill (" + idleFill + ")");
+            MouseMove(f, (int)Math.Round(cap.X + cap.Width / 2f) + 8, py);
+            Render(f);
+            Color hoverFill; using (Bitmap b = f.RenderSceneBitmap(1136, 696, false)) hoverFill = b.GetPixel(px, py);
+            Check(Math.Abs(hoverFill.R - 0xF1) <= 3 && Math.Abs(hoverFill.G - 0xF3) <= 3 && Math.Abs(hoverFill.B - 0xF4) <= 3,
+                "light endpoint 采集 capsule hover fill transitions to #F1F3F4 (" + hoverFill + ")");
+            MouseMove(f, 5, 5); Render(f);
+            Check(Near(pp.Width, 120f, 0.5f), "top-bar serial port dropdown is tightened to 120 px (" + pp.Width + ")");
+            int mutedPixels = 0;
+            using (Bitmap b = f.RenderSceneBitmap(1136, 696, false))
+            {
+                int tx0 = (int)Math.Round(themeR.X) + 4, tx1 = (int)Math.Round(themeR.Right) - 4;
+                int ty0 = (int)Math.Round(themeR.Y) + 4, ty1 = (int)Math.Round(themeR.Bottom) - 4;
+                for (int y = ty0; y <= ty1; y++)
+                    for (int x = tx0; x <= tx1; x++)
+                    {
+                        Color c = b.GetPixel(x, y);
+                        if (Math.Abs(c.R - 0x5F) <= 16 && Math.Abs(c.G - 0x63) <= 16 && Math.Abs(c.B - 0x68) <= 16) mutedPixels++;
+                    }
+            }
+            Check(mutedPixels >= 3, "light-theme moon icon uses neutral dark gray #5F6368 like other header system icons (" + mutedPixels + " px)");
+        }
+    }
+
+    private static void Version105VisualTests()
+    {
+        Section("1.0.5 left-card golden layout / 3x3 param matrix / hover scale / clip bleed");
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF card = (RectangleF)Get(f, "leftCardRect"), spark = (RectangleF)Get(f, "sparkRect");
+            RectangleF dock = (RectangleF)Get(f, "statsDockRect"), track = (RectangleF)Get(f, "gaugeTrackRect");
+            RectangleF jl = (RectangleF)Get(f, "jogRetractRect");
+            RectangleF[] presets = (RectangleF[])Get(f, "presetRects");
+            float innerBottom = card.Bottom - 13f, divY = card.Y + 14f + 35f;
+            float trackCenter = (track.Y + track.Height / 2f - card.Y) / card.Height;
+            float trackInBlock = 18f + Math.Min(26f, Math.Max(14f, 46f * 0.38f));
+            float gaugeTop = track.Y + track.Height / 2f - trackInBlock;
+            float upperGap = spark.Top - divY;
+            float upperGap2 = dock.Top - spark.Bottom;
+            float upperGap3 = gaugeTop - dock.Bottom;
+            float motionTop = jl.Top - 30f;
+            float lowerGap = motionTop - (gaugeTop + 64f);
+            float bottomPad = innerBottom - presets[2].Bottom;
+            Check(trackCenter >= 0.48f && trackCenter <= 0.50f,
+                "gauge progress track re-anchors on the left-card vertical centre line at 48%~50% of card height (" + trackCenter.ToString("0.000", CultureInfo.InvariantCulture) + ")");
+            Check(Near(upperGap, upperGap2, 0.5f) && Near(upperGap2, upperGap3, 0.5f) && upperGap > 10f && upperGap < 20f
+                && lowerGap > upperGap + 8f && bottomPad > 30f,
+                "upper monitoring modules tighten to equal short gaps while spare height breathes below the gauge and above the bottom edge");
+        }
+
+        List<string> writes;
+        string[] tileKeys = { "span", "nearDistance", "tolerance", "speed", "nearPwm", "invertToggle", "limit", "startupDelay", "overCurrentConfirm" };
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SwitchDrawer(1); Refresh(f); Render(f);
+            RectangleF body = (RectangleF)Get(f, "bodyRect"), hint = (RectangleF)Get(f, "settingsHintRect");
+            RectangleF[] groups = (RectangleF[])Get(f, "settingsGroupRects");
+            Dictionary<string, RectangleF> tiles = (Dictionary<string, RectangleF>)Get(f, "paramTileRects");
+            RectangleF apply = (RectangleF)Get(f, "settingsApplyRect"), save = (RectangleF)Get(f, "settingsSaveRect");
+            Check(groups.Length == 3 && Near(groups[0].Y, body.Y, 0.5f) && Near(groups[1].Y - groups[0].Bottom, 11f, 0.5f)
+                && Near(groups[2].Y - groups[1].Bottom, 11f, 0.5f) && groups[2].Bottom <= hint.Top - 4f,
+                "settings page stacks three fixed expanded group containers with 10~12 px gaps filling the space above the action bar");
+            Check(typeof(MainForm).GetMethod("PaintSettingsHeader", Flags) == null && !HasZone(f, "settingsHeader0") && !HasZone(f, "settingsHeader1") && !HasZone(f, "settingsHeader2"),
+                "accordion fold headers and arrows are removed; no group needs clicking to reveal its parameters");
+            bool tilesOk = tiles.Count == 9, heightOk = true, colsOk = true, rowsOk = true;
+            for (int i = 0; i < tileKeys.Length; i++) if (!tiles.ContainsKey(tileKeys[i])) tilesOk = false;
+            for (int g = 0; g < 3; g++)
+            {
+                float expectedW = (groups[g].Width - 20f - 16f) / 3f;
+                RectangleF[] row = new RectangleF[3];
+                for (int c = 0; c < 3; c++)
+                {
+                    row[c] = tiles[tileKeys[g * 3 + c]];
+                    if (!Near(row[c].Width, expectedW, 0.15f) || row[c].Height < 60f || row[c].Height > 64f) heightOk = false;
+                    if (row[c].X < groups[g].X - 0.1f || row[c].Right > groups[g].Right + 0.1f || row[c].Y < groups[g].Y || row[c].Bottom > groups[g].Bottom + 0.1f) colsOk = false;
+                }
+                if (!Near(row[1].X - row[0].Right, 8f, 0.15f) || !Near(row[2].X - row[1].Right, 8f, 0.15f)
+                    || !Near(row[0].Y, row[1].Y, 0.01f) || !Near(row[1].Y, row[2].Y, 0.01f)) rowsOk = false;
+            }
+            Check(tilesOk && heightOk && colsOk && rowsOk,
+                "all 9 parameter tiles are visible in one screen: equal 3-column widths, 60~64 px tile height, one aligned row per group");
+            Check(!(bool)Get(f, "settingsHintVisible") && Near(apply.Height, 40f) && Near(save.Top, apply.Top) && Near(save.Right, body.Right, 0.6f)
+                && !(bool)Get(f, "applyEmphasized") && !(bool)Get(f, "settingsSaveEmphasized"),
+                "clean idle settings page hides the bottom hint line and keeps both buttons quiet above the measured action bar");
+            Set(f, "motionEnabled", false);
+            Color idleLeft;
+            using (Bitmap b = f.RenderSceneBitmap(1136, 696, false))
+                idleLeft = b.GetPixel((int)Math.Round(apply.X + 8f) + 8, (int)Math.Round(apply.Y + apply.Height / 2f) + 8);
+            Check(CloseColor(idleLeft, CanvasTheme.Dark().Panel, 3), "idle action buttons are low-contrast transparent quiet buttons (" + idleLeft + ")");
+
+            SetText(f, "speed", "80"); Refresh(f); Render(f);
+            Check((bool)Get(f, "settingsHintVisible") && Str(f, "draftHintText").Contains("未应用的修改")
+                && f.SettingTileDirty("speed") && !f.SettingTileDirty("span") && !f.SettingTileDirty("invert") && !f.SettingTileDirty("limit"),
+                "editing one parameter marks only that tile's amber dirty state and shows the compact unsaved hint");
+            Color darkLeft, darkRight;
+            using (Bitmap b = f.RenderSceneBitmap(1136, 696, false))
+            {
+                darkLeft = b.GetPixel((int)Math.Round(apply.X + 8f) + 8, (int)Math.Round(apply.Y + apply.Height / 2f) + 8);
+                darkRight = b.GetPixel((int)Math.Round(save.X + 8f) + 8, (int)Math.Round(save.Y + save.Height / 2f) + 8);
+            }
+            CanvasTheme dark = CanvasTheme.Dark();
+            Check(CloseColor(darkLeft, CanvasTheme.Blend(dark.Panel, dark.Primary, 0.16f), 4) && CloseColor(darkRight, dark.Primary, 4),
+                "dark draft state gives 应用 a 16% soft-blue fill and 应用并保存 a solid theme-blue primary fill");
+            f.SetTheme(true); Refresh(f); Render(f);
+            Color lightLeft, lightRight;
+            using (Bitmap b = f.RenderSceneBitmap(1136, 696, false))
+            {
+                lightLeft = b.GetPixel((int)Math.Round(apply.X + 8f) + 8, (int)Math.Round(apply.Y + apply.Height / 2f) + 8);
+                lightRight = b.GetPixel((int)Math.Round(save.X + 8f) + 8, (int)Math.Round(save.Y + save.Height / 2f) + 8);
+            }
+            Check(CloseColor(lightLeft, Color.FromArgb(0xE8, 0xF0, 0xFE), 4) && CloseColor(lightRight, CanvasTheme.Light().Primary, 4),
+                "light draft state uses #E8F0FE soft-blue fill and solid theme-blue 应用并保存 button");
+            f.SetTheme(false); Refresh(f); Render(f);
+
+            SetText(f, "speed", "90"); Refresh(f); Render(f);
+            Check(!(bool)Get(f, "settingsHintVisible") && !f.SettingTileDirty("speed"), "restoring the parameter clears its dirty marker and hides the hint line again");
+
+            Dictionary<string, RectangleF> tileMap = (Dictionary<string, RectangleF>)Get(f, "paramTileRects");
+            RectangleF spanTileRect = tileMap["span"];
+            int cx = (int)Math.Round(spanTileRect.X + 5f) + 8, cy = (int)Math.Round(spanTileRect.Y + 5f) + 8;
+            MouseDown(f, cx, cy); MouseUp(f, cx, cy);
+            Check(Str(f, "activeField") == "span" && (bool)Get(f, "selectAll"),
+                "clicking any corner of a numeric parameter tile enters select-all breathing edit state");
+            List<string> visited = new List<string>();
+            for (int i = 0; i < 9; i++) { KeyDown(f, Keys.Tab); visited.Add(Str(f, "activeField")); }
+            string expectedCycle = "nearDistance,tolerance,speed,nearPwm,invert,limit,startupDelay,overCurrentConfirm,span";
+            Check(string.Join(",", visited.ToArray()) == expectedCycle,
+                "Tab cycles in order through all 9 parameter tiles, including the boolean tile (" + string.Join(",", visited.ToArray()) + ")");
+            f.SetActiveField("invert"); bool beforeInvert = (bool)Get(f, "invertChecked");
+            KeyDown(f, Keys.Space);
+            Check((bool)Get(f, "invertChecked") != beforeInvert && f.SettingTileDirty("invert"),
+                "focused boolean parameter tile toggles with Space and exposes its dirty dot");
+            f.ToggleInvert(); Refresh(f); Render(f);
+            Click(f, "invertToggle");
+            Check((bool)Get(f, "invertChecked") && f.SettingTileDirty("invert") && !f.SettingTileDirty("speed"),
+                "clicking the whole boolean tile toggles invert and highlights that tile");
+            Click(f, "invertToggle");
+            Check(!(bool)Get(f, "invertChecked") && !f.SettingTileDirty("invert"), "clicking the boolean tile again restores the board value");
+        }
+
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF body = (RectangleF)Get(f, "bodyRect"), rightClip = (RectangleF)Get(f, "rightPageClipRect");
+            RectangleF calClip = (RectangleF)Get(f, "calibratedPageClipRect"), tableBody = (RectangleF)Get(f, "calTableBodyRect");
+            RectangleF tableClip = (RectangleF)Get(f, "calibrationTableClipRect");
+            Check(Near(rightClip.X, body.X - 10f) && Near(rightClip.Y, body.Y - 10f) && Near(rightClip.Width, body.Width + 20f) && Near(rightClip.Height, body.Height + 20f)
+                && Near(calClip.X, body.X - 10f) && Near(calClip.Y, body.Y - 10f) && Near(calClip.Width, body.Width + 20f) && Near(calClip.Height, body.Height + 20f),
+                "non-scrolling page clip rectangles inflate by 10 px on every side for hover-scale stroke bleed");
+            Check(Near(tableClip.X, tableBody.X - 8f) && Near(tableClip.Width, tableBody.Width + 16f) && Near(tableClip.Y, tableBody.Y, 0.01f) && Near(tableClip.Height, tableBody.Height, 0.01f),
+                "calibration table scroll viewport clips only top/bottom and expands left/right by 8 px");
+        }
+
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            RectangleF move = Zone(f, "move"), trash = Zone(f, "calTrash0");
+            MethodInfo transform = typeof(MainForm).GetMethod("BeginButtonTransform", Flags);
+            float hoverScale, pressedScale, bothScale, iconScale, tileScale;
+            Set(f, "motionEnabled", false); Set(f, "pressedId", "");
+            using (Bitmap b = new Bitmap(16, 16)) using (Graphics g = Graphics.FromImage(b))
+            {
+                Set(f, "hoverId", "move");
+                GraphicsState st = (GraphicsState)transform.Invoke(f, new object[] { g, "move", move, true, 1.028f });
+                hoverScale = st == null ? 1f : g.Transform.Elements[0];
+            }
+            using (Bitmap b = new Bitmap(16, 16)) using (Graphics g = Graphics.FromImage(b))
+            {
+                Set(f, "hoverId", ""); Set(f, "pressedId", "move");
+                GraphicsState st = (GraphicsState)transform.Invoke(f, new object[] { g, "move", move, true, 1.028f });
+                pressedScale = st == null ? 1f : g.Transform.Elements[0];
+            }
+            using (Bitmap b = new Bitmap(16, 16)) using (Graphics g = Graphics.FromImage(b))
+            {
+                Set(f, "hoverId", "move"); Set(f, "pressedId", "move");
+                GraphicsState st = (GraphicsState)transform.Invoke(f, new object[] { g, "move", move, true, 1.028f });
+                bothScale = st == null ? 1f : g.Transform.Elements[0];
+            }
+            using (Bitmap b = new Bitmap(16, 16)) using (Graphics g = Graphics.FromImage(b))
+            {
+                Set(f, "pressedId", ""); Set(f, "hoverId", "calTrash0");
+                GraphicsState st = (GraphicsState)transform.Invoke(f, new object[] { g, "calTrash0", trash, true, 1.08f });
+                iconScale = st == null ? 1f : g.Transform.Elements[0];
+            }
+            Set(f, "hoverId", ""); f.SwitchDrawer(1); Refresh(f); Render(f);
+            Dictionary<string, RectangleF> tileMap = (Dictionary<string, RectangleF>)Get(f, "paramTileRects");
+            RectangleF spanTile = tileMap["span"]; Set(f, "hoverId", "span");
+            using (Bitmap b = new Bitmap(16, 16)) using (Graphics g = Graphics.FromImage(b))
+            {
+                float ts = (float)Get(f, "settingsTileHoverScale");
+                GraphicsState st = (GraphicsState)transform.Invoke(f, new object[] { g, "span", spanTile, true, ts });
+                tileScale = st == null ? 1f : g.Transform.Elements[0];
+            }
+            Set(f, "hoverId", "");
+            Check(Near(hoverScale, 1.028f, 0.0005f) && Near(pressedScale, 0.98f, 0.0005f) && Near(bothScale, 1.028f * 0.98f, 0.0008f)
+                && Near(iconScale, 1.08f, 0.0005f) && Near(tileScale, 1.028f, 0.0005f) && Zone(f, "span") == spanTile,
+                "global buttons and parameter tiles hover-scale to 1.028x (table icon 1.08x), press to 0.98x, and keep layout hit zones unchanged");
+            Set(f, "motionEnabled", true); Set(f, "hoverId", ""); Set(f, "pressedId", "");
+            Call(f, "SetHover", "span"); Set(f, "hoverStarted", Environment.TickCount - 75);
+            float midHover = (float)Call(f, "HoverAmount", "span");
+            Set(f, "hoverStarted", Environment.TickCount - 400);
+            float endHover = (float)Call(f, "HoverAmount", "span");
+            Set(f, "motionEnabled", false); Set(f, "hoverId", "");
+            Check(midHover > 0.05f && midHover < 0.99f && Near(endHover, 1f, 0.001f),
+                "hover scale is driven by the smooth 150 ms interpolation rather than snapping instantly (mid " + midHover.ToString("0.00", CultureInfo.InvariantCulture) + ")");
         }
     }
 

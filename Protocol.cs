@@ -4,7 +4,7 @@ using System.Globalization;
 
 namespace StrokeController
 {
-    // V8 position fields in T, C and CAL_MEASURED are integer micrometres.
+    // Protocol revision 8: position fields in T, C and CAL_MEASURED are integer micrometres.
     // Commands use decimal millimetres. Only round when painting the UI.
     internal static class Distance
     {

@@ -107,7 +107,8 @@ namespace StrokeController
 
         private float AdvanceDrawerTransition()
         {
-            if (drawnDrawer != drawerIndex || drawnConfirmation != confirmationActive ||
+            bool inlineConfirmation = confirmationActive && !confirmationOverwriteActive;
+            if (drawnDrawer != drawerIndex || drawnConfirmation != inlineConfirmation ||
                 (drawerIndex == 1 && drawnGroup != settingsOpenGroup))
             {
                 drawerAnimating = drawnDrawer >= 0 && motionEnabled;
@@ -115,7 +116,7 @@ namespace StrokeController
                 transitionStarted = Environment.TickCount;
                 drawnDrawer = drawerIndex;
                 drawnGroup = settingsOpenGroup;
-                drawnConfirmation = confirmationActive;
+                drawnConfirmation = inlineConfirmation;
             }
             float progress = drawerAnimating ? TransitionProgress(transitionStarted, 190) : 1f;
             drawerAnimating = progress < 1f;
@@ -149,7 +150,11 @@ namespace StrokeController
                     11f, UiFonts.SmallBold, false, null, drawerIndex == i, null, theme.Surface);
             }
             bodyRect = new RectangleF(inner.X, tabStripRect.Bottom + 11f, inner.Width, Math.Max(80f, inner.Bottom - tabStripRect.Bottom - 11f));
-            if (confirmationActive) PaintConfirmation(g, bodyRect);
+            // 非滚动页面容器裁剪框外扩 10px 出血余量，保证 Hover 放大 1.028x 后的抗锯齿描边和焦点光环不被页面边界削平。
+            GraphicsState pageClipState = g.Save();
+            rightPageClipRect = RectangleF.Inflate(bodyRect, 10f, 10f);
+            g.SetClip(rightPageClipRect, CombineMode.Intersect);
+            if (confirmationActive && !confirmationOverwriteActive) PaintConfirmation(g, bodyRect);
             else if (drawerIndex == 0) PaintCalibration(g, bodyRect);
             else if (drawerIndex == 1) PaintSettings(g, bodyRect);
             else PaintMonitor(g, bodyRect);
@@ -157,6 +162,7 @@ namespace StrokeController
             if (progress < 1f)
                 using (Brush veil = new SolidBrush(CanvasTheme.Alpha(theme.Panel, 0.42f * (1f - progress))))
                     g.FillRectangle(veil, RectangleF.Inflate(bodyRect, 3f, 2f));
+            g.Restore(pageClipState);
         }
 
         // ---------------- Calibration page ----------------
@@ -167,11 +173,14 @@ namespace StrokeController
             float topY = body.Y;
 
             // 顶部录入栏与底部操作栏固定，只有中间标定表数据行在内部滚动（不再对整页做外层滚动）。
+            // 页面属于非滚动容器：裁剪框外扩 10px 保护 Hover 放大后的抗锯齿描边；标定表数据区仍是滚动视口（左右另扩 8px）。
             GraphicsState pageState = g.Save();
-            g.SetClip(body, CombineMode.Intersect);
+            RectangleF pageClip = RectangleF.Inflate(body, 10f, 10f);
+            calibratedPageClipRect = pageClip;
+            g.SetClip(pageClip, CombineMode.Intersect);
             RectangleF previousClip = regionClip;
             bool previousClipOn = clipRegions;
-            regionClip = body; clipRegions = true;
+            regionClip = pageClip; clipRegions = true;
 
             Dp.Text(g, "端点采集", UiFonts.Strong, theme.Text, x, topY, 160f, 23f, Dp.LeftMid);
             Dp.Text(g, connectionHintText, UiFonts.Small, theme.Muted, x + W - 166f, topY, 166f, 23f, Dp.RightMidEllipsis);
@@ -204,20 +213,20 @@ namespace StrokeController
 
             float titleY = topY + 173f;
             Dp.Text(g, "标定表", UiFonts.Strong, theme.Text, x, titleY, 80f, 22f, Dp.LeftMid);
-            if (points.Count > 0) Dp.Text(g, "双击数值编辑", UiFonts.Small, theme.Muted, x + 52f, titleY, 150f, 22f, Dp.LeftMid);
             Dp.Text(g, calibrationText, UiFonts.Small, theme.Muted, x + W - 140f, titleY, 140f, 22f, Dp.RightMidEllipsis);
 
-            const float bottomBarH = 62f;
-            float barTop = body.Bottom - bottomBarH;
+            // 无未保存草稿时隐藏“已保存”小字，把释放出的纵向高度全部分配给标定表数据视口。
+            float btnY = body.Bottom - 40f;
+            bool showSavedBadge = HasCalibrationChanges;
+            float savedTop = btnY - 22f;
+            float tableBottomLimit = btnY - (showSavedBadge ? 22f : 0f) - 8f;
             float tableY = topY + 199f;
-            float tableH = Math.Max(92f, barTop - 8f - tableY);
+            float tableH = Math.Max(92f, tableBottomLimit - tableY);
             RectangleF table = new RectangleF(x, tableY, W, tableH);
             calTableRect = table;
             int visRows = Math.Max(1, (int)((table.Height - 31f) / 27f));
             calVisibleRows = visRows;
-            int maxFirst = Math.Max(0, points.Count - visRows);
-            if (calFirstRow > maxFirst) calFirstRow = maxFirst;
-            if (calFirstRow < 0) calFirstRow = 0;
+            ClampTableScroll(tableScrollOffset, false);
 
             Dp.Round(g, table, 14f, theme.Field, Color.FromArgb(theme.IsLight ? 255 : 150, theme.Line), 1f);
             float opColW = 80f;
@@ -232,8 +241,11 @@ namespace StrokeController
 
             RectangleF tableBody = new RectangleF(table.X + 1f, table.Y + 29f, table.Width - 2f, Math.Max(10f, table.Height - 30f));
             calTableBodyRect = tableBody;
+            RebuildCalibrationRowCache(visRows, tableBody);
             GraphicsState ts = g.Save();
-            g.SetClip(tableBody, CombineMode.Intersect);
+            // 滚动数据视口仅裁剪上下边界，左右两侧外扩 8px，避免行内小图标按钮 Hover 放大后的外描边被裁切。
+            calibrationTableClipRect = new RectangleF(tableBody.X - 8f, tableBody.Y, tableBody.Width + 16f, tableBody.Height);
+            g.SetClip(calibrationTableClipRect, CombineMode.Intersect);
             Color trashInk = theme.Disabled;
             Color trashHoverInk = Color.FromArgb(0xD9, 0x30, 0x25);
             float actionYOff = (27f - 26f) / 2f;
@@ -249,22 +261,45 @@ namespace StrokeController
                 Color ink = deleted ? theme.Disabled : theme.Text;
                 Color kindInk = deleted ? theme.Disabled : theme.Muted;
                 RectangleF row = new RectangleF(table.X + 1f, tableBody.Y + r * 27f, table.Width - 2f, 27f);
-                if (!deleted && idx == selectedPoint)
+                bool editingRow = editTableRow == idx;
+                bool editingCell = editingRow && (editTableCol == 0 || editTableCol == 1) && activeField == "tableCell" && activeInput != null;
+                // 编辑中的行锁定背景与悬停热区，避免悬停态切换导致编辑框像素偏移。
+                if (!deleted && (idx == selectedPoint || editingRow))
                     Dp.FillRound(g, new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f), 7f, theme.RowSelected);
-                else if (hoverId == "calRow" + idx)
+                else if (!editingRow && hoverId == "calRow" + idx)
                     Dp.FillRound(g, new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f), 7f, theme.RowHover);
 
-                bool editingRow = editTableRow == idx;
-                Dp.Text(g, Mm(Distance.Mm(pt.Position)), UiFonts.MonoSmall, ink, new RectangleF(row.X + 10f, row.Y, col2 - row.X - 14f, 27f), Dp.LeftMidEllipsis);
-                Dp.Text(g, pt.Raw.ToString(CultureInfo.InvariantCulture), UiFonts.MonoSmall, ink, new RectangleF(col2, row.Y, col3 - col2 - 6f, 27f), Dp.LeftMidEllipsis);
+                string posText = Mm(Distance.Mm(pt.Position));
+                string rawText = pt.Raw.ToString(CultureInfo.InvariantCulture);
                 string kind = pt.Position == 0 ? "缩回端" : device != null && pt.Position == device.Span ? "伸出端" : "中间点";
+                // 内联编辑激活时跳过该单元格静态文本，杜绝底层原数字与编辑文字重叠形成残影。
+                if (!(editingCell && editTableCol == 0))
+                    Dp.Text(g, posText, UiFonts.MonoSmall, ink, new RectangleF(row.X + 10f, row.Y, col2 - row.X - 14f, 27f), Dp.LeftMidEllipsis);
+                if (!(editingCell && editTableCol == 1))
+                    Dp.Text(g, rawText, UiFonts.MonoSmall, ink, new RectangleF(col2, row.Y, col3 - col2 - 6f, 27f), Dp.LeftMidEllipsis);
                 Dp.Text(g, kind, UiFonts.Small, kindInk, new RectangleF(col3, row.Y, Math.Max(10f, opLeft - col3 - 6f), 27f), Dp.LeftMidEllipsis);
                 if (deleted)
-                    Dp.Line(g, theme.Disabled, row.X + 10f, row.Y + row.Height / 2f, opLeft - 10f, row.Y + row.Height / 2f, 1.3f);
+                {
+                    // 分段删除线：仅覆盖每列文字自身宽度，不穿过列间空白区。
+                    SizeF posSize = g.MeasureString(posText, UiFonts.MonoSmall);
+                    SizeF rawSize = g.MeasureString(rawText, UiFonts.MonoSmall);
+                    SizeF kindSize = g.MeasureString(kind, UiFonts.Small);
+                    float strikeY = row.Y + row.Height / 2f;
+                    float posX = row.X + 10f, rawX = col2, kindX = col3;
+                    float strikePosW = Math.Min(posSize.Width, Math.Max(0f, col2 - posX - 4f));
+                    float strikeRawW = Math.Min(rawSize.Width, Math.Max(0f, col3 - rawX - 6f));
+                    float strikeKindW = Math.Min(kindSize.Width, Math.Max(0f, opLeft - kindX - 6f));
+                    using (Pen strike = new Pen(theme.Disabled, 1f))
+                    {
+                        g.DrawLine(strike, posX, strikeY, posX + strikePosW, strikeY);
+                        g.DrawLine(strike, rawX, strikeY, rawX + strikeRawW, strikeY);
+                        g.DrawLine(strike, kindX, strikeY, kindX + strikeKindW, strikeY);
+                    }
+                }
 
                 RectangleF trashR = new RectangleF(rightEdge - 26f, row.Y + actionYOff, 26f, 26f);
                 RectangleF revertR = new RectangleF(trashR.X - 4f - 26f, row.Y + actionYOff, 26f, 26f);
-                if (editingRow && (editTableCol == 0 || editTableCol == 1) && activeField == "tableCell" && activeInput != null)
+                if (editingCell)
                 {
                     RectangleF cell = editTableCol == 0 ? new RectangleF(row.X + 4f, row.Y + 2f, col2 - row.X - 8f, 23f)
                                                         : new RectangleF(col2 + 2f, row.Y + 2f, col3 - col2 - 4f, 23f);
@@ -321,6 +356,7 @@ namespace StrokeController
             // 仅表格数据行区域内部滚动条（默认 6 行无需滚动）。
             if (points.Count > visRows)
             {
+                int maxFirst = Math.Max(0, points.Count - visRows);
                 float trackX = table.Right - 10f, trackY = table.Y + 33f, trackW = 6f, trackH = Math.Max(12f, table.Height - 37f);
                 calTableScrollTrack = new RectangleF(trackX, trackY, trackW, trackH);
                 calTableThumbH = Math.Max(24f, trackH * Math.Min(1f, (float)visRows / points.Count));
@@ -331,9 +367,9 @@ namespace StrokeController
             }
             else calTableScrollTrack = RectangleF.Empty;
 
-            // 固定底部状态 + 清空/保存操作栏。
-            Dp.Text(g, savedValueText, UiFonts.Small, savedColor, x + 2f, barTop, W - 4f, 18f, Dp.LeftMidEllipsis);
-            float btnY = body.Bottom - 40f;
+            // 底部状态 + 清空/保存操作栏：仅在存在未保存草稿时绘制琥珀色提示，无草稿时静默隐藏。
+            if (showSavedBadge)
+                Dp.Text(g, "● 有未保存更改", UiFonts.Small, theme.Warning, x + 2f, savedTop, W - 4f, 18f, Dp.LeftMidEllipsis);
             float btnGap = 8f;
             float clearW = (W - btnGap) * 0.30f;
             RectangleF clearR = new RectangleF(x, btnY, clearW, 40f);
@@ -349,14 +385,20 @@ namespace StrokeController
 
         private void DrawCalibrationIconButton(Graphics g, string id, RectangleF r, string icon, Color ink, Color fill, Color hoverInk, Color hoverFill, bool alwaysFill, Action onClick, bool enabled)
         {
-            bool hover = enabled && hoverId == id;
-            GraphicsState zoom = BeginButtonHover(g, id, r, enabled);
-            if (alwaysFill)
-                Dp.FillRound(g, r, 8f, hover ? CanvasTheme.Blend(fill, hoverFill, 0.35f) : fill);
-            else if (hover)
-                Dp.FillRound(g, r, 8f, hoverFill);
-            Dp.Icon(g, icon, r.X + 4f, r.Y + 4f, 18f, hover ? hoverInk : ink);
-            if (zoom != null) g.Restore(zoom);
+            float mix = enabled ? HoverMix(id) : 0f;
+            Color targetFill = alwaysFill ? CanvasTheme.Blend(fill, hoverFill, 0.35f) : hoverFill;
+            Color paintFill;
+            if (alwaysFill) paintFill = CanvasTheme.Blend(fill, targetFill, mix);
+            else paintFill = mix <= 0f ? Color.Transparent : Color.FromArgb((int)Math.Round(hoverFill.A * mix), hoverFill.R, hoverFill.G, hoverFill.B);
+            // 表格内小图标按钮 Hover 平滑放大至 1.08f，按下缩至 0.98f，围绕自身中心做局部矩阵缩放，命中框保持布局原尺寸。
+            GraphicsState iconState = BeginButtonTransform(g, id, r, enabled, 1.08f);
+            if (paintFill.A > 0) Dp.FillRound(g, r, 8f, paintFill);
+            Color paintInk = enabled ? CanvasTheme.Blend(ink, hoverInk, mix) : ink;
+            if (icon == "undo")
+                Dp.DrawUndoIcon(g, paintInk, r.X + r.Width / 2f, r.Y + r.Height / 2f, 15f, 1.6f);
+            else
+                Dp.Icon(g, icon, r.X + 4f, r.Y + 4f, 18f, paintInk);
+            if (iconState != null) g.Restore(iconState);
             if (enabled && onClick != null) AddRegion(id, r, onClick, null, null, false);
         }
 
@@ -366,7 +408,7 @@ namespace StrokeController
             Dp.Text(g, title, UiFonts.Strong, theme.Text, new RectangleF(r.X + 10f, r.Y + 6f, r.Width - 70f, 22f), Dp.LeftMid);
             Dp.Text(g, status, UiFonts.Small, theme.Muted, new RectangleF(r.X + 10f, r.Y + 27f, r.Width - 66f, 21f), Dp.LeftMidEllipsis);
             RectangleF br = new RectangleF(r.Right - 54f, r.Y + (r.Height - 28f) / 2f, 46f, 28f);
-            DrawButton(g, buttonId, br, "采集", null, BtnTone.Outline, buttonEnabled, delegate { CapturePoint(minimum ? "CAL_MIN" : "CAL_MAX"); }, 14f, UiFonts.Small, false, null, false, null, theme.Surface);
+            DrawButton(g, buttonId, br, "采集", null, BtnTone.EndpointCapsule, buttonEnabled, delegate { CapturePoint(minimum ? "CAL_MIN" : "CAL_MAX"); }, 14f, UiFonts.Small, false, null, false, null, theme.Surface);
         }
 
         private int lastCalRow = -1, lastCalCol = -1; private int lastCalClickTick;
@@ -393,7 +435,7 @@ namespace StrokeController
             float trackY = calTableScrollTrack.Y, trackH = calTableScrollTrack.Height, h = calTableThumbH;
             float range = Math.Max(1f, trackH - h);
             float top = Math.Max(0f, Math.Min(range, pointerY - trackY - h / 2f));
-            calFirstRow = (int)Math.Round(top / range * maxFirst);
+            SetCalibrationFirstRow((int)Math.Round(top / range * maxFirst));
             calTableThumbY = trackY + (float)calFirstRow / maxFirst * range;
             scrollDragOffset = pointerY - calTableThumbY;
             dragKind = "tableScroll"; RequestFrame();
@@ -402,82 +444,166 @@ namespace StrokeController
         // ---------------- Settings page ----------------
         private void PaintSettings(Graphics g, RectangleF body)
         {
-            float x = body.X, W = body.Width, y = body.Y;
-            Dp.Text(g, "临时应用可试用参数，保存到控制板后断电保留。", UiFonts.Small, theme.Muted, x, y, W, 24f, Dp.LeftMidEllipsis);
-            y += 30f;
-            PaintSettingsHeader(g, x, y, W, 0, "位置参数");
-            y += 36f;
-            if (settingsOpenGroup == 0)
-            {
-                y = PaintSettingRow(g, x, y, W, "实际总行程", spanBox);
-                y = PaintSettingRow(g, x, y, W, "接近距离", nearDistanceBox);
-                y = PaintSettingRow(g, x, y, W, "到位容差", toleranceBox);
-                y += 2f;
-            }
-            y += 8f;
-            PaintSettingsHeader(g, x, y, W, 1, "运动参数");
-            y += 36f;
-            if (settingsOpenGroup == 1)
-            {
-                y = PaintSettingRow(g, x, y, W, "PWM 运行速度", speedBox);
-                y = PaintSettingRow(g, x, y, W, "接近 PWM", nearPwmBox);
-                y = PaintToggleRow(g, x, y, W, "反转电机伸出方向");
-                y += 2f;
-            }
-            y += 8f;
-            PaintSettingsHeader(g, x, y, W, 2, "电流保护");
-            y += 36f;
-            if (settingsOpenGroup == 2)
-            {
-                y = PaintSettingRow(g, x, y, W, "电流保护阈值估算", limitBox);
-                y = PaintSettingRow(g, x, y, W, "启动过流延时", startupDelayBox);
-                y = PaintSettingRow(g, x, y, W, "持续过流确认时间", overCurrentConfirmBox);
-                y += 2f;
-            }
-            y += 8f;
-            float gap = 10f, bw = (W - gap) / 2f;
-            RectangleF applyR = new RectangleF(x, y, bw, 40f);
-            RectangleF saveR = new RectangleF(x + bw + gap, y, bw, 40f);
+            float x = body.X, W = body.Width;
+            float btnY = body.Bottom - 40f;
+            float hintTop = btnY - 22f;
+            settingsHintRect = new RectangleF(x, hintTop, W, 18f);
             bool hasDraft = HasDraft;
-            BtnTone applyTone = applyEmphasized ? BtnTone.Primary : hasDraft ? BtnTone.PrimaryOutline : BtnTone.Inactive;
-            DrawButton(g, "applySettings", applyR, "应用（临时生效）", null, applyTone, applyEnabled, ApplySettings, 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
-            BtnTone saveTone = settingsSaveEmphasized ? BtnTone.Primary : hasDraft ? BtnTone.PrimaryOutline : BtnTone.Inactive;
-            DrawButton(g, "saveSettings", saveR, hasDraft ? "应用并保存" : "保存到控制板", null, saveTone, settingsSaveEnabled, SaveSettings, 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
-            y += 46f;
-            Dp.Text(g, draftHintText, UiFonts.Small, draftHintColor, x, y, W, 20f, Dp.LeftMidEllipsis);
+            bool flashDirty = device != null && device.Dirty == 1;
+            settingsHintVisible = hasDraft || flashDirty || HasCalibrationChanges;
+            if (settingsHintVisible)
+                Dp.Text(g, draftHintText, UiFonts.Small, draftHintColor, settingsHintRect, Dp.LeftMidEllipsis);
+
+            // 废除手风琴：3 组固定展开的容器自上而下平铺，均匀填满 Tab 栏与底部按钮栏之间的高度。
+            const float groupGap = 11f;
+            float groupsTop = body.Y;
+            float groupsBottom = hintTop - 6f;
+            float groupH = Math.Max(112f, (groupsBottom - groupsTop - groupGap * 2f) / 3f);
+            paramTileRects.Clear();
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop, W, groupH), 0, "位置参数");
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop + groupH + groupGap, W, groupH), 1, "运动参数");
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop + (groupH + groupGap) * 2f, W, groupH), 2, "电流保护");
+
+            float gap = 10f, bw = (W - gap) / 2f;
+            settingsApplyRect = new RectangleF(x, btnY, bw, 40f);
+            settingsSaveRect = new RectangleF(x + bw + gap, btnY, bw, 40f);
+            BtnTone applyTone = hasDraft ? BtnTone.SoftPrimary : BtnTone.Inactive;
+            BtnTone saveTone = (hasDraft || settingsSaveEmphasized) ? BtnTone.Primary : BtnTone.Inactive;
+            DrawButton(g, "applySettings", settingsApplyRect, "应用 (临时生效)", null, applyTone, applyEnabled, ApplySettings,
+                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "saveSettings", settingsSaveRect, hasDraft ? "应用并保存" : "保存到控制板", null, saveTone, settingsSaveEnabled, SaveSettings,
+                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
         }
-        private void PaintSettingsHeader(Graphics g, float x, float y, float W, int index, string title)
+
+        private void PaintSettingsGroup(Graphics g, RectangleF r, int index, string title)
         {
-            RectangleF hr = new RectangleF(x, y, W, 36f);
-            string id = "settingsHeader" + index;
-            bool hover = hoverId == id;
-            GraphicsState zoom = BeginButtonHover(g, id, hr, true);
-            Dp.Round(g, hr, 12f, hover ? theme.ControlHover : theme.Surface, Color.FromArgb(theme.IsLight ? 255 : 110, theme.Line), 1f);
-            Dp.Text(g, title, UiFonts.Strong, theme.Text, x + 12f, y, W - 48f, 36f, Dp.LeftMid);
-            Dp.Icon(g, settingsOpenGroup == index ? "up" : "down", x + W - 27f, y + 10f, 15f, theme.Muted);
-            if (zoom != null) g.Restore(zoom);
-            AddRegion(id, hr, delegate { ToggleSettingsGroup(index); });
+            settingsGroupRects[index] = r;
+            Color groupFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x24, 0x25, 0x28);
+            Color groupLine = theme.IsLight ? Color.FromArgb(0xE8, 0xEA, 0xED) : Color.FromArgb(0x35, 0x37, 0x3A);
+            Dp.Round(g, r, 14f, groupFill, groupLine, 1f);
+            Dp.Text(g, title, UiFonts.SettingsGroup, theme.Text, new RectangleF(r.X + 12f, r.Y + 7f, r.Width - 24f, 22f), Dp.LeftMidEllipsis);
+
+            float padX = 10f, tileGap = 8f;
+            float innerW = r.Width - padX * 2f;
+            float colW = (innerW - tileGap * 2f) / 3f;
+            float tileH = r.Height >= 112f ? 64f : 60f;
+            float tileY = r.Y + Math.Min(39f, Math.Max(31f, r.Height - tileH - 8f));
+            float x0 = r.X + padX;
+            if (index == 0)
+            {
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "span", "实际总行程", spanBox, "mm", false);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearDistance", "接近距离", nearDistanceBox, "mm", false);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "tolerance", "到位容差", toleranceBox, "mm", false);
+            }
+            else if (index == 1)
+            {
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "speed", "PWM 运行速度", speedBox, "%", false);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearPwm", "接近 PWM", nearPwmBox, "%", false);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "invertToggle", "反转电机伸出方向", null, "", true);
+            }
+            else
+            {
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "limit", "电流保护阈值估算", limitBox, "mA", false);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "startupDelay", "启动过流延时", startupDelayBox, "ms", false);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "overCurrentConfirm", "持续过流确认时间", overCurrentConfirmBox, "ms", false);
+            }
         }
-        private float PaintSettingRow(Graphics g, float x, float y, float W, string label, InputField field)
+
+        private void PaintParamTile(Graphics g, RectangleF r, string id, string label, InputField field, string unit, bool isToggle)
         {
-            const float rowH = 36f;
-            Dp.Text(g, label, UiFonts.Small, settingsFieldsEnabled ? theme.Text : theme.Disabled, new RectangleF(x + 2f, y, W - 138f, rowH), Dp.LeftMidEllipsis);
-            RectangleF fr = new RectangleF(x + W - 128f, y + 4f, 128f, 28f);
-            DrawField(g, field.Id, fr, field, FieldEditable(field.Id), null, false, 14f);
-            Dp.Line(g, theme.TableRule, x, y + rowH - 0.5f, x + W, y + rowH - 0.5f, 1f);
-            return y + rowH;
-        }
-        private float PaintToggleRow(Graphics g, float x, float y, float W, string label)
-        {
-            const float rowH = 40f;
-            RectangleF row = new RectangleF(x, y, W, rowH);
-            bool hover = hoverId == "invertToggle" && settingsFieldsEnabled;
-            if (hover) Dp.FillRound(g, new RectangleF(x - 4f, y + 2f, W + 8f, rowH - 4f), 9f, CanvasTheme.Alpha(theme.ControlHover, 0.55f));
-            Dp.Text(g, label, UiFonts.Small, settingsFieldsEnabled ? theme.Text : theme.Disabled, new RectangleF(x + 2f, y, W - 60f, rowH), Dp.LeftMid);
-            RectangleF tr = new RectangleF(x + W - 46f, y + 8f, 44f, 24f);
-            DrawToggle(g, tr, invertChecked, settingsFieldsEnabled);
-            if (settingsFieldsEnabled) AddRegion("invertToggle", row, ToggleInvert);
-            return y + rowH;
+            paramTileRects[id] = r;
+            bool enabled = isToggle ? settingsFieldsEnabled : FieldEditable(id);
+            bool active = isToggle ? activeField == "invert" : activeField == id;
+            bool dirty = SettingTileDirty(isToggle ? "invert" : id);
+            float mix = enabled ? HoverMix(id) : 0f;
+            Color fill = theme.IsLight ? Color.White : Color.FromArgb(0x30, 0x31, 0x34);
+            Color hoverFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x3C, 0x40, 0x43);
+            Color line = theme.IsLight ? Color.FromArgb(0xDA, 0xDC, 0xE0) : Color.FromArgb(0x3C, 0x40, 0x43);
+            if (!enabled)
+            {
+                fill = CanvasTheme.Blend(theme.Panel, fill, 0.36f);
+                line = CanvasTheme.Blend(theme.Panel, line, 0.45f);
+            }
+            else if (mix > 0f)
+            {
+                fill = CanvasTheme.Blend(fill, hoverFill, mix);
+                line = CanvasTheme.Blend(line, HoverLineColor(line), mix);
+            }
+            float borderW = 1f;
+            if (active && enabled) { line = theme.Primary; borderW = 1.8f; }
+            else if (dirty) { line = enabled ? theme.Warning : CanvasTheme.Blend(theme.Panel, theme.Warning, 0.45f); borderW = 1.5f; }
+
+            GraphicsState anim = BeginButtonTransform(g, id, r, enabled, settingsTileHoverScale);
+            Dp.Round(g, r, 12f, fill, line, borderW);
+            float padX = 12f;
+            Dp.Text(g, label, UiFonts.StatLabel, enabled ? theme.Muted : theme.Disabled,
+                new RectangleF(r.X + padX, r.Y + 8f, Math.Max(10f, r.Width - padX - 6f), 18f), Dp.LeftMidEllipsis);
+            if (dirty)
+            {
+                using (Brush dot = new SolidBrush(enabled ? theme.Warning : CanvasTheme.Blend(fill, theme.Warning, 0.48f)))
+                    g.FillEllipse(dot, r.Right - 15f, r.Y + 10.5f, 6f, 6f);
+            }
+
+            if (isToggle)
+            {
+                float rowCenter = r.Bottom - 18f;
+                string state = invertChecked ? "已反转" : "默认正向";
+                Dp.Text(g, state, UiFonts.ParamState, enabled ? theme.Text : theme.Disabled,
+                    new RectangleF(r.X + padX, rowCenter - 13f, Math.Max(10f, r.Width - padX * 2f - 48f), 26f), Dp.LeftMidEllipsis);
+                RectangleF tr = new RectangleF(r.Right - padX - 40f, rowCenter - 11f, 40f, 22f);
+                DrawToggle(g, tr, invertChecked, enabled);
+            }
+            else
+            {
+                bool hasText = field != null && !String.IsNullOrEmpty(field.Text);
+                string text = hasText ? field.Text : "--";
+                decimal mm;
+                if (hasText && unit == "mm" && (!active || selectAll) && TryNumber(field, 0m, 500m, 3, out mm))
+                    text = Mm(mm);
+                Font vf = UiFonts.ParamValue;
+                float tx = r.X + padX;
+                float baselineY = r.Bottom - 11f;
+                SizeF ts = Dp.Measure(g, text, vf);
+                Color valueInk = hasText && enabled ? theme.Text : theme.Disabled;
+                if (active && selectAll && hasText)
+                {
+                    float selW = Math.Min(r.Width - padX * 2f, ts.Width + 9f);
+                    Dp.FillRound(g, new RectangleF(tx - 4f, r.Bottom - 30f, selW, 25f), 5f, SelectionFill());
+                    DrawBaselineText(g, text, vf, theme.OnAction, tx, baselineY);
+                }
+                else
+                {
+                    DrawBaselineText(g, text, vf, valueInk, tx, baselineY);
+                    if (active && paintedCaret)
+                    {
+                        int cp = Math.Max(0, Math.Min(caretPos, field.Text.Length));
+                        float pw = Dp.Measure(g, field.Text.Substring(0, cp), vf).Width;
+                        float cx = tx + pw;
+                        if (cx < r.Right - padX) Dp.Line(g, theme.Primary, cx, r.Y + 35f, cx, r.Bottom - 10f, 1.4f);
+                    }
+                }
+                if (!String.IsNullOrEmpty(unit))
+                {
+                    float uw = Dp.Measure(g, unit, UiFonts.ParamUnit).Width;
+                    DrawBaselineText(g, unit, UiFonts.ParamUnit, enabled ? theme.Muted : theme.Disabled, r.Right - padX - uw, baselineY);
+                }
+            }
+            if (anim != null) g.Restore(anim);
+
+            if (enabled)
+            {
+                if (isToggle)
+                {
+                    AddRegion("invertToggle", r, delegate { SetActiveField("invert"); ToggleInvert(); });
+                    focusOrder.Add("invert");
+                }
+                else
+                {
+                    string fieldId = id;
+                    AddRegion(fieldId, r, null, delegate { SetActiveField(fieldId); }, null, true);
+                    focusOrder.Add(fieldId);
+                }
+            }
         }
 
         // ---------------- Serial monitor page ----------------
@@ -504,7 +630,7 @@ namespace StrokeController
             monitorScrollBack = Math.Max(0, Math.Min(monitorMaxBack, monitorScrollBack));
             int end = n - monitorScrollBack, start = Math.Max(0, end - vis), count = Math.Min(vis, end - start);
             GraphicsState st = g.Save();
-            g.SetClip(inner, CombineMode.Intersect);
+            g.SetClip(new RectangleF(inner.X - 8f, inner.Y, inner.Width + 16f, inner.Height), CombineMode.Intersect);
             for (int i = 0; i < count; i++)
             {
                 string line = raw[start + i];
@@ -567,6 +693,102 @@ namespace StrokeController
             RectangleF confirmR = new RectangleF(x0 + cancelW + gap, y, confirmW, 38f);
             DrawButton(g, "confirmCancel", cancelR, "取消", null, BtnTone.Neutral, true, CancelCurrentDialog, 999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
             DrawButton(g, "confirmOk", confirmR, ConfirmationVerb, null, ConfirmationDanger ? BtnTone.Danger : BtnTone.Primary, confirmEnabled && (!ConfirmationIsMeasure || MeasurePositionValid), ConfirmCurrentDialog, 999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+        }
+
+        // 覆盖已有标定点：全窗口半透明遮罩 + 窗口正中央 410×204 双卡对比模态弹窗。
+        private void PaintOverwriteModal(Graphics g)
+        {
+            float w = winW, h = winH;
+            Color scrim = theme.IsLight ? Color.FromArgb(90, 32, 33, 36) : Color.FromArgb(145, 0, 0, 0);
+            using (Brush sb = new SolidBrush(scrim)) g.FillRectangle(sb, 0f, 0f, w, h);
+            AddRegion("modalScrim", new RectangleF(0f, 0f, w, h), null, null, null, false);
+
+            float modalW = 410f, modalH = 204f;
+            RectangleF card = new RectangleF((w - modalW) / 2f, (h - modalH) / 2f, modalW, modalH);
+            overwriteModalRect = card;
+
+            // 柔和阴影：多层低透明度圆角底影，不引入额外位图；浅色模式最大 Alpha 严格控制在 26 以内。
+            int shadowMax = theme.IsLight ? 16 : 24;
+            int shadowStep = theme.IsLight ? 3 : 5;
+            for (int i = 1; i <= 4; i++)
+            {
+                float spread = i * 2.2f;
+                int alpha = shadowMax - i * shadowStep;
+                RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
+                Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+            }
+            Color cardBorder = theme.IsLight ? theme.Line : Color.FromArgb(95, 99, 104);
+            Dp.Round(g, card, 18f, theme.Panel, cardBorder, 1f);
+
+            const float pad = 20f;
+            // 第 1 层：标题行（琥珀色警示块 + 15pt 加粗标题 + 右侧位置胶囊）。
+            RectangleF iconBox = new RectangleF(card.X + pad, card.Y + pad, 28f, 28f);
+            Color amberFill = theme.IsLight ? Color.FromArgb(0xFE, 0xF7, 0xE0) : CanvasTheme.Alpha(theme.Warning, 0.20f);
+            Dp.FillRound(g, iconBox, 8f, amberFill);
+            Color amberInk = theme.Warning;
+            float icx = iconBox.X + iconBox.Width / 2f, icy = iconBox.Y + iconBox.Height / 2f;
+            using (Pen ep = new Pen(amberInk, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                g.DrawLine(ep, icx, icy - 6f, icx, icy + 1f);
+            using (Brush eb = new SolidBrush(amberInk)) g.FillEllipse(eb, icx - 1.4f, icy + 4.2f, 2.8f, 2.8f);
+
+            string posText = Mm(Distance.Mm(confirmationPositionUm)) + " mm";
+            SizeF pillSize = Dp.Measure(g, posText, UiFonts.ModalPill);
+            float pillW = pillSize.Width + 24f, pillH = 26f;
+            RectangleF pill = new RectangleF(card.Right - pad - pillW, card.Y + pad + 1f, pillW, pillH);
+            Dp.FillRound(g, pill, pillH / 2f, theme.AccentSoft);
+            Dp.Text(g, posText, UiFonts.ModalPill, theme.Primary, pill, Dp.CenterMid);
+
+            RectangleF titleRect = new RectangleF(iconBox.Right + 10f, card.Y + pad, Math.Max(80f, pill.X - iconBox.Right - 20f), 28f);
+            Dp.Text(g, "覆盖已有标定点？", UiFonts.ModalTitle, theme.Text, titleRect, Dp.LeftMidEllipsis);
+
+            // 第 2 层：左右双卡对比区，总高 78px（44% / 12% / 44%）。
+            float compareY = card.Y + 58f, compareH = 78f;
+            float areaX = card.X + pad, areaW = modalW - pad * 2f;
+            float oldW = areaW * 0.44f, midW = areaW * 0.12f, newW = areaW * 0.44f;
+            RectangleF oldCard = new RectangleF(areaX, compareY, oldW, compareH);
+            RectangleF midRect = new RectangleF(oldCard.Right, compareY, midW, compareH);
+            RectangleF newCard = new RectangleF(midRect.Right, compareY, newW, compareH);
+            overwriteOldCardRect = oldCard; overwriteNewCardRect = newCard;
+
+            Dp.FillRound(g, oldCard, 12f, theme.IsLight ? Color.FromArgb(0xF1, 0xF3, 0xF4) : Color.FromArgb(0x20, 0x21, 0x24));
+            Dp.Text(g, "原标定值 (ADC)", UiFonts.ModalLabel, theme.Muted, new RectangleF(oldCard.X + 12f, oldCard.Y + 9f, oldCard.Width - 24f, 18f), Dp.LeftMid);
+            string oldText = confirmationOldAdc.ToString(CultureInfo.InvariantCulture);
+            RectangleF oldNumRect = new RectangleF(oldCard.X + 12f, oldCard.Y + 26f, oldCard.Width - 24f, 42f);
+            Dp.Text(g, oldText, UiFonts.ModalOldValue, theme.Muted, oldNumRect, Dp.LeftMid);
+            SizeF oldTextSize = Dp.Measure(g, oldText, UiFonts.ModalOldValue);
+            using (Pen strike = new Pen(theme.Muted, 1f))
+            {
+                float sw = Math.Min(oldTextSize.Width, oldNumRect.Width);
+                float sy = oldNumRect.Y + oldNumRect.Height / 2f - 1f;
+                g.DrawLine(strike, oldNumRect.X, sy, oldNumRect.X + sw, sy);
+            }
+
+            // 箭头下移对齐左右新旧 ADC 大数字的几何中心（两张数字矩形中心均在 compareY + 47）。
+            float acx = midRect.X + midRect.Width / 2f, acy = compareY + 47f;
+            using (Pen arrow = new Pen(theme.Muted, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawLine(arrow, acx - 8.5f, acy, acx + 8.5f, acy);
+                g.DrawLines(arrow, new PointF[]
+                {
+                    new PointF(acx + 4f, acy - 4.6f),
+                    new PointF(acx + 8.5f, acy),
+                    new PointF(acx + 4f, acy + 4.6f)
+                });
+            }
+
+            Dp.Round(g, newCard, 12f, theme.AccentSoft, theme.Primary, 1f);
+            int delta = confirmationNewAdc - confirmationOldAdc;
+            Dp.Text(g, "新标定值 (ADC)", UiFonts.ModalLabel, theme.Primary, new RectangleF(newCard.X + 12f, newCard.Y + 9f, newCard.Width * 0.6f, 18f), Dp.LeftMid);
+            string deltaText = (delta > 0 ? "+" : "") + delta.ToString(CultureInfo.InvariantCulture);
+            Dp.Text(g, deltaText, UiFonts.ModalDelta, theme.Primary, new RectangleF(newCard.X + newCard.Width * 0.55f, newCard.Y + 9f, newCard.Width * 0.45f - 12f, 18f), Dp.RightMid);
+            Dp.Text(g, confirmationNewAdc.ToString(CultureInfo.InvariantCulture), UiFonts.ModalNewValue, theme.Primary, new RectangleF(newCard.X + 12f, newCard.Y + 24f, newCard.Width - 24f, 46f), Dp.LeftMid);
+
+            // 第 4 层：底部右对齐胶囊按钮（移除辅助说明行后，弹窗总高收紧至 204）。
+            float btnY = card.Bottom - pad - 36f;
+            RectangleF confirmR = new RectangleF(card.Right - pad - 108f, btnY, 108f, 36f);
+            RectangleF cancelR = new RectangleF(confirmR.X - 10f - 84f, btnY, 84f, 36f);
+            DrawButton(g, "confirmCancel", cancelR, "取消", null, BtnTone.Neutral, true, CancelCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
+            DrawButton(g, "confirmOk", confirmR, "确认覆盖", null, BtnTone.Primary, confirmEnabled, ConfirmCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
         }
     }
 }

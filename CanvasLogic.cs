@@ -8,6 +8,86 @@ using System.Windows.Forms;
 
 namespace StrokeController
 {
+    // 固定容量环形字节流缓冲区：跨 DataReceived 分片完整拼接帧，按 \n 切行，禁止按单次事件截断多点标定帧。
+    internal sealed class SerialRingBuffer
+    {
+        private readonly byte[] buffer;
+        private int head, tail, count;
+        private bool discardingUntilNewline;
+        internal SerialRingBuffer(int capacity)
+        {
+            if (capacity < 6000) capacity = 6000;
+            buffer = new byte[capacity];
+        }
+        internal int Count { get { return count; } }
+        internal void Clear() { head = tail = count = 0; discardingUntilNewline = false; }
+        internal void Append(byte[] data, int offset, int length)
+        {
+            if (data == null || length <= 0) return;
+            int end = Math.Min(data.Length, offset + length);
+            for (int i = offset; i < end; i++)
+            {
+                byte b = data[i];
+                if (b == 13) continue; // 忽略全部 CR，兼容 CRLF/LF/分片边界
+                if (discardingUntilNewline)
+                {
+                    if (b == 10) discardingUntilNewline = false;
+                    continue;
+                }
+                if (b == 10)
+                {
+                    if (count >= buffer.Length)
+                    {
+                        // 环形缓冲满：丢弃最旧字节并继续保留换行，交由 TryReadLine 处理超长行。
+                        head = (head + 1) % buffer.Length;
+                        count--;
+                    }
+                    buffer[tail] = b; tail = (tail + 1) % buffer.Length; count++;
+                    continue;
+                }
+                if (count >= buffer.Length)
+                {
+                    // 无换行且缓冲溢出：丢弃当前未完成行，等待下一个换行重新同步。
+                    head = tail; count = 0; discardingUntilNewline = true;
+                    continue;
+                }
+                buffer[tail] = b; tail = (tail + 1) % buffer.Length; count++;
+            }
+        }
+        // 返回 true 表示已消费一条以 \n 结尾的记录；line 为 null 表示该行超过 4096 上限被整行丢弃。
+        internal bool TryReadLine(out string line)
+        {
+            line = null;
+            int newlineIndex = -1;
+            for (int i = 0; i < count; i++)
+            {
+                if (buffer[(head + i) % buffer.Length] == 10) { newlineIndex = i; break; }
+            }
+            if (newlineIndex < 0)
+            {
+                if (count > 4096)
+                {
+                    head = tail; count = 0; discardingUntilNewline = true;
+                }
+                return false;
+            }
+            if (newlineIndex > 4096)
+            {
+                head = (head + newlineIndex + 1) % buffer.Length;
+                count -= newlineIndex + 1;
+                line = null;
+                return true;
+            }
+            char[] chars = new char[newlineIndex];
+            for (int i = 0; i < newlineIndex; i++)
+                chars[i] = (char)buffer[(head + i) % buffer.Length];
+            head = (head + newlineIndex + 1) % buffer.Length;
+            count -= newlineIndex + 1;
+            line = new string(chars);
+            return true;
+        }
+    }
+
     internal sealed class InputField
     {
         internal readonly string Id, Unit;
@@ -42,9 +122,16 @@ namespace StrokeController
         private string suggestedPoint = "0.00", suggestedRaw = "0";
 
         private readonly Timer pollTimer = new Timer(), jogTimer = new Timer();
-        private readonly StringBuilder receiveBuffer = new StringBuilder();
+        private readonly object serialRxLock = new object();
+        private readonly SerialRingBuffer serialRing = new SerialRingBuffer(16384);
+        private int serialSession;
         private readonly Queue<PendingCommand> commandQueue = new Queue<PendingCommand>();
         private readonly List<CalibrationPoint> points = new List<CalibrationPoint>();
+        // 板上标定表快照（每次收到完整 CAL_LIST 后更新），与可编辑渲染源 points 解耦，用于自愈补读判断。
+        private readonly List<CalibrationPoint> boardPoints = new List<CalibrationPoint>();
+        private bool boardListSyncedOnce;
+        private readonly List<RectangleF> calRowRectCache = new List<RectangleF>();
+        private int lastCalibrationRowCount = -1;
         // Board baseline captured from CAL_LIST, keyed by working row object. Rows not present here are local additions.
         private readonly Dictionary<CalibrationPoint, CalibrationPoint> calBaseline = new Dictionary<CalibrationPoint, CalibrationPoint>();
         private readonly HashSet<CalibrationPoint> calSoftDeleted = new HashSet<CalibrationPoint>();
@@ -57,13 +144,25 @@ namespace StrokeController
         private DateTime pendingAt, lastTelemetryAt;
         private DateTime moveCommandAt, clearFaultAt;
         private Telemetry device;
-        private bool protocolMismatch, syncedSettings, needList, listReceived, discardLine, staleStopSent, demo, building = true, moveAckPending, clearFaultPending, serialError;
+        private bool protocolMismatch, syncedSettings, needList, listReceived, staleStopSent, demo, building = true, moveAckPending, clearFaultPending, serialError;
+        // 读取标定表状态机：连接后延迟 100ms 首读；350ms 未收完整回复自动重试最多 4 次；遥测自愈补读。
+        private const double CalListInitialDelayMs = 100.0;
+        private const double CalListRetryIntervalMs = 350.0;
+        private const int CalListMaxRetries = 4;
+        private const double CalListSelfHealCooldownMs = 1000.0;
+        private const float CalTableRowHeight = 27f;
+        private bool calListAwaitingList, calListAutoReadActive;
+        private int calListRetryCount;
+        private DateTime calListNextSendAt = DateTime.MinValue, calListSentAt = DateTime.MinValue, calListCooldownUntil = DateTime.MinValue;
+        internal float tableScrollOffset = 0f;
+        internal float tableMaxScroll = 0f;
         private string jogCommand, operation;
         private int demoDirty;
         private decimal demoPosition = 28.4m, demoTarget = -1m;
         private string demoState = "IDLE";
         private DateTime demoSettleAt;
         internal Action<string> TestWrite = null;
+        internal Action<Action> TestUiPost = null;
         internal bool TestConnected;
 
         // Port selection (canvas popup replaces the native ComboBox).
@@ -86,7 +185,7 @@ namespace StrokeController
         internal Color linkColor = Color.Gray, linkPillFill = Color.Gray;
         internal string positionValueText = "—", targetStatText = "— mm", errorStatText = "— mm", rawStatText = "—", currentStatText = "— mA";
         internal string stateText = "未连接", feedbackQualityText = "", statusText = " ", calibrationText = "等待控制板标定表", savedText = "保存状态未知";
-        internal string percentText = "—", serialSummaryText = "串口未连接", trafficText = "", sessionBadgeText = "三端协议 V8";
+        internal string percentText = "—", serialSummaryText = "串口未连接", trafficText = "", sessionBadgeText = AppInfo.Version;
         internal string draftHintText = "等待控制板参数。", connectionHintText = "等待设备", endpointMinText = "等待板上标定", endpointMaxText = "等待板上标定";
         internal string moveText = "移动到目标位置", connectText = "连接实机", feedbackText = "", savedValueText = "保存状态未知";
         internal Color motionColor = Color.Gray, stateColor = Color.Gray, qualityColor = Color.Gray, statusColor = Color.Gray;
@@ -94,7 +193,11 @@ namespace StrokeController
         internal bool feedbackError;
         internal bool targetError;
         internal bool moveEnabled, jogExtendEnabled, jogRetractEnabled, gaugeInteractive = true;
-        internal bool stopEnabled, portEnabled = true, refreshEnabled = true, connectEnabled = true, clearFaultEnabled, clearFaultDanger;
+        internal bool stopEnabled, portEnabled = true, refreshEnabled = true, connectEnabled = true, clearFaultEnabled, clearFaultDanger, clearFaultHidden;
+        private bool clearFaultFadeActive, clearFaultSawFaultTelemetryAfterRequest;
+        private int clearFaultFadeStarted;
+        internal float clearFaultAlpha = 1f, clearFaultOffsetX = 0f;
+        internal RectangleF clearFaultRect = RectangleF.Empty;
         internal bool applyEnabled, saveEnabled, settingsSaveEnabled, applyEmphasized, settingsSaveEmphasized;
         internal bool captureEnabled, calMinEnabled, calMaxEnabled, clearCalEnabled, addPointEnabled, saveCalEnabled;
         internal bool canEditPoints, settingsFieldsEnabled = true, pointFieldsEnabled = true, confirmEnabled = true;
@@ -108,12 +211,14 @@ namespace StrokeController
         internal DateTime lastEditTick;
         internal int editTableRow = -1, editTableCol = -1;
         private string confirmationTitle = "", confirmationText = "", confirmationVerb = "确认";
-        internal bool confirmationMeasureActive, confirmationDanger;
+        internal bool confirmationMeasureActive, confirmationDanger, confirmationOverwriteActive;
         private bool confirmationActive;
         private Action<DialogResult> confirmationAnswer;
         private Action<DialogResult, decimal> confirmationMeasureAnswer;
         private int confirmationMeasureRaw, confirmationMeasureLow, confirmationMeasureHigh;
+        private int confirmationPositionUm, confirmationOldAdc, confirmationNewAdc;
         private decimal confirmationMeasureValue, confirmationMeasureMaxMm = 500m;
+        private RectangleF overwriteModalRect = RectangleF.Empty, overwriteOldCardRect = RectangleF.Empty, overwriteNewCardRect = RectangleF.Empty;
         internal string toastText = "";
         internal bool toastError;
         internal DateTime toastUntil = DateTime.MinValue;
@@ -158,6 +263,24 @@ namespace StrokeController
             }
         }
         private static string Mm(decimal value) { return Distance.Display(value); }
+        internal bool SettingTileDirty(string id)
+        {
+            if (device == null) return false;
+            decimal value;
+            switch (id)
+            {
+                case "span": return !TryNumber(spanBox, 1m, 500m, 3, out value) || value != Distance.Mm(device.Span);
+                case "nearDistance": return !TryNumber(nearDistanceBox, 0.001m, 10m, 3, out value) || value != Distance.Mm(device.NearTargetUm);
+                case "tolerance": return !TryNumber(toleranceBox, 0m, 5m, 3, out value) || value != Distance.Mm(device.Tolerance);
+                case "speed": return !TryNumber(speedBox, 25m, 100m, 0, out value) || value != device.Speed;
+                case "nearPwm": return !TryNumber(nearPwmBox, 25m, 100m, 0, out value) || value != device.NearTargetDuty;
+                case "invert": return invertChecked != (device.Invert == 1);
+                case "limit": return !TryNumber(limitBox, 0m, 1200m, 0, out value) || value != device.Limit;
+                case "startupDelay": return !TryStartupDelay(startupDelayBox, out value) || value != device.StartupDelayMs;
+                case "overCurrentConfirm": return !TryStartupDelay(overCurrentConfirmBox, out value) || value != device.OverCurrentConfirmMs;
+            }
+            return false;
+        }
         private static bool TryNumber(InputField box, decimal minimum, decimal maximum, int decimals, out decimal value)
         {
             value = 0m;
@@ -237,8 +360,10 @@ namespace StrokeController
             try
             {
                 serial = new SerialPort(SelectedPortName, 115200, Parity.None, 8, StopBits.One);
-                serial.Handshake = Handshake.None; serial.ReadTimeout = 20; serial.WriteTimeout = 100; serial.Open();
+                serial.Handshake = Handshake.None; serial.ReadTimeout = 20; serial.WriteTimeout = 100;
                 ResetSession(); BeginWireSession(); needList = false;
+                serial.DataReceived += OnSerialDataReceived;
+                serial.Open();
                 if (WriteCommand("PING", true))
                 { Feedback("串口已打开，等待控制板状态…", false); Log("已连接 " + serial.PortName + "，115200 8N1。"); }
             }
@@ -248,11 +373,17 @@ namespace StrokeController
         private void ResetSession()
         {
             FinishConfirmation(DialogResult.Cancel);
-            CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false; needList = false;
-            moveAckPending = false; clearFaultPending = false;
-            receiveBuffer.Length = 0; discardLine = false;
+            CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
+            StopCalibrationListAutoRead();
+            calListCooldownUntil = DateTime.MinValue;
+            moveAckPending = false; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false; clearFaultSawFaultTelemetryAfterRequest = false;
+            clearFaultAlpha = 1f; clearFaultOffsetX = 0f; clearFaultRect = RectangleF.Empty;
+            lock (serialRxLock) { serialSession++; serialRing.Clear(); }
             pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
-            points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); demoBoard.Clear(); listReceived = false; RenderPoints();
+            boardPoints.Clear(); boardListSyncedOnce = false;
+            points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); demoBoard.Clear(); listReceived = false;
+            tableScrollOffset = 0f; tableMaxScroll = 0f; calRowRectCache.Clear(); lastCalibrationRowCount = -1;
+            RenderPoints();
             sparkline.Clear(); gaugeValid = false; gaugeHasSpan = false; gaugeTarget = -1m; gaugePosition = 0m;
             editTableRow = editTableCol = -1;
             UpdateControls();
@@ -260,12 +391,61 @@ namespace StrokeController
         private void Disconnect(bool stop)
         {
             jogTimer.Stop(); jogCommand = null; CancelCommands(); if (stop && Connected) WriteCommand("STOP", false);
-            if (serial != null) { try { serial.Close(); } catch { } serial.Dispose(); serial = null; }
+            if (serial != null)
+            {
+                try { serial.DataReceived -= OnSerialDataReceived; } catch { }
+                try { serial.Close(); } catch { }
+                try { serial.Dispose(); } catch { }
+                serial = null;
+            }
             demo = false; TestConnected = false; serialError = false; ResetSession(); UpdateControls();
+        }
+        private void SyncClearFaultAnimation()
+        {
+            if (!Connected || device == null || device.Fault == "NONE")
+            {
+                clearFaultFadeActive = false;
+                clearFaultHidden = false;
+                clearFaultAlpha = 1f;
+                clearFaultOffsetX = 0f;
+                return;
+            }
+            if (clearFaultHidden)
+            {
+                clearFaultFadeActive = false;
+                clearFaultAlpha = 0f;
+                clearFaultOffsetX = 8f;
+                return;
+            }
+            if (!clearFaultFadeActive)
+            {
+                clearFaultAlpha = 1f;
+                clearFaultOffsetX = 0f;
+                return;
+            }
+            float t = 1f;
+            if (motionEnabled)
+            {
+                uint elapsed = unchecked((uint)(Environment.TickCount - clearFaultFadeStarted));
+                t = Math.Max(0f, Math.Min(1f, elapsed / 320f));
+            }
+            if (t >= 1f)
+            {
+                clearFaultFadeActive = false;
+                clearFaultHidden = true;
+                clearFaultAlpha = 0f;
+                clearFaultOffsetX = 8f;
+                return;
+            }
+            // 320ms EaseOutCubic：整体透明度 1 -> 0，同时向右微移 8px。
+            float ease = 1f - (1f - t) * (1f - t) * (1f - t);
+            clearFaultAlpha = 1f - ease;
+            clearFaultOffsetX = 8f * ease;
         }
         private void UpdateControls()
         {
             if (building) return;
+            SyncClearFaultAnimation();
             bool ready = Fresh, idle = Idle, free = !Busy;
             bool noFault = ready && device.Fault == "NONE";
             bool sampleValid = ready && device.Raw >= 0 && device.Raw <= 4095 &&
@@ -320,8 +500,8 @@ namespace StrokeController
             settingsSaveEmphasized = device != null && device.Dirty == 1 && !HasDraft;
             saveEnabled = idle && free && !HasDraft;
             settingsSaveEnabled = idle && free && settingsValid && !HasCalibrationChanges && (HasDraft || device.Dirty == 1);
-            clearFaultEnabled = Connected && !clearFaultPending;
-            clearFaultDanger = Connected && device != null && device.Fault != "NONE";
+            clearFaultDanger = Connected && device != null && device.Fault != "NONE" && !clearFaultHidden;
+            clearFaultEnabled = Connected && clearFaultDanger && !clearFaultPending && !clearFaultFadeActive;
             settingsFieldsEnabled = !Busy && (!Connected || idle);
             pointFieldsEnabled = idle && free && !confirmationActive;
             if (protocolMismatch) linkText = "版本不匹配";
@@ -333,7 +513,7 @@ namespace StrokeController
                 positionValueText = "—"; targetStatText = "— mm"; errorStatText = "— mm"; rawStatText = "—"; currentStatText = "— mA";
                 stateText = protocolMismatch ? "固件不匹配" : Connected ? "等待数据" : "未连接";
                 feedbackQualityText = "";
-                statusText = protocolMismatch ? "需要三端 V8 固件。" : " ";
+                statusText = protocolMismatch ? "需要匹配控制板的三端固件。" : " ";
                 calibrationText = "等待控制板标定表"; savedText = "保存状态未知"; savedValueText = "保存状态未知";
                 gaugeValid = false; gaugeHasSpan = false; gaugeTarget = -1m;
             }
@@ -343,14 +523,21 @@ namespace StrokeController
                 bool calDirty = HasCalibrationChanges;
                 savedValueText = calDirty ? "● 有未保存更改" : "已保存";
                 savedColor = calDirty ? theme.Warning : theme.Muted;
-                int shownCount = (listReceived || calDirty) ? effectiveCount : device.Count;
-                calibrationText = shownCount + " / " + device.Capacity;
+                // 标定表标题右侧不再显示任何 N / 249 计数文本。
+                calibrationText = "";
             }
             else
             {
                 savedColor = theme.Muted;
                 savedValueText = "保存状态未知";
                 calibrationText = "等待控制板标定表";
+            }
+            // 数据源行数变化时重新计算最大滚动高度并钳制偏移量，防止旧偏移把少量标定点顶出可视裁剪区。
+            if (points.Count != lastCalibrationRowCount)
+            {
+                lastCalibrationRowCount = points.Count;
+                ClampTableScroll(tableScrollOffset, false);
+                RecalculateCanvasLayout();
             }
         }
         private void UpdatePresentationFields(bool ready)
@@ -376,7 +563,8 @@ namespace StrokeController
             bool noSerial = demo || TestConnected || !(Connected && serial != null);
             serialSummaryText = demo || TestConnected ? "串口未连接" : Connected && serial != null ? serial.PortName + " · 115200 8N1" : "串口未连接";
             trafficText = noSerial ? "" : "RX " + rxFrames + "  TX " + txFrames;
-            sessionBadgeText = ready ? "V8 · " + lastTelemetryAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) : Connected ? "等待有效遥测" : "三端协议 V8";
+            sessionBadgeText = ready ? AppInfo.Version + " · " + lastTelemetryAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                : Connected ? AppInfo.Version + " · 等待遥测" : AppInfo.Version;
             bool hasDraft = HasDraft, dirty = device != null && device.Dirty == 1;
             draftHintText = HasCalibrationChanges ? "标定表还有草稿。请先保存或撤销标定修改，再保存参数。" :
                 hasDraft ? "有未应用的修改，可临时试用或直接保存。" :
@@ -386,7 +574,7 @@ namespace StrokeController
             feedbackColor = feedbackError ? theme.DangerText : theme.Muted;
             CalibrationPoint first = ready ? PointAt(0) : null, last = ready ? PointAt(device.Span) : null;
             int ends = (first == null ? 0 : 1) + (last == null ? 0 : 1);
-            connectionHintText = !ready ? "等待设备" : !listReceived ? "正在读取标定表" : "已采集 " + ends + " / 2";
+            connectionHintText = !ready ? "等待设备" : !listReceived ? "正在读取标定表" : "";
             endpointMinText = !ready ? "等待板上标定" : "0.00 mm · " + (first == null ? "未采集" : "ADC " + first.Raw);
             endpointMaxText = !ready ? "等待板上标定" : Mm(Distance.Mm(device.Span)) + " mm · " + (last == null ? "未采集" : "ADC " + last.Raw);
             RefreshWireView(false);
@@ -412,6 +600,7 @@ namespace StrokeController
         private void StartCommands(string title, params PendingCommand[] commands)
         {
             if (!Idle || Busy) { Feedback("请先停止推杆，并等待当前请求完成。", true); return; }
+            StopCalibrationListAutoRead();
             operation = title; foreach (PendingCommand c in commands) commandQueue.Enqueue(c); SendNext();
         }
         private void SendNext()
@@ -487,10 +676,16 @@ namespace StrokeController
             }
             position = existing.Position;
             int originalRaw = existing.Raw;
+            if (raw == originalRaw)
+            {
+                // 新旧 ADC 相同：保持原记录，不弹出覆盖确认框，仅在底部状态栏提示。
+                Feedback("位置 " + Mm(Distance.Mm(position)) + " mm 标定值未变化（" + raw.ToString(CultureInfo.InvariantCulture) + " ADC）", false);
+                UpdateControls(); RequestFrame();
+                return;
+            }
             int originalSpan = device.Span;
-            string message = Mm(Distance.Mm(position)) + " mm 已有标定点。将 ADC 从 " + originalRaw +
-                " 更新为 " + raw + "？\n\n确认后只更新本地草稿，保存后才写入控制板。";
-            AskInDrawer("更新标定点？", message, "确认更新", false, delegate(DialogResult answer)
+            string message = Mm(Distance.Mm(position)) + " mm：原标定值 " + originalRaw + " ADC → 新标定值 " + raw + " ADC。";
+            AskOverwriteConfirmation(position, originalRaw, raw, message, delegate(DialogResult answer)
             {
                 if (answer != DialogResult.OK) { Feedback("已取消更新，原标定点未改变。", false); return; }
                 if (device == null || device.Span != originalSpan || existing.Raw != originalRaw || PointAt(position) != existing)
@@ -519,7 +714,8 @@ namespace StrokeController
             }
             points.Sort(CompareCalibrationPoints);
             selectedPoint = points.IndexOf(point);
-            calFirstRow = Math.Max(0, Math.Min(selectedPoint, Math.Max(calFirstRow, selectedPoint - calVisibleRows + 1)));
+            int targetFirst = Math.Max(0, Math.Min(selectedPoint, Math.Max(calFirstRow, selectedPoint - EffectiveCalibrationVisibleRows() + 1)));
+            SetCalibrationFirstRow(targetFirst);
             CancelTableEdit();
             Feedback(HasCalibrationChanges ? success + "，保存后写入控制板。" : "标定点与板上数据一致。", false);
             UpdateControls(); RequestFrame();
@@ -592,7 +788,7 @@ namespace StrokeController
             calSoftDeleted.Add(point);
             selectedPoint = row;
             if (editTableRow == row) CancelTableEdit();
-            Feedback("已标记待删除；点击右侧 ↺ 可撤销，保存到控制板后才真正删除。", false);
+            Feedback("已标记待删除：点击该行右侧撤回图标可恢复，保存到控制板后生效。", false);
             UpdateControls(); RequestFrame();
         }
         internal void RestoreCalibrationRow(int row)
@@ -620,7 +816,7 @@ namespace StrokeController
                 points.Remove(point);
                 if (selectedPoint >= points.Count) selectedPoint = points.Count - 1;
                 if (selectedPoint < 0) selectedPoint = points.Count > 0 ? 0 : -1;
-                if (calFirstRow > Math.Max(0, points.Count - 1)) calFirstRow = Math.Max(0, points.Count - 1);
+                ClampTableScroll(tableScrollOffset, false);
                 CancelTableEdit();
                 Feedback("已移除未保存的新增点。", false);
                 UpdateControls(); RequestFrame(); return;
@@ -688,31 +884,132 @@ namespace StrokeController
             return calBaseline.TryGetValue(point, out origin) && (origin.Position != point.Position || origin.Raw != point.Raw);
         }
         internal bool IsCalibrationPointNew(CalibrationPoint point) { return !calBaseline.ContainsKey(point); }
+        private int EffectiveCalibrationVisibleRows()
+        {
+            if (calVisibleRows > 0) return calVisibleRows;
+            if (calTableRect.Height > 31f) return Math.Max(1, (int)((calTableRect.Height - 31f) / CalTableRowHeight));
+            return 6;
+        }
+        // 滚动偏移量强制钳制：maxScroll = max(0, totalRowsHeight - viewportHeight)；首次读取直接归零。
+        private void ClampTableScroll(float requestedOffset, bool resetToTop)
+        {
+            int visRows = EffectiveCalibrationVisibleRows();
+            float viewportHeight = Math.Max(CalTableRowHeight, visRows * CalTableRowHeight);
+            float totalRowsHeight = points.Count * CalTableRowHeight;
+            float maxScroll = Math.Max(0f, totalRowsHeight - viewportHeight);
+            tableMaxScroll = maxScroll;
+            float offset = resetToTop ? 0f : Math.Max(0f, Math.Min(requestedOffset, maxScroll));
+            int maxFirst = Math.Max(0, points.Count - visRows);
+            int first = (int)Math.Round(offset / CalTableRowHeight);
+            if (first < 0) first = 0;
+            if (first > maxFirst) first = maxFirst;
+            calFirstRow = first;
+            tableScrollOffset = Math.Max(0f, Math.Min(calFirstRow * CalTableRowHeight, maxScroll));
+        }
+        private void SetCalibrationFirstRow(int first)
+        {
+            int visRows = EffectiveCalibrationVisibleRows();
+            int maxFirst = Math.Max(0, points.Count - visRows);
+            calFirstRow = Math.Max(0, Math.Min(maxFirst, first));
+            tableScrollOffset = Math.Max(0f, Math.Min(calFirstRow * CalTableRowHeight, tableMaxScroll));
+        }
+        private void RebuildCalibrationRowCache(int visRows, RectangleF tableBody)
+        {
+            calRowRectCache.Clear();
+            if (tableBody.Width <= 0f || tableBody.Height <= 0f) return;
+            for (int r = 0; r < visRows; r++)
+            {
+                int idx = calFirstRow + r;
+                if (idx >= points.Count) break;
+                calRowRectCache.Add(new RectangleF(tableBody.X, tableBody.Y + r * CalTableRowHeight, tableBody.Width, CalTableRowHeight));
+            }
+        }
+        // 单画布布局重算：更新表格行 RectangleF 缓存并立即标脏触发重绘，防止数据已到内存但画布未重算行坐标导致空白。
+        private void RecalculateCanvasLayout()
+        {
+            int visRows = EffectiveCalibrationVisibleRows();
+            if (calVisibleRows <= 0) calVisibleRows = visRows;
+            ClampTableScroll(tableScrollOffset, false);
+            RectangleF tableBody = calTableBodyRect;
+            if (tableBody.Width <= 0f || tableBody.Height <= 0f)
+            {
+                RectangleF table = calTableRect;
+                if (table.Width > 0f)
+                {
+                    tableBody = new RectangleF(table.X + 1f, table.Y + 29f, table.Width - 2f, Math.Max(10f, table.Height - 30f));
+                    calTableBodyRect = tableBody;
+                }
+            }
+            if (tableBody.Width > 0f && tableBody.Height > 0f)
+            {
+                RebuildCalibrationRowCache(visRows, tableBody);
+            }
+            else
+            {
+                calRowRectCache.Clear();
+                int count = Math.Min(visRows, Math.Max(0, points.Count - calFirstRow));
+                for (int r = 0; r < count; r++) calRowRectCache.Add(RectangleF.Empty);
+            }
+            frameDirty = true;
+            RequestFrame();
+        }
+        internal bool HasUnsavedDraft { get { return HasCalibrationChanges; } }
+        internal int BoardPointCount { get { return boardPoints.Count; } }
+        internal int RenderedCalibrationRowCount { get { return calRowRectCache.Count; } }
+        internal bool BoardListSynced { get { return boardListSyncedOnce; } }
         private void ApplyBoardCalibrationList(List<CalibrationPoint> parsed)
         {
+            if (parsed == null) return;
+            // 仅在无未保存本地草稿（或保存/读取流程已明确接管）时允许板上快照覆盖渲染源。
+            bool hasLocalDraft = HasCalibrationChanges;
+            bool readOrSaveFlow = operation == "读取标定表" || operation == "保存标定到控制板";
+            if (hasLocalDraft && !readOrSaveFlow && !(pending != null && pending.Text == "CAL_LIST"))
+            {
+                UpdateControls(); RequestFrame(); return;
+            }
+            bool firstSync = !boardListSyncedOnce;
+            // 板上快照单独保留完整克隆，后续草稿编辑不污染板上真值。
+            boardPoints.Clear();
+            for (int i = 0; i < parsed.Count; i++)
+                boardPoints.Add(new CalibrationPoint(parsed[i].Position, parsed[i].Raw));
+            // 强同步：把 boardPoints 完整克隆为当前渲染/草稿工作列表。
             points.Clear();
-            points.AddRange(parsed);
+            for (int i = 0; i < boardPoints.Count; i++)
+                points.Add(new CalibrationPoint(boardPoints[i].Position, boardPoints[i].Raw));
             calBaseline.Clear();
             calSoftDeleted.Clear();
             foreach (CalibrationPoint p in points)
                 calBaseline[p] = new CalibrationPoint(p.Position, p.Raw);
             selectedPoint = points.Count > 0 ? 0 : -1;
-            calFirstRow = 0;
+            float previousOffset = firstSync ? 0f : tableScrollOffset;
+            if (firstSync) calFirstRow = 0;
             CancelTableEdit();
-            UpdateControls(); RequestFrame();
+            listReceived = true;
+            StopCalibrationListAutoRead();
+            calListCooldownUntil = DateTime.UtcNow.AddMilliseconds(CalListRetryIntervalMs);
+            boardListSyncedOnce = true;
+            boardListSyncCount++;
+            lastCalibrationRowCount = points.Count;
+            ClampTableScroll(previousOffset, firstSync);
+            RecalculateCanvasLayout();
+            UpdateControls();
+            RequestFrame();
         }
+        private int boardListSyncCount;
         private void FinalizeCalibrationSave()
         {
             points.RemoveAll(delegate(CalibrationPoint p) { return calSoftDeleted.Contains(p); });
             calSoftDeleted.Clear();
+            // 保存后板上快照等待随后的 CAL_LIST 重新填充；若该回复丢失，遥测自愈会补读。
+            boardPoints.Clear();
             calBaseline.Clear();
             foreach (CalibrationPoint p in points)
                 calBaseline[p] = new CalibrationPoint(p.Position, p.Raw);
             if (selectedPoint < 0 || selectedPoint >= points.Count) selectedPoint = points.Count > 0 ? 0 : -1;
-            int maxFirst = Math.Max(0, points.Count - 1);
-            if (calFirstRow > maxFirst) calFirstRow = maxFirst;
-            if (calFirstRow < 0) calFirstRow = 0;
             CancelTableEdit();
+            lastCalibrationRowCount = points.Count;
+            ClampTableScroll(tableScrollOffset, false);
+            RecalculateCanvasLayout();
             UpdateControls(); RequestFrame();
         }
         internal void SaveCalibrationToBoard()
@@ -857,53 +1154,205 @@ namespace StrokeController
         }
         private void ClearFaultNow()
         {
-            if (!Connected || clearFaultPending) return;
+            if (!Connected || clearFaultPending || clearFaultFadeActive) return;
             FinishConfirmation(DialogResult.Cancel);
             jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands();
             clearFaultPending = true; clearFaultAt = DateTime.UtcNow;
+            clearFaultSawFaultTelemetryAfterRequest = false;
+            clearFaultHidden = false; clearFaultFadeActive = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f;
             WriteCommand("STOP", true);
             if (WriteCommand("CLEAR_FAULT", true))
                 Feedback(device != null && device.Fault != "NONE"
                     ? "已请求清除保护故障，等待控制板确认。"
                     : "已发送清除故障请求；若没有锁存故障，控制板会保持停止并确认。", false);
             else
-                clearFaultPending = false;
+            { clearFaultPending = false; clearFaultSawFaultTelemetryAfterRequest = false; }
             UpdateControls();
         }
         private void PollSerial(object sender, EventArgs e)
         {
             if (demo) DemoTick();
-            else if (serial != null && serial.IsOpen)
-            {
-                try
-                {
-                    string incoming = serial.ReadExisting();
-                    ProcessSerialInput(incoming);
-                }
-                catch (Exception ex) { Disconnect(false); serialError = true; Feedback("串口中断：" + ex.Message, true); }
-            }
+            // 真实串口由 DataReceived 后台线程按环形字节流拼包，再 BeginInvoke 回 UI 线程解析；
+            // 这里只负责超时/重试状态机与界面刷新，绝不按单次读事件截断多点标定帧。
             CheckTimeouts();
-            if (Idle && needList && !Busy) { needList = false; StartCommands("读取标定表", new PendingCommand("CAL_LIST", "CAL_LIST")); }
+            PumpBoardCalibrationRead();
             UpdateControls();
+        }
+        private void OnSerialDataReceived(object sender, SerialDataReceivedEventArgs e)
+        {
+            SerialPort sp = sender as SerialPort;
+            if (sp == null) return;
+            int session;
+            lock (serialRxLock)
+            {
+                if (!ReferenceEquals(sp, serial)) return;
+                session = serialSession;
+            }
+            try
+            {
+                List<string> lines = new List<string>();
+                byte[] chunk = new byte[2048];
+                int guard = 0;
+                while (sp.IsOpen && guard++ < 16)
+                {
+                    int available = sp.BytesToRead;
+                    if (available <= 0) break;
+                    int read = sp.Read(chunk, 0, Math.Min(chunk.Length, available));
+                    if (read <= 0) break;
+                    lock (serialRxLock)
+                    {
+                        if (!ReferenceEquals(sp, serial) || session != serialSession) return;
+                        serialRing.Append(chunk, 0, read);
+                        string line;
+                        while (serialRing.TryReadLine(out line))
+                        {
+                            if (line != null) lines.Add(line);
+                        }
+                    }
+                    if (available <= chunk.Length) break;
+                }
+                for (int i = 0; i < lines.Count; i++) DispatchSerialLine(lines[i], session);
+            }
+            catch (TimeoutException) { }
+            catch (InvalidOperationException) { }
+            catch (System.IO.IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        // 后台线程只拼包，完整帧通过 BeginInvoke 封送回 UI 主线程后再解析并更新渲染集合。
+        private void DispatchSerialLine(string line, int session)
+        {
+            if (IsDisposed) return;
+            Action deliver = delegate { HandleSerialLineOnUi(line, session); };
+            if (TestUiPost != null) { TestUiPost(deliver); return; }
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { deliver(); }); }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            deliver();
+        }
+        private void HandleSerialLineOnUi(string line, int session)
+        {
+            if (session != serialSession) return;
+            if (line.Length > 0 && serial != null && serial.IsOpen) RecordWire(true, line);
+            HandleLine(line);
         }
         internal void ProcessSerialInput(string incoming)
         {
-            foreach (char ch in incoming)
+            if (String.IsNullOrEmpty(incoming)) return;
+            byte[] bytes = Encoding.UTF8.GetBytes(incoming);
+            List<string> lines = new List<string>();
+            lock (serialRxLock)
             {
-                if (ch == '\r') continue;
-                if (ch == '\n')
+                serialRing.Append(bytes, 0, bytes.Length);
+                string line;
+                while (serialRing.TryReadLine(out line))
                 {
-                    string line = discardLine ? null : receiveBuffer.ToString();
-                    receiveBuffer.Length = 0; discardLine = false;
-                    if (line != null)
-                    {
-                        if (line.Length > 0 && serial != null && serial.IsOpen) RecordWire(true, line);
-                        HandleLine(line);
-                    }
+                    if (line != null) lines.Add(line);
                 }
-                else if (!discardLine && receiveBuffer.Length < 4096) receiveBuffer.Append(ch);
-                else { discardLine = true; receiveBuffer.Length = 0; }
             }
+            for (int i = 0; i < lines.Count; i++) HandleSerialLineOnUi(lines[i], serialSession);
+        }
+        // 供单元测试模拟 DataReceived 后台分片：完整拼包后经 DispatchSerialLine（生产路径 BeginInvoke / 测试队列）封送 UI。
+        internal void ProcessSerialChunkForTest(string chunk)
+        {
+            if (String.IsNullOrEmpty(chunk)) return;
+            int session;
+            lock (serialRxLock) { session = serialSession; }
+            byte[] bytes = Encoding.UTF8.GetBytes(chunk);
+            List<string> lines = new List<string>();
+            lock (serialRxLock)
+            {
+                serialRing.Append(bytes, 0, bytes.Length);
+                string line;
+                while (serialRing.TryReadLine(out line))
+                {
+                    if (line != null) lines.Add(line);
+                }
+            }
+            for (int i = 0; i < lines.Count; i++) DispatchSerialLine(lines[i], session);
+        }
+        // 串口握手/BOOT 后安排延迟 100ms 的首读，避开 DTR/RTS 抖动与上电首波遥测洪峰。
+        private void ArmBoardCalibrationRead(double delayMs)
+        {
+            if (HasCalibrationChanges) { needList = false; calListAutoReadActive = false; return; }
+            needList = true;
+            calListAwaitingList = false;
+            calListAutoReadActive = true;
+            calListRetryCount = 0;
+            DateTime due = DateTime.UtcNow.AddMilliseconds(delayMs);
+            calListNextSendAt = due;
+            calListCooldownUntil = due;
+        }
+        private void StopCalibrationListAutoRead()
+        {
+            needList = false;
+            calListAwaitingList = false;
+            calListAutoReadActive = false;
+            calListRetryCount = 0;
+        }
+        private void SendCalibrationListRequest(int retryIndex)
+        {
+            DateTime now = DateTime.UtcNow;
+            commandQueue.Clear();
+            operation = "读取标定表";
+            pending = new PendingCommand("CAL_LIST", "CAL_LIST");
+            pendingAt = now;
+            listReceived = false;
+            calListSentAt = now;
+            calListAwaitingList = true;
+            calListAutoReadActive = true;
+            calListCooldownUntil = now.AddMilliseconds(CalListRetryIntervalMs);
+            Feedback(retryIndex <= 0 ? "读取标定表：等待控制板确认…"
+                : "读取标定表：350 ms 未收到完整回复，正在自动重试（" + retryIndex + "/" + CalListMaxRetries + "）…", false);
+            WriteCommand("CAL_LIST", true);
+            UpdateControls();
+        }
+        // 读取标定表状态机：首读延迟到期发送；已发送后 350ms 未收到完整回复自动重试，最多 4 次。
+        private void PumpBoardCalibrationRead()
+        {
+            if (demo || !Connected) return;
+            DateTime now = DateTime.UtcNow;
+            if (needList)
+            {
+                if (HasCalibrationChanges) { needList = false; calListAutoReadActive = false; return; }
+                if (now < calListNextSendAt || !Idle || Busy) return;
+                needList = false;
+                SendCalibrationListRequest(0);
+                return;
+            }
+            if (!calListAwaitingList) return;
+            if (HasCalibrationChanges || listReceived) { StopCalibrationListAutoRead(); return; }
+            if ((now - calListSentAt).TotalMilliseconds < CalListRetryIntervalMs) return;
+            if (calListRetryCount < CalListMaxRetries)
+            {
+                calListRetryCount++;
+                SendCalibrationListRequest(calListRetryCount);
+                return;
+            }
+            StopCalibrationListAutoRead();
+            CancelCommands();
+            calListCooldownUntil = now.AddMilliseconds(CalListSelfHealCooldownMs);
+            Feedback("读取标定表超时（已重试 " + CalListMaxRetries + " 次），请检查串口连接后重新连接。", true);
+            UpdateControls();
+        }
+        // 遥测自愈：控制板明确报告已有有效标定/位置反馈有效，但上位机板上标定快照为空且不在冷却期时，自动补发一次读取请求。
+        private void MaybeSelfHealBoardCalibration(Telemetry next)
+        {
+            if (demo || next == null) return;
+            bool boardHasValidCalibration = next.PositionValid || next.Mask == 3 || (next.Count >= 2 && next.Mask != 0);
+            if (!boardHasValidCalibration) return;
+            if (boardPoints.Count != 0) return;
+            if (HasCalibrationChanges) return;
+            if (needList || calListAwaitingList || Busy) return;
+            DateTime now = DateTime.UtcNow;
+            if (now < calListCooldownUntil) return;
+            needList = true;
+            calListRetryCount = 0;
+            calListNextSendAt = now;
+            calListCooldownUntil = now;
+            calListAutoReadActive = true;
         }
         private void CheckTimeouts()
         {
@@ -915,7 +1364,7 @@ namespace StrokeController
             }
             if (clearFaultPending && (DateTime.UtcNow - clearFaultAt).TotalMilliseconds > 1800)
             {
-                clearFaultPending = false;
+                clearFaultPending = false; clearFaultSawFaultTelemetryAfterRequest = false;
                 Feedback("清除故障未收到控制板确认；检查串口后可重试。", true);
             }
             if (pending != null && (DateTime.UtcNow - pendingAt).TotalMilliseconds > 1800)
@@ -942,6 +1391,17 @@ namespace StrokeController
             if (Telemetry.TryParse(line, out next))
             {
                 device = next; protocolMismatch = false; lastTelemetryAt = DateTime.UtcNow; staleStopSent = false;
+                if (next.Fault != "NONE")
+                {
+                    if (clearFaultFadeActive || clearFaultHidden)
+                    {
+                        // 应答清除后若下位机仍反馈硬件故障：中止渐隐，按钮恢复显示并在状态栏提示。
+                        clearFaultFadeActive = false; clearFaultHidden = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f;
+                        Feedback("下位机反馈硬件故障仍未解除，请检查原因后重试。", true);
+                    }
+                    if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = true;
+                }
+                else if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = false;
                 if (moveAckPending && (next.State == "MOVE" || next.State == "SETTLE" || next.Status == "TARGET_REACHED"))
                 { moveAckPending = false; Feedback("控制板已进入目标运动流程，正在根据位置反馈闭环控制。", false); }
                 if (!syncedSettings)
@@ -964,8 +1424,8 @@ namespace StrokeController
                 string status = next.Fault != "NONE" ? Explain(next.Fault) : StatusText(next.Status);
                 if (next.Fault == "NONE" && next.PositionValid && next.State == "SETTLE")
                     status = "驱动已暂停；复核位置，必要时自动纠偏。";
-                else if (next.Fault == "NONE" && next.PositionValid && next.State != "IDLE")
-                    status = next.State == "MOVE" ? "接近目标后减速，停稳复核后确认到位。" : "按住运动，松开停止；标定请先停稳。";
+                else if (next.Fault == "NONE" && next.PositionValid && (next.State == "JOG_EXT" || next.State == "JOG_RET"))
+                    status = "";
                 if ((next.State == "JOG_EXT" || next.State == "JOG_RET") && !next.PositionValid) status = "退化点动：位置不可用，保留电流保护。";
                 else if (next.Status == "SENSOR_INVALID") status = "位置反馈无效";
                 if (status == "位置反馈有效") status = "";
@@ -974,20 +1434,34 @@ namespace StrokeController
                 gaugePosition = Distance.Mm(next.Position); gaugeTarget = next.Target < 0 ? -1m : Distance.Mm(next.Target);
                 gaugeSpan = Distance.Mm(next.Span); gaugeValid = next.PositionValid;
                 PushSpark(next.PositionValid ? (float)(Distance.Mm(next.Position)) : Single.NaN, next.Current, next.PositionValid, (float)Distance.Mm(next.Span), Math.Max(1, next.Limit));
+                MaybeSelfHealBoardCalibration(next);
                 UpdateControls(); return;
             }
             if (line.StartsWith("C,", StringComparison.Ordinal))
             {
-                if (protocolMismatch || (HasCalibrationChanges && (pending == null || pending.Text != "CAL_LIST"))) return;
+                if (protocolMismatch) return;
+                bool autoRead = operation == "读取标定表";
+                if (HasCalibrationChanges && (autoRead || pending == null || pending.Text != "CAL_LIST"))
+                {
+                    // 存在未保存本地草稿时严禁自动读取覆盖；保存流程由 FinalizeCalibrationSave 清稿后再接管。
+                    if (autoRead) StopCalibrationListAutoRead();
+                    return;
+                }
                 List<CalibrationPoint> parsed;
                 if (device != null && CalibrationPoint.TryParseList(line, device.Span, device.Capacity, out parsed))
                 { listReceived = true; ApplyBoardCalibrationList(parsed); }
-                else { listReceived = false; Feedback("标定表数据不完整或无效；已保留当前列表，可重新连接后再读。", true); UpdateControls(); }
+                else
+                {
+                    listReceived = false;
+                    Feedback("标定表数据不完整或无效；已保留当前列表，可重新连接后再读。", true);
+                    if (!calListAwaitingList) StopCalibrationListAutoRead();
+                    UpdateControls();
+                }
                 return;
             }
             if (line.StartsWith("A,", StringComparison.Ordinal)) { HandleAck(line); return; }
             if (IsOlderFirmwareTelemetry(line) || line.StartsWith("POS_ADC_RAW=", StringComparison.Ordinal) || line.StartsWith("BOOT,SERIAL_TEST", StringComparison.Ordinal))
-            { protocolMismatch = true; CancelCommands(); StopJog(); Feedback("固件版本不匹配：需要三端 V8 固件。", true); UpdateControls(); return; }
+            { protocolMismatch = true; CancelCommands(); StopJog(); Feedback("固件版本不匹配：需要匹配控制板的三端固件。", true); UpdateControls(); return; }
             if (line.StartsWith("T,", StringComparison.Ordinal))
             {
                 device = null; CancelCommands(); jogTimer.Stop(); jogCommand = null;
@@ -1007,26 +1481,69 @@ namespace StrokeController
         {
             string[] p = line.Split(','); if (p.Length < 3) return; string result = p[1], detail = p[2];
             if (detail != "JOG_EXTEND" && detail != "JOG_RETRACT") Log("< " + line);
-            if (detail == "BOOT") { CancelCommands(); syncedSettings = false; needList = true; clearFaultPending = false; device = null; points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); listReceived = false; RenderPoints(); Feedback("控制板已重启，正在重新读取。", false); UpdateControls(); return; }
+            if (detail == "BOOT")
+            {
+                CancelCommands(); syncedSettings = false; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false;
+                clearFaultSawFaultTelemetryAfterRequest = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f; device = null;
+                boardPoints.Clear(); boardListSyncedOnce = false; listReceived = false;
+                points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear();
+                tableScrollOffset = 0f; tableMaxScroll = 0f; calRowRectCache.Clear(); lastCalibrationRowCount = 0;
+                RenderPoints(); ArmBoardCalibrationRead(CalListInitialDelayMs);
+                Feedback("控制板已重启，正在重新读取。", false); UpdateControls(); return;
+            }
             if (result == "ERR")
             {
                 string failedOperation = operation;
+                bool failedClear = clearFaultPending;
                 moveAckPending = false; clearFaultPending = false; CancelCommands(); StopJog();
+                if (failedOperation == "读取标定表" || calListAwaitingList)
+                {
+                    StopCalibrationListAutoRead();
+                    calListCooldownUntil = DateTime.UtcNow.AddMilliseconds(CalListSelfHealCooldownMs);
+                }
+                if (failedClear) { clearFaultSawFaultTelemetryAfterRequest = false; clearFaultFadeActive = false; clearFaultHidden = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f; }
                 Feedback("控制板拒绝：" + Explain(detail) + (failedOperation == "保存标定到控制板" ? "；本地标定修改仍保留，可修正后重试。" : ""), true);
                 UpdateControls(); return;
             }
             if (result != "OK") return;
-            if (detail == "READY_3PIN_V8") { needList = !HasCalibrationChanges; UpdateControls(); return; }
+            if (detail == "READY_3PIN_V8") { ArmBoardCalibrationRead(CalListInitialDelayMs); UpdateControls(); return; }
             if (detail.StartsWith("READY_", StringComparison.Ordinal))
             {
-                protocolMismatch = true; needList = false; CancelCommands(); StopJog();
-                Feedback("固件版本不匹配，请使用三端 V8 固件。", true); UpdateControls(); return;
+                protocolMismatch = true; StopCalibrationListAutoRead(); CancelCommands(); StopJog();
+                Feedback("固件版本不匹配，请升级控制板固件后重连。", true); UpdateControls(); return;
             }
             if (detail == "STOPPED") { moveAckPending = false; Feedback("控制板已确认停止。", false); }
             if (detail == "FAULT_CLEARED")
             {
+                bool sawFaultTelemetry = clearFaultSawFaultTelemetryAfterRequest;
                 clearFaultPending = false;
-                Feedback("故障已清除；请先点动确认方向与运行状态，再执行目标位置命令。", false);
+                clearFaultSawFaultTelemetryAfterRequest = false;
+                bool stillFault = device != null && device.Fault != "NONE" && sawFaultTelemetry;
+                if (stillFault)
+                {
+                    // 下位机在清除请求之后仍回报硬件故障：不隐藏按钮，在状态栏提示。
+                    clearFaultFadeActive = false; clearFaultHidden = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f;
+                    Feedback("下位机反馈硬件故障仍未解除，请检查原因后重试。", true);
+                }
+                else
+                {
+                    clearFaultHidden = false;
+                    if (motionEnabled)
+                    {
+                        clearFaultFadeActive = true;
+                        clearFaultFadeStarted = Environment.TickCount;
+                        clearFaultAlpha = 1f;
+                        clearFaultOffsetX = 0f;
+                    }
+                    else
+                    {
+                        clearFaultFadeActive = false;
+                        clearFaultHidden = true;
+                        clearFaultAlpha = 0f;
+                        clearFaultOffsetX = 8f;
+                    }
+                    Feedback("故障已清除；请先点动确认方向与运行状态，再执行目标位置命令。", false);
+                }
                 UpdateControls();
                 return;
             }
@@ -1067,7 +1584,17 @@ namespace StrokeController
                 UpdateControls();
             }
             if (pending == null || Array.IndexOf(pending.Expected.Split('|'), detail) < 0) return;
-            if (detail == "CAL_LIST" && !listReceived) { CancelCommands(); Feedback("收到确认但未取得完整标定表，请重新连接后再试。", true); UpdateControls(); return; }
+            if (detail == "CAL_LIST" && !listReceived)
+            {
+                if (calListAutoReadActive || calListAwaitingList)
+                {
+                    // 自动读取流程：收到确认但没有完整标定帧，清除本拍 pending，等待 350ms 状态机自动重试。
+                    pending = null; commandQueue.Clear(); operation = "读取标定表";
+                    Feedback("控制板已确认但未取得完整标定表，将自动重试…", false);
+                    UpdateControls(); return;
+                }
+                CancelCommands(); Feedback("收到确认但未取得完整标定表，请重新连接后再试。", true); UpdateControls(); return;
+            }
             if (pending.Text.StartsWith("SET SPAN ", StringComparison.Ordinal) && device != null)
                 device.Span = Distance.Um(Decimal.Parse(pending.Text.Substring(9), CultureInfo.InvariantCulture));
             if (pending.Text.StartsWith("SET STARTUP_DELAY ", StringComparison.Ordinal) && device != null)
@@ -1077,10 +1604,11 @@ namespace StrokeController
             if (detail == "SPAN_SET_CAL_CLEARED")
             {
                 pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
-                points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); listReceived = false;
+                points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); boardPoints.Clear(); listReceived = false;
+                tableScrollOffset = 0f; calFirstRow = 0; lastCalibrationRowCount = 0;
                 // Do not re-enable moves on the previous calibration while awaiting the next T frame.
                 device.Mask = device.Count = 0; gaugeValid = false; gaugeSpan = Distance.Mm(device.Span);
-                sparkline.Clear(); RenderPoints(); UpdateControls();
+                sparkline.Clear(); RenderPoints(); RecalculateCanvasLayout(); UpdateControls();
             }
             bool saved = detail == "SAVED";
             if (saved && operation == "保存标定到控制板") FinalizeCalibrationSave();
@@ -1091,11 +1619,8 @@ namespace StrokeController
         internal void RenderPoints()
         {
             if (selectedPoint < 0 || selectedPoint >= points.Count) selectedPoint = points.Count > 0 ? 0 : -1;
-            int visible = 1;
-            int maxFirst = Math.Max(0, points.Count - visible);
-            if (calFirstRow > maxFirst) calFirstRow = maxFirst;
-            if (calFirstRow < 0) calFirstRow = 0;
             CancelTableEdit();
+            ClampTableScroll(tableScrollOffset, false);
         }
         private static string StatusQuality(Telemetry t)
         {
@@ -1118,7 +1643,7 @@ namespace StrokeController
         {
             if (demo) return "离线演示只模拟位置，不连接串口或驱动电机。";
             if (!Connected) return "请先连接控制板。";
-            if (!ready) return protocolMismatch ? "固件协议不匹配，请使用三端 V8 固件。" : "等待控制板数据。";
+            if (!ready) return protocolMismatch ? "固件协议不匹配，请升级控制板固件。" : "等待控制板数据。";
             if (!noFault) return "控制板处于保护故障；先检查原因并清除故障。";
             if (!SpanMatches) return "界面行程与控制板参数不一致；先应用并保存行程。";
             if (device.Mask != 3 || device.Count < 2) return "需要有效的缩回端、伸出端及标定数据。";
@@ -1321,6 +1846,13 @@ namespace StrokeController
         }
         internal void SetActiveField(string id)
         {
+            if (id == "invert")
+            {
+                if (activeField == "tableCell") CommitCalibrationEdit();
+                activeField = "invert"; activeInput = null; selectAll = false; caretPos = 0; lastEditTick = DateTime.UtcNow;
+                RequestFrame();
+                return;
+            }
             InputField f = FieldById(id);
             if (f == null) { CancelField(); return; }
             if (activeField == "tableCell") CommitCalibrationEdit();
@@ -1361,8 +1893,19 @@ namespace StrokeController
         private void AskInDrawer(string title, string text, string verb, bool danger, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
-            confirmationActive = true; confirmationMeasureActive = false;
+            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false;
             confirmationTitle = title; confirmationText = text; confirmationVerb = verb; confirmationDanger = danger;
+            confirmationAnswer = answer; confirmationMeasureAnswer = null;
+            if (activeField != null) CancelField();
+            UpdateControls(); RequestFrame();
+        }
+        // “覆盖已有标定点”使用居中遮罩模态弹窗，不占用/清空右侧标定页。
+        private void AskOverwriteConfirmation(int position, int oldAdc, int newAdc, string text, Action<DialogResult> answer)
+        {
+            if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = true;
+            confirmationPositionUm = position; confirmationOldAdc = oldAdc; confirmationNewAdc = newAdc;
+            confirmationTitle = "覆盖已有标定点？"; confirmationText = text; confirmationVerb = "确认覆盖"; confirmationDanger = false;
             confirmationAnswer = answer; confirmationMeasureAnswer = null;
             if (activeField != null) CancelField();
             UpdateControls(); RequestFrame();
@@ -1371,6 +1914,7 @@ namespace StrokeController
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
             confirmationActive = true;
+            confirmationOverwriteActive = false;
             confirmationTitle = "确认标定点"; confirmationText = ""; confirmationVerb = "加入标定点"; confirmationDanger = false;
             confirmationMeasureRaw = raw; confirmationMeasureLow = low; confirmationMeasureHigh = high;
             confirmationMeasureMaxMm = device == null ? 500m : Distance.Mm(device.Span);
@@ -1388,7 +1932,8 @@ namespace StrokeController
             Action<DialogResult> answer = confirmationAnswer;
             Action<DialogResult, decimal> measureAnswer = confirmationMeasureAnswer;
             bool wasMeasure = confirmationMeasureActive;
-            confirmationActive = false; confirmationMeasureActive = false; confirmationAnswer = null; confirmationMeasureAnswer = null;
+            confirmationActive = false; confirmationMeasureActive = false; confirmationOverwriteActive = false;
+            confirmationAnswer = null; confirmationMeasureAnswer = null;
             if (activeField == "measurePos") CancelField();
             if (result == DialogResult.OK && (!Idle || Busy || moveAckPending || jogCommand != null)) result = DialogResult.Cancel;
             if (result == DialogResult.OK)
@@ -1419,6 +1964,13 @@ namespace StrokeController
         }
         internal bool HasConfirmation { get { return confirmationActive; } }
         internal bool ConfirmationIsMeasure { get { return confirmationMeasureActive; } }
+        internal bool ConfirmationIsOverwrite { get { return confirmationOverwriteActive; } }
+        internal int ConfirmationPositionUm { get { return confirmationPositionUm; } }
+        internal int ConfirmationOldAdc { get { return confirmationOldAdc; } }
+        internal int ConfirmationNewAdc { get { return confirmationNewAdc; } }
+        internal RectangleF OverwriteModalRect { get { return overwriteModalRect; } }
+        internal RectangleF OverwriteOldCardRect { get { return overwriteOldCardRect; } }
+        internal RectangleF OverwriteNewCardRect { get { return overwriteNewCardRect; } }
         internal string ConfirmationTitle { get { return confirmationTitle; } }
         internal string ConfirmationText { get { return confirmationText; } }
         internal string ConfirmationVerb { get { return confirmationVerb; } }

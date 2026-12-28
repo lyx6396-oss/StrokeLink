@@ -181,7 +181,7 @@ namespace StrokeController
                 if (!wasMinimized && !wasMaximized) RequestFrame();
             };
             FormClosing += delegate { Shutdown(); };
-            Deactivate += delegate { jogHeld = false; pressedId = ""; SetHover(""); StopJog(); };
+            Deactivate += delegate { jogHeld = false; SetPressed(""); SetHover(""); StopJog(); };
             Activated += delegate { RequestFrame(); };
             if (!snapshot) frameTimer.Start();
         }
@@ -215,7 +215,7 @@ namespace StrokeController
         {
             bool hasSelection = selectAll && activeInput != null && !String.IsNullOrEmpty(activeInput.Text);
             bool editing = activeField != null && (hasSelection ? motionEnabled : paintedCaret != CaretVisible());
-            return editing || popupOpen || (Connected && !Fresh && !protocolMismatch && !serialError) ||
+            return editing || popupOpen || clearFaultFadeActive || (Connected && !Fresh && !protocolMismatch && !serialError) ||
                    (toastUntil != DateTime.MinValue && DateTime.UtcNow < toastUntil) ||
                    (restoringNormalBounds);
         }

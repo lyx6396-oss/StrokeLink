@@ -16,8 +16,14 @@ namespace StrokeController
         private CanvasTheme theme = CanvasTheme.Dark();
         internal int settingsOpenGroup = 0;
         internal bool SnapshotMaximized;
+        private readonly RectangleF[] settingsGroupRects = new RectangleF[3];
+        private readonly Dictionary<string, RectangleF> paramTileRects = new Dictionary<string, RectangleF>();
+        internal RectangleF settingsApplyRect, settingsSaveRect, settingsHintRect;
+        internal bool settingsHintVisible;
+        internal RectangleF rightPageClipRect, calibratedPageClipRect, calibrationTableClipRect;
+        private float settingsTileHoverScale = 1.028f;
         
-        private enum BtnTone { Neutral, Quiet, Primary, Danger, Stop, WindowClose, Outline, PrimaryOutline, DangerOutline, Tab, Inactive, Placeholder }
+        private enum BtnTone { Neutral, Quiet, Primary, Danger, Stop, WindowClose, Outline, EndpointCapsule, PrimaryOutline, DangerOutline, Tab, Inactive, Placeholder, SoftPrimary }
 
         private sealed class HitZone
         {
@@ -33,6 +39,9 @@ namespace StrokeController
         private string previousHoverId = "";
         private int hoverStarted;
         private float hoverFrom, previousHoverFrom;
+        private string previousPressedId = "";
+        private int pressStarted;
+        private float pressFrom, previousPressFrom;
         private bool jogHeld;
         private string dragKind = "";
         private PointF mouseLogical = new PointF(-1, -1);
@@ -43,7 +52,9 @@ namespace StrokeController
         private const float BaseW = 1120f, BaseH = 680f, OuterPadLogical = 8f, HeaderH = 62f, FooterH = 32f;
         private readonly List<RectangleF> headerInteractiveRects = new List<RectangleF>();
         private RectangleF headerRect, footerRect, leftCardRect, rightCardRect, bodyRect, tabStripRect;
-        private RectangleF portPickerRect, popupRect, gaugeHitRect, gaugeTrackRect, sparkRect;
+        private RectangleF portPickerRect, popupRect, gaugeHitRect, gaugeTrackRect, sparkRect, statsDockRect, currentBarRect;
+        internal Color currentBarColor = Color.Transparent;
+        internal float currentBarRatio = 0f;
         private readonly RectangleF[] presetRects = new RectangleF[3];
         private RectangleF targetFieldRect, moveButtonRect, jogRetractRect, jogExtendRect;
         private int calVisibleRows = 1;
@@ -79,7 +90,7 @@ namespace StrokeController
             MouseUp += OnCanvasMouseUp;
             MouseWheel += OnCanvasMouseWheel;
             MouseLeave += delegate { SetHover(""); };
-            MouseCaptureChanged += delegate { if (!Capture && jogHeld) { jogHeld = false; StopJog(); pressedId = ""; RequestFrame(); } };
+            MouseCaptureChanged += delegate { if (!Capture && jogHeld) { jogHeld = false; StopJog(); SetPressed(""); RequestFrame(); } };
             KeyDown += OnCanvasKeyDown;
             KeyPress += OnCanvasKeyPress;
         }
@@ -168,6 +179,23 @@ namespace StrokeController
             hoverId = next; hoverStarted = Environment.TickCount;
             RequestFrame();
         }
+        private float PressAmount(string id)
+        {
+            if (id == "") return 0f;
+            if (!motionEnabled) return pressedId == id ? 1f : 0f;
+            if (id == pressedId) return pressFrom + (1f - pressFrom) * TransitionProgress(pressStarted, 90);
+            if (id == previousPressedId) return previousPressFrom * (1f - TransitionProgress(pressStarted, 90));
+            return 0f;
+        }
+        private void SetPressed(string next)
+        {
+            if (next == pressedId) return;
+            float outgoing = PressAmount(pressedId);
+            pressFrom = PressAmount(next);
+            previousPressedId = pressedId; previousPressFrom = outgoing;
+            pressedId = next; pressStarted = Environment.TickCount;
+            RequestFrame();
+        }
         private void OnCanvasMouseMove(object sender, MouseEventArgs e)
         {
             PointF p = ToLogical(e.Location); mouseLogical = p;
@@ -207,10 +235,10 @@ namespace StrokeController
             {
                 if (hit.OnDown != null)
                 {
-                    pressedId = hit.Id;
+                    SetPressed(hit.Id);
                     hit.OnDown();
                 }
-                else if (hit.OnClick != null) pressedId = hit.Id;
+                else if (hit.OnClick != null) SetPressed(hit.Id);
                 RequestFrame();
                 return;
             }
@@ -226,13 +254,13 @@ namespace StrokeController
             PointF p = ToLogical(e.Location);
             if (dragKind != "")
             {
-                dragKind = ""; pressedId = ""; RequestFrame(); return;
+                dragKind = ""; SetPressed(""); RequestFrame(); return;
             }
             if (jogHeld)
             {
-                jogHeld = false; StopJog(); pressedId = ""; RequestFrame(); return;
+                jogHeld = false; StopJog(); SetPressed(""); RequestFrame(); return;
             }
-            string id = pressedId; pressedId = "";
+            string id = pressedId; SetPressed("");
             if (id != "")
             {
                 HitZone hit = HitRegion(p);
@@ -258,7 +286,8 @@ namespace StrokeController
                     int maxFirst = Math.Max(0, points.Count - calVisibleRows);
                     if (maxFirst > 0)
                     {
-                        calFirstRow = Math.Max(0, Math.Min(maxFirst, calFirstRow - notches * 3));
+                        int nextFirst = Math.Max(0, Math.Min(maxFirst, calFirstRow - notches * 3));
+                        SetCalibrationFirstRow(nextFirst);
                         RequestFrame();
                     }
                 }
@@ -289,7 +318,7 @@ namespace StrokeController
             float newThumbTop = ly - scrollDragOffset - trackY;
             float range = Math.Max(1f, trackH - calTableThumbH);
             int first = (int)Math.Round(Math.Max(0f, Math.Min(1f, newThumbTop / range)) * maxFirst);
-            if (first != calFirstRow) { calFirstRow = first; RequestFrame(); }
+            if (first != calFirstRow) { SetCalibrationFirstRow(first); RequestFrame(); }
         }
         private void ScrollMonitor(int deltaLines)
         {
@@ -299,26 +328,44 @@ namespace StrokeController
         }
         private void OnCanvasKeyDown(object sender, KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Escape) { EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return; }
+            if (e.KeyCode == Keys.Escape)
+            {
+                if (confirmationActive && confirmationOverwriteActive) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return;
+            }
             if (popupOpen)
             {
                 if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) { e.Handled = true; e.SuppressKeyPress = true; return; }
             }
             if (e.KeyCode == Keys.Enter)
             {
+                if (confirmationActive && confirmationOverwriteActive) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (activeField == "invert") { ToggleInvert(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "tableCell") { CommitCalibrationEdit(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "measurePos" && confirmationActive) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 if (activeField == "target") { MoveToTarget(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 if (activeField == "point" || activeField == "pointRaw") { AddCalibrationPointFromEditor(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 if (activeField != null) { CancelField(); e.Handled = true; e.SuppressKeyPress = true; return; }
             }
+            if (activeField == "invert" && e.KeyCode == Keys.Space)
+            {
+                ToggleInvert(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
+            }
             if (e.KeyCode == Keys.Tab && activeField != null)
             {
-                int ci = focusOrder.IndexOf(activeField);
-                if (ci >= 0 && focusOrder.Count > 0)
+                List<string> tabOrder = focusOrder;
+                if (drawerIndex == 1 && IsSettingsParamId(activeField))
                 {
-                    int ni = (ci + (e.Shift ? -1 : 1) + focusOrder.Count) % focusOrder.Count;
-                    SetActiveField(focusOrder[ni]);
+                    // Tab 只在参数页 9 项参数小卡之间顺序循环，不跳到左卡片目标输入框。
+                    tabOrder = new List<string>();
+                    for (int i = 0; i < focusOrder.Count; i++)
+                        if (IsSettingsParamId(focusOrder[i])) tabOrder.Add(focusOrder[i]);
+                }
+                int ci = tabOrder.IndexOf(activeField);
+                if (ci >= 0 && tabOrder.Count > 0)
+                {
+                    int ni = (ci + (e.Shift ? -1 : 1) + tabOrder.Count) % tabOrder.Count;
+                    SetActiveField(tabOrder[ni]);
                 }
                 e.Handled = true; e.SuppressKeyPress = true; return;
             }
@@ -421,9 +468,14 @@ namespace StrokeController
         private bool ActiveFieldInGroup(int group)
         {
             if (group == 0) return activeField == "span" || activeField == "nearDistance" || activeField == "tolerance";
-            if (group == 1) return activeField == "speed" || activeField == "nearPwm";
+            if (group == 1) return activeField == "speed" || activeField == "nearPwm" || activeField == "invert";
             if (group == 2) return activeField == "limit" || activeField == "startupDelay" || activeField == "overCurrentConfirm";
             return false;
+        }
+        private static bool IsSettingsParamId(string id)
+        {
+            return id == "span" || id == "nearDistance" || id == "tolerance" || id == "speed" || id == "nearPwm" ||
+                   id == "invert" || id == "limit" || id == "startupDelay" || id == "overCurrentConfirm";
         }
         internal void ToggleInvert()
         {
@@ -481,7 +533,8 @@ namespace StrokeController
         {
             SetTheme(light);
             drawerIndex = Math.Max(0, Math.Min(2, drawer));
-            popupOpen = false; confirmationActive = false; activeField = null; hoverId = ""; pressedId = "";
+            popupOpen = false; confirmationActive = false; activeField = null; hoverId = ""; previousHoverId = ""; hoverFrom = previousHoverFrom = 0f;
+            pressedId = ""; previousPressedId = ""; pressFrom = previousPressFrom = 0f;
             if (demo)
             {
                 for (int i = 0; i < 28; i++) DemoTick();

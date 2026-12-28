@@ -88,6 +88,7 @@ namespace StrokeController
             PaintRightCard(g, rightCardRect);
             PaintFooter(g);
             PaintToast(g);
+            if (confirmationActive && confirmationOverwriteActive) PaintOverwriteModal(g);
         }
 
         private void DrawCard(Graphics g, RectangleF r, float radius)
@@ -104,10 +105,20 @@ namespace StrokeController
                 case BtnTone.Quiet: fill = Color.Transparent; ink = theme.Text; line = Color.Transparent; break;
                 case BtnTone.Placeholder: fill = Color.Transparent; ink = theme.Muted; line = Color.Transparent; break;
                 case BtnTone.Primary: fill = theme.Primary; ink = theme.OnAction; line = Color.Transparent; break;
+                case BtnTone.SoftPrimary:
+                    // 参数页“应用 (临时生效)”柔和填充态：浅色 #E8F0FE + #1A73E8；深色 16% 主题蓝 + #8AB4F8。
+                    fill = theme.IsLight ? Color.FromArgb(0xE8, 0xF0, 0xFE) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.16f);
+                    ink = theme.IsLight ? Color.FromArgb(0x1A, 0x73, 0xE8) : theme.Primary;
+                    line = Color.Transparent; break;
                 case BtnTone.Danger: fill = theme.Danger; ink = Color.White; line = Color.Transparent; break;
                 case BtnTone.Stop: fill = theme.Danger; ink = Color.White; line = Color.Transparent; break;
                 case BtnTone.WindowClose: fill = Color.Transparent; ink = theme.Muted; line = Color.Transparent; break;
                 case BtnTone.Outline: fill = Color.Transparent; ink = theme.Text; line = theme.ControlLine; break;
+                case BtnTone.EndpointCapsule:
+                    // 浅色端点卡片内的“采集”胶囊：纯白底 + #DADCE0 描边，悬停 #F1F3F4。
+                    fill = theme.IsLight ? Color.FromArgb(0xFF, 0xFF, 0xFF) : Color.Transparent;
+                    ink = theme.Text;
+                    line = theme.IsLight ? Color.FromArgb(0xDA, 0xDC, 0xE0) : theme.ControlLine; break;
                 case BtnTone.PrimaryOutline: fill = Color.Transparent; ink = theme.Primary; line = theme.Primary; break;
                 case BtnTone.DangerOutline: fill = Color.Transparent; ink = theme.DangerText; line = theme.Danger; break;
                 case BtnTone.Tab:
@@ -132,18 +143,57 @@ namespace StrokeController
             }
         }
 
-        private GraphicsState BeginButtonHover(Graphics g, string id, RectangleF r, bool enabled, float maxGrowth = 5f)
+        private float HoverMix(string id)
         {
-            if (!enabled || pressedId == id) return null;
-            float amount = HoverAmount(id);
-            if (amount <= 0f) return null;
-            // Only the artwork scales. Layout and mouse targets stay fixed, including jog/stop.
-            float extra = Math.Min(0.04f, maxGrowth / Math.Max(r.Width, r.Height)) * amount;
+            if (String.IsNullOrEmpty(id)) return 0f;
+            // 减少动态效果或快照渲染时直接呈现最终 Hover 色，不放大按钮几何。
+            if (!motionEnabled) return hoverId == id ? 1f : 0f;
+            return HoverAmount(id);
+        }
+
+        private Color HoverLineColor(Color line)
+        {
+            Color target = theme.IsLight ? Color.FromArgb(0x20, 0x21, 0x24) : Color.White;
+            return CanvasTheme.Blend(line, target, 0.22f);
+        }
+
+        private GraphicsState ApplyButtonScale(Graphics g, RectangleF r, float scale)
+        {
+            if (Math.Abs(scale - 1f) < 0.0001f) return null;
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
             GraphicsState state = g.Save();
-            g.TranslateTransform(-(r.X + r.Width / 2f) * extra, -(r.Y + r.Height / 2f) * extra);
-            g.ScaleTransform(1f + extra, 1f + extra);
+            g.TranslateTransform(cx, cy);
+            g.ScaleTransform(scale, scale);
+            g.TranslateTransform(-cx, -cy);
             return state;
         }
+
+        private GraphicsState BeginButtonTransform(Graphics g, string id, RectangleF r, bool active, float hoverScale)
+        {
+            if (!active || String.IsNullOrEmpty(id)) return null;
+            float hoverMix = HoverMix(id);
+            float pressMix = PressAmount(id);
+            float scale = (1f + (hoverScale - 1f) * hoverMix) * (1f - 0.02f * pressMix);
+            return ApplyButtonScale(g, r, scale);
+        }
+
+        private GraphicsState BeginButtonPress(Graphics g, string id, RectangleF r, bool active)
+        {
+            if (String.IsNullOrEmpty(id)) return null;
+            // 兼容缩放检查入口：active=true 表示按下态（在悬停基础上再乘 0.98）；active=false 时仅呈现当前 Hover 放大。
+            float hoverMix = HoverMix(id);
+            float scale = 1f + 0.028f * hoverMix;
+            if (active) scale *= 0.98f;
+            if (scale > 1.0001f && hoverMix <= 0f) scale = 1f;
+            return ApplyButtonScale(g, r, scale);
+        }
+
+        private static Color ScaleAlpha(Color c, float factor)
+        {
+            factor = Math.Max(0f, Math.Min(1f, factor));
+            return Color.FromArgb((int)Math.Round(c.A * factor), c.R, c.G, c.B);
+        }
+
         private void DrawButton(Graphics g, string id, RectangleF r, string text, string icon, BtnTone tone, bool enabled, Action onClick,
             float radius = 14f, Font font = null, bool stack = false, Action onDown = null, bool selected = false, Color? iconColor = null, Color? backdrop = null,
             bool hold = false, bool alignLeft = false)
@@ -152,23 +202,34 @@ namespace StrokeController
             Color bg = backdrop ?? theme.Panel;
             Color fill, ink, line;
             StyleButton(tone, selected, enabled, bg, out fill, out ink, out line);
-            bool hover = enabled && hoverId == id && (onClick != null || onDown != null);
-            bool press = enabled && pressedId == id && (pressedId.Length > 0) && (onClick != null || onDown != null);
-            if (hover)
+            bool clickable = enabled && (onClick != null || onDown != null);
+            bool press = clickable && pressedId == id && pressedId.Length > 0;
+            Color hoverFill = fill, hoverInk = ink, hoverLine = line.A > 0 ? HoverLineColor(line) : line;
+            if (clickable)
             {
-                if (tone == BtnTone.Primary) fill = theme.PrimaryHover;
-                else if (tone == BtnTone.Danger || tone == BtnTone.Stop) fill = theme.DangerHover;
-                else if (tone == BtnTone.WindowClose) { fill = theme.Danger; ink = Color.White; }
-                else if (tone == BtnTone.PrimaryOutline) { fill = theme.AccentSoft; }
-                else if (tone == BtnTone.DangerOutline) { fill = theme.DangerTint; }
-                else if (tone == BtnTone.Inactive) { fill = CanvasTheme.Blend(bg, theme.ControlHover, 0.55f); ink = theme.Text; line = CanvasTheme.Blend(bg, theme.ControlLine, 0.75f); }
-                else if (tone == BtnTone.Outline) { fill = theme.ControlHover; }
-                else if (tone == BtnTone.Neutral) { fill = theme.ControlHover; }
-                else if (tone == BtnTone.Quiet || tone == BtnTone.Placeholder) { fill = theme.ControlHover; ink = theme.Text; }
-                else if (tone == BtnTone.Tab && !selected) { fill = theme.ControlHover; ink = theme.Text; }
+                if (tone == BtnTone.Primary) hoverFill = theme.PrimaryHover;
+                else if (tone == BtnTone.SoftPrimary) hoverFill = theme.IsLight ? Color.FromArgb(0xD2, 0xE3, 0xFC) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.24f);
+                else if (tone == BtnTone.Danger || tone == BtnTone.Stop) hoverFill = theme.DangerHover;
+                else if (tone == BtnTone.WindowClose) { hoverFill = theme.Danger; hoverInk = Color.White; }
+                else if (tone == BtnTone.PrimaryOutline) { hoverFill = theme.AccentSoft; }
+                else if (tone == BtnTone.DangerOutline) { hoverFill = theme.DangerTint; }
+                else if (tone == BtnTone.Inactive) { hoverFill = CanvasTheme.Blend(bg, theme.ControlHover, 0.55f); hoverInk = theme.Text; hoverLine = CanvasTheme.Blend(bg, theme.ControlLine, 0.75f); }
+                else if (tone == BtnTone.Outline) { hoverFill = theme.ControlHover; }
+                else if (tone == BtnTone.EndpointCapsule) { hoverFill = theme.IsLight ? Color.FromArgb(0xF1, 0xF3, 0xF4) : theme.ControlHover; hoverLine = line; }
+                else if (tone == BtnTone.Neutral) { hoverFill = theme.ControlHover; }
+                else if (tone == BtnTone.Quiet || tone == BtnTone.Placeholder) { hoverFill = theme.ControlHover; hoverInk = theme.Text; }
+                else if (tone == BtnTone.Tab && !selected) { hoverFill = theme.ControlHover; hoverInk = theme.Text; }
+            }
+            float mix = clickable ? HoverMix(id) : 0f;
+            if (mix > 0f)
+            {
+                fill = CanvasTheme.Blend(fill, hoverFill, mix);
+                ink = CanvasTheme.Blend(ink, hoverInk, mix);
+                if (line.A > 0 || hoverLine.A > 0) line = CanvasTheme.Blend(line, hoverLine, mix);
             }
             if (press) fill = fill.A == 0 ? CanvasTheme.Blend(bg, theme.ControlHover, 0.65f) : CanvasTheme.Blend(fill, Color.Black, 0.14f);
-            GraphicsState zoom = BeginButtonHover(g, id, r, enabled, tone == BtnTone.Tab ? 2f : 5f);
+            // Hover 平滑放大至 1.028f（小图标按钮另用 1.08f），Pressed 平滑缩至 0.98f，均围绕自身中心。
+            GraphicsState pressState = BeginButtonTransform(g, id, r, clickable, 1.028f);
             Dp.Round(g, r, Math.Min(radius, r.Height / 2f), fill, line, 1f);
             Color ic = iconColor ?? ink;
             float padX = 10f;
@@ -196,8 +257,8 @@ namespace StrokeController
                 else
                     Dp.Text(g, text, f, ink, new RectangleF(r.X + 4f, r.Y, r.Width - 8f, r.Height), Dp.CenterMidEllipsis);
             }
-            if (zoom != null) g.Restore(zoom);
-            if (enabled && (onClick != null || onDown != null))
+            if (pressState != null) g.Restore(pressState);
+            if (clickable)
             {
                 AddRegion(id, r, onClick, onDown, null, false);
             }
@@ -248,20 +309,26 @@ namespace StrokeController
             float connW = Math.Max(88f, 14f + 14f + 5f + Dp.Measure(g, connectText, UiFonts.SmallBold).Width + 14f);
             RectangleF connectR = new RectangleF(sepX2 - 8f - connW, btnY, connW, btnH);
             RectangleF refreshR = new RectangleF(connectR.X - 6f - 32f, btnY, 32f, btnH);
-            float portW = 144f;
+            float portW = 120f;
             portPickerRect = new RectangleF(refreshR.X - 6f - portW, btnY, portW, btnH);
 
             // Port picker (custom drawing with trailing chevron)
-            bool portHover = portEnabled && hoverId == "portPicker";
             Color pFill, pInk, pLine;
             StyleButton(BtnTone.Neutral, false, portEnabled, theme.Window, out pFill, out pInk, out pLine);
-            if (portHover) pFill = theme.ControlHover;
-            GraphicsState portZoom = BeginButtonHover(g, "portPicker", portPickerRect, portEnabled);
+            float portMix = portEnabled ? HoverMix("portPicker") : 0f;
+            if (portMix > 0f)
+            {
+                pFill = CanvasTheme.Blend(pFill, theme.ControlHover, portMix);
+                if (pLine.A > 0) pLine = CanvasTheme.Blend(pLine, HoverLineColor(pLine), portMix);
+            }
+            bool portPress = portEnabled && pressedId == "portPicker" && !String.IsNullOrEmpty(pressedId);
+            if (portPress) pFill = CanvasTheme.Blend(pFill, Color.Black, 0.10f);
+            GraphicsState portPressState = BeginButtonTransform(g, "portPicker", portPickerRect, portEnabled, 1.028f);
             Dp.Round(g, portPickerRect, 14f, pFill, pLine, 1f);
             Dp.Text(g, demo ? "离线演示" : SelectedPortName ?? "选择串口", UiFonts.SmallBold, portEnabled ? theme.Text : theme.Disabled,
                 new RectangleF(portPickerRect.X + 12f, portPickerRect.Y, portPickerRect.Width - 34f, portPickerRect.Height), Dp.LeftMidEllipsis);
             Dp.Icon(g, "chevron", portPickerRect.Right - 23f, portPickerRect.Y + (btnH - 13f) / 2f, 13f, portEnabled ? theme.Muted : theme.Disabled);
-            if (portZoom != null) g.Restore(portZoom);
+            if (portPressState != null) g.Restore(portPressState);
             if (portEnabled) AddRegion("portPicker", portPickerRect, OpenPorts);
             headerInteractiveRects.Add(portPickerRect);
 
@@ -271,7 +338,7 @@ namespace StrokeController
             headerInteractiveRects.Add(connectR);
             DrawButton(g, "stop", stopR, "急停  Esc", "stop", BtnTone.Stop, stopEnabled, EmergencyStop, 999f, UiFonts.SmallBold, false, null, false, null, theme.Window);
             headerInteractiveRects.Add(stopR);
-            Color themeIcon = theme.IsLight ? theme.Primary : theme.Warning;
+            Color themeIcon = theme.IsLight ? theme.Muted : theme.Warning;
             DrawButton(g, "theme", themeR, "", theme.IsLight ? "moon" : "sun", BtnTone.Quiet, true, ToggleTheme, 14f, UiFonts.SmallBold, false, null, false, themeIcon, theme.Window);
             headerInteractiveRects.Add(themeR);
             DrawButton(g, "min", minR, "", "min", BtnTone.Quiet, true, delegate { WindowState = FormWindowState.Minimized; }, 10f, UiFonts.SmallBold, false, null, false, null, theme.Window);
@@ -322,45 +389,52 @@ namespace StrokeController
                 feedbackQualityPillRect = pill;
                 qX = pill.X;
             }
+            SyncClearFaultAnimation();
             float clearW = 100f, clearH = 26f;
-            float clearX = qX - 8f - clearW;
-            DrawButton(g, "clearFault", new RectangleF(clearX, y + 2f, clearW, clearH), "清除故障", "shield",
-                clearFaultDanger ? BtnTone.DangerOutline : BtnTone.Placeholder, clearFaultEnabled, ClearFaultNow, 13f, UiFonts.Small, false, null, false, null, theme.Panel);
+            clearFaultRect = RectangleF.Empty;
+            bool showClearFault = Connected && device != null && device.Fault != "NONE" && !clearFaultHidden;
+            if (showClearFault && clearFaultAlpha > 0.001f)
+            {
+                float clearX = qX - 8f - clearW + clearFaultOffsetX;
+                RectangleF clearRect = new RectangleF(clearX, y + 2f, clearW, clearH);
+                clearFaultRect = clearRect;
+                PaintClearFaultButton(g, clearRect, clearFaultEnabled, clearFaultAlpha);
+            }
 
             float divY = y + 35f;
             Dp.Line(g, theme.Line, inner.X, divY, inner.Right, divY, 1f);
 
-            // Flexible vertical distribution inside the shared 4-column grid.
-            float baseTotal = 449f;
-            float spare = Math.Min(160f, Math.Max(0f, inner.Height - baseTotal));
-            float extraPos = Math.Min(60f, spare * 0.25f);
-            float rem = spare - extraPos;
-            float gap1 = 10f + rem * 0.08f, gap2 = 10f + rem * 0.10f, gap3 = 12f + rem * 0.12f, gap4 = 14f + rem * 0.14f;
-            float gap5 = 6f + rem * 0.08f, gap6 = 8f + rem * 0.10f, gap7 = 8f + rem * 0.12f, gap8 = 6f + rem * 0.08f;
-            float posH = 64f + extraPos, statsH = 52f, progressH = 64f;
-            float rowY = divY + gap1;
+            // 纵向弹性排版：收紧上方“实时行程 → 主数字/波形 → 四格读数舱”的间距，
+            // 把行程进度轨道锚定在左卡片高度约 49% 的黄金腰线位置，作为监测区与运动控制区的视觉分界；
+            // 剩余呼吸留白分配给进度条与运动控制之间以及底部内边距。
+            float posH = 78f, statsH = 68f, progressH = 64f;
+            float gap5 = 8f, gap6 = 10f, gap7 = 10f;
+            float gaugeTrackInBlock = 18f + Math.Min(26f, Math.Max(14f, (progressH - 18f) * 0.38f));
+            float desiredTrackY = card.Y + card.Height * 0.49f;
+            float gaugeTop = desiredTrackY - gaugeTrackInBlock;
+            float minGaugeTop = divY + 10f + posH + 10f + statsH + 10f;
+            if (gaugeTop < minGaugeTop) gaugeTop = minGaugeTop;
+            float upperGap = Math.Max(10f, (gaugeTop - divY - posH - statsH) / 3f);
+            float rowY = divY + upperGap;
             RectangleF posRow = new RectangleF(inner.X, rowY, inner.Width, posH);
             PaintPositionRow(g, posRow, inner);
-            rowY = posRow.Bottom + gap2;
+            rowY = posRow.Bottom + upperGap;
 
-            // 4 metric cards aligned exactly to the 4 grid columns.
-            string[] statTitles = { "目标位置", "距目标", "ADC", "电流" };
-            string[] statValues = { targetStatText, errorStatText, rawStatText, currentStatText };
-            for (int i = 0; i < 4; i++)
-            {
-                RectangleF sr = GridCell(inner, gap, rowY, statsH, i, 1);
-                Dp.Round(g, sr, 14f, theme.Surface, Color.FromArgb(theme.IsLight ? 255 : 90, theme.Line), 1f);
-                Dp.Text(g, statTitles[i], UiFonts.Small, theme.Muted, new RectangleF(sr.X + 12f, sr.Y + 6f, sr.Width - 18f, 16f), Dp.LeftMidEllipsis);
-                Dp.Text(g, statValues[i], UiFonts.StatValue, theme.Text, new RectangleF(sr.X + 12f, sr.Y + 24f, sr.Width - 20f, sr.Height - 27f), Dp.LeftMidEllipsis);
-            }
-            rowY += statsH + gap3;
+            // 一体式内凹读数舱：外边缘与下方 4 列网格严格对齐，内部 4 等分。
+            RectangleF statsDock = new RectangleF(inner.X, rowY, inner.Width, statsH);
+            PaintStatsDock(g, statsDock);
+            rowY = statsDock.Bottom + upperGap;
 
             PaintGaugeBlock(g, new RectangleF(inner.X, rowY, inner.Width, progressH));
-            rowY += progressH + gap4;
+            float gaugeBottom = rowY + progressH;
+            float motionH = 22f + gap5 + 48f + gap6 + 48f + gap7 + 28f;
+            float lowerAvail = Math.Max(0f, inner.Bottom - gaugeBottom);
+            float lowerRemain = Math.Max(0f, lowerAvail - motionH);
+            float lowerGap = Math.Max(14f, lowerRemain * 0.42f);
+            rowY = gaugeBottom + lowerGap;
 
             // Motion block: all rows share the same 4-column math grid.
             Dp.Text(g, "运动控制", UiFonts.Strong, theme.Text, inner.X, rowY, inner.Width, 22f, Dp.LeftMid);
-            Dp.Text(g, "按住点动，松开停止", UiFonts.Small, theme.Muted, inner.X, rowY, inner.Width, 22f, Dp.RightMid);
             rowY += 22f + gap5;
 
             RectangleF jogL = GridCell(inner, gap, rowY, 48f, 0, 2);
@@ -392,22 +466,147 @@ namespace StrokeController
                 bool en = gaugeHasSpan && !confirmationActive;
                 DrawButton(g, pid, pr, label, null, BtnTone.Neutral, en, delegate { ClickPreset(preset); }, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             }
-            rowY += 28f + gap8;
+        }
 
-            RectangleF statusRect = new RectangleF(inner.X, Math.Min(rowY, inner.Bottom - 18f), inner.Width, 18f);
-            string hint = targetError && gaugeHasSpan ? "目标须在 0.00 到 " + Mm(gaugeSpan) + " mm 之间，最多 3 位小数。" : "";
-            bool showHint = hint.Length > 0 && (device == null || device.Fault == "NONE");
-            Dp.Text(g, showHint ? hint : statusText, UiFonts.Small, showHint ? theme.DangerText : statusColor, statusRect, Dp.LeftMidEllipsis);
+        private void PaintClearFaultButton(Graphics g, RectangleF r, bool enabled, float alpha)
+        {
+            bool clickable = enabled && !clearFaultFadeActive;
+            float mix = clickable ? HoverMix("clearFault") : 0f;
+            bool press = clickable && pressedId == "clearFault";
+            Color fill = theme.DangerTint;
+            Color border = CanvasTheme.Alpha(theme.Danger, theme.IsLight ? 0.55f : 0.72f);
+            Color ink = theme.DangerText;
+            Color hoverFill = theme.IsLight ? CanvasTheme.Blend(theme.DangerTint, theme.Danger, 0.10f) : CanvasTheme.Blend(theme.DangerTint, theme.Danger, 0.20f);
+            Color hoverBorder = theme.Danger;
+            Color hoverInk = theme.IsLight ? theme.DangerText : Color.FromArgb(0xFF, 0xD7, 0xD5);
+            if (mix > 0f)
+            {
+                fill = CanvasTheme.Blend(fill, hoverFill, mix);
+                border = CanvasTheme.Blend(border, hoverBorder, mix);
+                ink = CanvasTheme.Blend(ink, hoverInk, mix);
+            }
+            if (press) fill = CanvasTheme.Blend(fill, Color.Black, 0.10f);
+            float paintAlpha = (!enabled && !clearFaultFadeActive) ? alpha * 0.55f : alpha;
+            fill = ScaleAlpha(fill, paintAlpha);
+            border = ScaleAlpha(border, paintAlpha);
+            ink = ScaleAlpha(ink, paintAlpha);
+            GraphicsState pressState = BeginButtonTransform(g, "clearFault", r, clickable, 1.028f);
+            Dp.Round(g, r, r.Height / 2f, fill, border, 1f);
+            float iconSize = 14f, pad = 10f;
+            Dp.Icon(g, "shield", r.X + pad, r.Y + (r.Height - iconSize) / 2f, iconSize, ink);
+            Dp.Text(g, "清除故障", UiFonts.SmallBold, ink, new RectangleF(r.X + pad + iconSize + 4f, r.Y, r.Width - pad * 2f - iconSize - 4f, r.Height), Dp.CenterMidEllipsis);
+            if (pressState != null) g.Restore(pressState);
+            if (clickable && alpha >= 0.999f) AddRegion("clearFault", r, ClearFaultNow, null, null, false);
+        }
+
+        private void PaintStatsDock(Graphics g, RectangleF dock)
+        {
+            statsDockRect = dock;
+            currentBarRect = RectangleF.Empty;
+            currentBarColor = Color.Transparent;
+            currentBarRatio = 0f;
+            Color dockFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x20, 0x21, 0x24);
+            Color dockBorder = theme.IsLight ? Color.FromArgb(0xDA, 0xDC, 0xE0) : Color.FromArgb(0x3C, 0x40, 0x43);
+            Dp.Round(g, dock, 16f, dockFill, dockBorder, 1f);
+            float cellW = dock.Width / 4f;
+            Color divider = CanvasTheme.Alpha(dockBorder, 0.9f);
+            float divTop = dock.Y + dock.Height * 0.22f, divBottom = dock.Y + dock.Height * 0.78f;
+            for (int i = 1; i < 4; i++)
+                Dp.Line(g, divider, dock.X + cellW * i, divTop, dock.X + cellW * i, divBottom, 1f);
+
+            string[] titles = { "目标位置", "距目标", "ADC", "电流" };
+            string[] values = { targetStatText, errorStatText, rawStatText, currentStatText };
+            Color[] dots =
+            {
+                Color.FromArgb(0x8A, 0xB4, 0xF8),
+                Color.FromArgb(0x8A, 0xB4, 0xF8),
+                theme.IsLight ? Color.FromArgb(0x9A, 0xA0, 0xA6) : Color.FromArgb(0xBD, 0xC1, 0xC6),
+                theme.IsLight ? Color.FromArgb(0x13, 0x73, 0x33) : Color.FromArgb(0x81, 0xC9, 0x95)
+            };
+            for (int i = 0; i < 4; i++)
+            {
+                RectangleF cell = new RectangleF(dock.X + cellW * i, dock.Y, cellW, dock.Height);
+                float padX = 12f, labelY = cell.Y + 8f, labelH = 17f, dotSize = 4f;
+                using (Brush dotBrush = new SolidBrush(dots[i])) g.FillEllipse(dotBrush, cell.X + padX, labelY + (labelH - dotSize) / 2f, dotSize, dotSize);
+                Dp.Text(g, titles[i], UiFonts.StatLabel, theme.Muted, new RectangleF(cell.X + padX + dotSize + 6f, labelY, Math.Max(10f, cell.Width - padX * 2f - dotSize - 6f), labelH), Dp.LeftMidEllipsis);
+
+                string valueText, unitText; bool hasValue;
+                ParseStatValue(values[i], out valueText, out unitText, out hasValue);
+                float baselineY = cell.Y + 49f;
+                if (!hasValue)
+                {
+                    DrawBaselineText(g, "--", UiFonts.StatValue, theme.Disabled, cell.X + padX, baselineY);
+                }
+                else
+                {
+                    DrawBaselineText(g, valueText, UiFonts.StatValue, theme.Text, cell.X + padX, baselineY);
+                    if (unitText.Length > 0)
+                    {
+                        float valueW = Dp.Measure(g, valueText, UiFonts.StatValue).Width;
+                        DrawBaselineText(g, unitText, UiFonts.StatUnit, theme.Muted, cell.X + padX + valueW + 4f, baselineY);
+                    }
+                }
+
+                if (i == 3)
+                {
+                    float barX = cell.X + padX, barW = Math.Max(0f, cell.Width - padX * 2f), barH = 2f, barY = dock.Bottom - 8f;
+                    RectangleF track = new RectangleF(barX, barY, barW, barH);
+                    currentBarRect = track;
+                    Dp.FillRound(g, track, 1f, CanvasTheme.Alpha(dockBorder, 0.75f));
+                    int current = device != null ? device.Current : -1;
+                    int limit = device != null ? device.Limit : 0;
+                    if (current >= 0 && limit > 0)
+                    {
+                        float ratio = Math.Max(0f, Math.Min(1f, (float)current / limit));
+                        bool over = (limit > 0 && current >= limit) || (device != null && device.Fault == "OVERCURRENT");
+                        Color barColor = over ? theme.Danger : ratio > 0.75f ? theme.Warning : theme.Success;
+                        currentBarRatio = ratio;
+                        currentBarColor = barColor;
+                        if (ratio > 0f)
+                            Dp.FillRound(g, new RectangleF(barX, barY, Math.Max(barH, barW * ratio), barH), 1f, barColor);
+                    }
+                }
+            }
+        }
+
+        private static void ParseStatValue(string display, out string value, out string unit, out bool hasValue)
+        {
+            value = ""; unit = ""; hasValue = false;
+            string s = (display ?? "").Trim();
+            if (s.Length == 0 || s.StartsWith("—", StringComparison.Ordinal)) return;
+            if (s.EndsWith(" mm", StringComparison.Ordinal)) { value = s.Substring(0, s.Length - 3); unit = "mm"; }
+            else if (s.EndsWith(" mA", StringComparison.Ordinal)) { value = s.Substring(0, s.Length - 3); unit = "mA"; }
+            else value = s;
+            value = value.Trim();
+            hasValue = value.Length > 0;
+        }
+
+        private static void DrawBaselineText(Graphics g, string text, Font font, Color color, float x, float baselineY)
+        {
+            if (String.IsNullOrEmpty(text)) return;
+            FontFamily family = font.FontFamily;
+            float ascent = font.SizeInPoints * g.DpiY / 72f * family.GetCellAscent(font.Style) / family.GetEmHeight(font.Style);
+            using (StringFormat format = new StringFormat(StringFormat.GenericTypographic))
+            {
+                format.FormatFlags |= StringFormatFlags.NoWrap;
+                format.Alignment = StringAlignment.Near;
+                format.LineAlignment = StringAlignment.Near;
+                using (Brush brush = new SolidBrush(color))
+                    g.DrawString(text, font, brush, new PointF(x, baselineY - ascent), format);
+            }
         }
 
         private void PaintPositionRow(Graphics g, RectangleF row, RectangleF inner)
         {
             float leftW = Math.Max(204f, row.Width * 0.35f);
-            float valueH = row.Height;
+            // 主行程大数字按数字字形高度居中，与右侧波形图框的几何中心严格对齐（不再受字体 descender 影响整体偏下）。
             SizeF vs = Dp.Measure(g, positionValueText, UiFonts.Position);
-            Dp.Text(g, positionValueText, UiFonts.Position, theme.Text, row.X - 2f, row.Y, leftW, valueH, Dp.LeftMidEllipsis);
-            float unitX = row.X + Math.Min(leftW - 34f, vs.Width + 4f);
-            Dp.Text(g, "mm", UiFonts.PositionUnit, theme.Muted, new RectangleF(unitX, row.Y + valueH * 0.18f, 48f, valueH * 0.62f), Dp.LeftMid);
+            float rowCenterY = row.Y + row.Height / 2f;
+            float emPx = UiFonts.Position.SizeInPoints * g.DpiY / 72f;
+            float baselineY = rowCenterY + emPx * 0.35f;
+            DrawBaselineText(g, positionValueText, UiFonts.Position, theme.Text, row.X - 2f, baselineY);
+            float unitX = row.X + Math.Min(leftW - 34f, vs.Width + 6f);
+            DrawBaselineText(g, "mm", UiFonts.PositionUnit, theme.Muted, unitX, baselineY);
             sparkRect = new RectangleF(row.X + leftW + 10f, row.Y, row.Width - leftW - 10f, row.Height);
             PaintSparkline(g, sparkRect);
         }
