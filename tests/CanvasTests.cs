@@ -201,6 +201,160 @@ internal static class CanvasTests
         }
     }
 
+
+    private static void CalibrationRedesignTests()
+    {
+        Section("C1-C5 calibration redesign: header quick-endpoints / editable role dropdown / single-click & Tab cells / decoupled live ADC / pinpoint conflict diagnostics");
+
+        // C1: Missing endpoints expose header quick-capture pills; when both exist, header shows ready state without buttons.
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            Check(!HasZone(f, "calMin") && !HasZone(f, "calMax") && !HasZone(f, "calQuickMin") && !HasZone(f, "calQuickMax"),
+                "C1: full calibration hides all endpoint capture buttons and shows quiet ready pill");
+            f.SoftDeleteCalibrationPoint(0);
+            f.SoftDeleteCalibrationPoint(5);
+            Render(f);
+            Check(HasZone(f, "calQuickMin") && HasZone(f, "calQuickMax"),
+                "C1: missing retract/extend endpoints automatically surface +补缩回端 / +补伸出端 header capsules");
+            Set(f, "demoPosition", 1.0m); Refresh(f); Render(f);
+            Click(f, "calQuickMin");
+            Render(f);
+            Check(f.Points[0].Position == 0 && !f.IsCalibrationRowSoftDeleted(f.Points[0]) && !HasZone(f, "calQuickMin") && HasZone(f, "calQuickMax"),
+                "C1: clicking +补缩回端 restores/captures 0.00 mm locally with live ADC and hides calQuickMin");
+        }
+
+        // C2: Clicking 点位 role capsule opens role popup; switching role updates position or merges via overwrite modal; 中间点 opens position edit.
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            Click(f, "calRole1");
+            Render(f);
+            Check((bool)Get(f, "popupOpen") && Str(f, "popupKind") == "calRole" && (int)Get(f, "rolePopupRow") == 1
+                && HasZone(f, "popupRole0") && HasZone(f, "popupRole1") && HasZone(f, "popupRole2"),
+                "C2: clicking a row's 点位 capsule opens the 3-option role selector popup");
+            // Press Esc closes the role popup without firing STOP
+            List<string> writes = new List<string>();
+            f.TestWrite = delegate(string cmd) { writes.Add(cmd); };
+            KeyDown(f, Keys.Escape);
+            Check(!(bool)Get(f, "popupOpen") && writes.Count == 0,
+                "C2/C3: Esc closes the role popup cleanly without sending STOP");
+
+            // Delete 0.00 mm endpoint, then promote row 1 (10.00 mm, ADC 1910) to 缩回端 -> directly snaps to 0.00 mm
+            f.SoftDeleteCalibrationPoint(0);
+            Render(f);
+            Click(f, "calRole1"); Render(f);
+            Click(f, "popupRole0"); Render(f);
+            Check(f.EffectivePointCount == 5 && f.Points[0].Position == 0 && f.Points[0].Raw == 1910 && !f.IsCalibrationRowSoftDeleted(f.Points[0]),
+                "C2: promoting a row to 缩回端 when 0.00 mm was deleted snaps it cleanly to 0.00 mm");
+
+            // Switching an existing 0.00 mm endpoint to 中间点 opens inline position editor immediately
+            Click(f, "calRole0"); Render(f);
+            Click(f, "popupRole1"); Render(f);
+            Check(Str(f, "activeField") == "tableCell" && (int)Get(f, "editTableRow") == 0 && (int)Get(f, "editTableCol") == 0 && (bool)Get(f, "selectAll"),
+                "C2: switching an endpoint to 中间点 immediately opens inline position editing");
+            KeyDown(f, Keys.Escape);
+            Check(Str(f, "activeField") == "" && writes.Count == 0,
+                "C3: Esc inside tableCell cancels editing without sending STOP");
+        }
+
+        // C2 overwrite merge when target endpoint already exists
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            // Add draft row at 2.00 mm with ADC 1480, then promote it to 缩回端 while 0.00 mm (ADC 1390) exists
+            SetText(f, "point", "2.0"); f.FieldById("pointRaw").Text = "1480"; Update(f); Render(f); Click(f, "addPoint");
+            Render(f);
+            Click(f, "calRole1"); Render(f);
+            Click(f, "popupRole0");
+            Check(f.HasConfirmation && f.ConfirmationIsOverwrite && f.ConfirmationPositionUm == 0 && f.ConfirmationOldAdc == 1390 && f.ConfirmationNewAdc == 1480,
+                "C2: promoting a row to 缩回端 when 0.00 mm exists opens overwrite modal (1390 -> 1480)");
+            f.ConfirmCurrentDialog();
+            Check(!f.HasConfirmation && f.PointCount == 6 && f.Points[0].Position == 0 && f.Points[0].Raw == 1480,
+                "C2: confirming role promotion merges the new ADC into 0.00 mm and removes the temporary intermediate row");
+        }
+
+        // C3: Single-click cell editing + Tab / Shift+Tab / Down / Up navigation across cells
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            Click(f, "calCellPos1");
+            Check(Str(f, "activeField") == "tableCell" && (int)Get(f, "editTableRow") == 1 && (int)Get(f, "editTableCol") == 0,
+                "C3: single-clicking 位置 cell immediately enters inline editing");
+            KeyPress(f, '1'); KeyPress(f, '1'); KeyPress(f, '.'); KeyPress(f, '5');
+            KeyDown(f, Keys.Tab);
+            Check(Str(f, "activeField") == "tableCell" && f.Points[1].Position == 11500 && (int)Get(f, "editTableRow") == 1 && (int)Get(f, "editTableCol") == 1,
+                "C3: Tab commits position 11.50 mm and jumps to ADC column on the same row");
+            KeyPress(f, '1'); KeyPress(f, '9'); KeyPress(f, '6'); KeyPress(f, '0');
+            KeyDown(f, Keys.Tab);
+            Check(Str(f, "activeField") == "tableCell" && f.Points[1].Raw == 1960 && (int)Get(f, "editTableRow") == 2 && (int)Get(f, "editTableCol") == 0,
+                "C3: Tab from ADC column commits 1960 and advances to next row's 位置 column");
+            KeyDown(f, Keys.Down);
+            Check(Str(f, "activeField") == "tableCell" && (int)Get(f, "editTableRow") == 3 && (int)Get(f, "editTableCol") == 0,
+                "C3: Down arrow moves vertically to the same column on the next row");
+            KeyDown(f, Keys.Enter);
+            Check(Str(f, "activeField") == "", "C3: Enter commits and exits table editing");
+        }
+
+        // C4: Decoupled live ADC tracking when typing manual caliper position + syncRaw button + preserved Measure confirmation panel
+        List<string> c4Writes;
+        using (MainForm f = NewConnected(out c4Writes))
+        {
+            Feed(f, Frame(2500, 28400, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(f.PointRawFollowsLive && f.FieldById("pointRaw").Text == "2500" && !HasZone(f, "syncRaw"),
+                "C4: pointRaw starts in live-tracking mode without syncRaw button");
+            // User types caliper reading 27.15 mm into position field
+            Click(f, "point");
+            KeyPress(f, '2'); KeyPress(f, '7'); KeyPress(f, '.'); KeyPress(f, '1'); KeyPress(f, '5');
+            CancelFocusOnly(f);
+            // Push-rod moves/settles to new ADC 2649
+            Feed(f, Frame(2649, 32060, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(f.FieldById("point").Text == "27.15" && f.FieldById("pointRaw").Text == "2649" && f.PointRawFollowsLive,
+                "C4: typing a caliper position preserves 27.15 mm while ADC box keeps tracking live telemetry (2500 -> 2649)");
+            // User manually edits ADC box -> locks manual value and exposes syncRaw icon
+            Click(f, "pointRaw");
+            KeyPress(f, '2'); KeyPress(f, '6'); KeyPress(f, '1'); KeyPress(f, '0');
+            CancelFocusOnly(f);
+            Feed(f, Frame(2680, 32500, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(!f.PointRawFollowsLive && f.FieldById("pointRaw").Text == "2610" && HasZone(f, "syncRaw"),
+                "C4: manual ADC edit locks 2610 against telemetry changes and exposes syncRaw button");
+            Click(f, "syncRaw");
+            Render(f);
+            Check(f.PointRawFollowsLive && f.FieldById("pointRaw").Text == "2680" && !HasZone(f, "syncRaw"),
+                "C4: clicking syncRaw restores live ADC tracking (2680)");
+            // Verify 测量该位置 ADC still opens the original inline confirmation panel
+            c4Writes.Clear();
+            Click(f, "captureAdc");
+            Check(c4Writes.Count == 1 && c4Writes[0].StartsWith("CAL_MEASURE ", StringComparison.Ordinal), "C4: captureAdc still sends CAL_MEASURE");
+            int tagUm = Distance.Um(Decimal.Parse(c4Writes[0].Substring(12), CultureInfo.InvariantCulture));
+            Feed(f, String.Format(CultureInfo.InvariantCulture, "A,OK,CAL_MEASURED,{0},2680,2679,2681", tagUm));
+            Check(f.HasConfirmation && f.ConfirmationIsMeasure && f.ConfirmationTitle == "确认标定点",
+                "C4: CAL_MEASURED preserves the original 确认标定点 inline confirmation panel");
+            f.CancelCurrentDialog();
+        }
+
+        // C5: Pinpoint conflict diagnostics for spacing < 0.50 mm, ADC delta < 8, non-monotonic order, and endpoint span < 100
+        using (MainForm f = new MainForm(true, true))
+        {
+            Refresh(f); Render(f);
+            SetText(f, "point", "10.30"); f.FieldById("pointRaw").Text = "1950"; Update(f); Render(f); Click(f, "addPoint");
+            Check((bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("10.00 mm") && Str(f, "feedbackText").Contains("10.30 mm") && Str(f, "feedbackText").Contains("0.30 mm"),
+                "C5: spacing < 0.50 mm reports exact conflicting points and 0.30 mm gap (" + Str(f, "feedbackText") + ")");
+
+            SetText(f, "point", "12.00"); f.FieldById("pointRaw").Text = "1914"; Update(f); Render(f); Click(f, "addPoint");
+            Check((bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("10.00 mm") && Str(f, "feedbackText").Contains("4 码"),
+                "C5: ADC delta < 8 reports exact neighbor and 4-code difference (" + Str(f, "feedbackText") + ")");
+
+            SetText(f, "point", "15.00"); f.FieldById("pointRaw").Text = "1850"; Update(f); Render(f); Click(f, "addPoint");
+            Check((bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("15.00 mm") && Str(f, "feedbackText").Contains("单调递增"),
+                "C5: non-monotonic ADC reports exact offending point and trend direction (" + Str(f, "feedbackText") + ")");
+        }
+    }
+    private static void CancelFocusOnly(MainForm f) { Call(f, "CancelField"); }
+
     [STAThread]
     private static int Main()
     {
@@ -224,6 +378,7 @@ internal static class CanvasTests
             ParamMatrixAndScaleBleedTests();
             RollbackAndPiecewiseTests();
             MotionLogExportTests();
+        CalibrationRedesignTests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -588,23 +743,27 @@ internal static class CanvasTests
             Check(f.PointCount == 6 && (bool)Get(f, "listReceived") && !f.HasCalibrationChanges && Str(f, "calibrationText") == "" && Str(f, "savedValueText") == "已保存",
                 "demo init auto-reads 6 board calibration points and starts clean without count text");
             RectangleF body = (RectangleF)Get(f, "calBodyRect"), table = (RectangleF)Get(f, "calTableRect");
-            Check(body.Height > 400f && table.Top >= body.Y + 195f && table.Bottom <= body.Bottom - 44f, "fixed top entry and fixed bottom bar leave the table between them without outer scrolling");
-            Check((int)Get(f, "calVisibleRows") == 6 && Near(table.Height, 217f, 8f) && f.RenderedCalibrationRowCount == 6,
-                "default table fits 6 rows and reclaims the hidden saved-badge height without scrolling");
+            Check(body.Height > 400f && Near(table.Top, body.Y + 114f, 2f) && table.Bottom <= body.Bottom - 44f,
+                "streamlined top entry and fixed bottom bar leave the expanded table between them without outer scrolling");
+            Check((int)Get(f, "calVisibleRows") == 9 && Near(table.Height, 302f, 8f) && f.RenderedCalibrationRowCount == 6,
+                "removing top endpoint cards expands default table to ~302px (9 visible 29px rows)");
             bool removed = HasZone(f, "clearCal") && HasZone(f, "saveCal")
+                && !HasZone(f, "calMin") && !HasZone(f, "calMax")
                 && !HasZone(f, "calManageHeader") && !HasZone(f, "deletePoint") && !HasZone(f, "undoPoint") && !HasZone(f, "reloadCal")
                 && !HasZone(f, "drawerScrollDrag") && !HasZone(f, "tableScrollDrag");
-            Check(removed, "legacy management drawer removed; balanced clear/save bar shown; no scroll zones with 6 rows");
-            Check(HasZone(f, "calTrash0") && HasZone(f, "calTrash2") && !HasZone(f, "calRevert0") && !HasZone(f, "calRestore2"), "normal row shows only the gray trash operation icon");
+            Check(removed, "legacy endpoint cards and management drawer removed; balanced clear/save bar shown; no scroll zones with 6 rows");
+            Check(HasZone(f, "calSample0") && HasZone(f, "calTrash0") && HasZone(f, "calRole0") && HasZone(f, "calCellPos0") && HasZone(f, "calCellAdc0")
+                && HasZone(f, "calTrash2") && !HasZone(f, "calRevert0") && !HasZone(f, "calRestore2"),
+                "normal row exposes cell edit zones, role capsule, live-ADC sample icon and trash icon");
             RectangleF trashRect = Zone(f, "calTrash2");
             Check(Near(trashRect.Width, 26f) && Near(trashRect.Height, 26f) && trashRect.Right <= table.Right - 16f + 0.5f && trashRect.X > table.X + table.Width * 0.72f,
-                "operation icon is a 26x26 right-aligned fixed hit target in the new 操作 column");
-            bool topsInside = true; string[] topIds = { "calMin", "calMax", "captureAdc", "point", "pointRaw", "addPoint" };
+                "operation icon is a 26x26 right-aligned fixed hit target in the 操作 column");
+            bool topsInside = true; string[] topIds = { "captureAdc", "point", "pointRaw", "addPoint" };
             for (int i = 0; i < topIds.Length; i++)
             {
                 if (!HasZone(f, topIds[i]) || Zone(f, topIds[i]).Top < body.Top || Zone(f, topIds[i]).Bottom > table.Top) topsInside = false;
             }
-            Check(topsInside, "top endpoint / entry controls remain fully inside the page above the table with unclipped rounded borders");
+            Check(topsInside, "top entry controls remain fully inside the page above the table with unclipped rounded borders");
             MouseMove(f, Px(trashRect, false), Px(trashRect, true)); Render(f);
             Check(Str(f, "hoverId") == "calTrash2", "trash icon hit zone exposes hover state");
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
@@ -668,8 +827,8 @@ internal static class CanvasTests
             Set(f, "activeInput", new InputField("tableCell", "1.0", "", 8));
             Set(f, "activeField", "tableCell");
             f.CommitCalibrationEdit();
-            Check(f.PointCount == 6 && f.Points[2].Position == 20000 && Str(f, "feedbackText").Contains("标定点顺序或间距无效") && !f.HasCalibrationChanges,
-                "out-of-order table edit is rejected locally by calibration validation");
+            Check(f.PointCount == 6 && f.Points[2].Position == 20000 && Str(f, "feedbackText").Contains("单调递增") && Str(f, "feedbackText").Contains("1.00 mm") && !f.HasCalibrationChanges,
+                "out-of-order table edit is rejected locally with pinpoint C5 monotonicity diagnostics");
             f.BeginCalibrationEdit(2, 1);
             Set(f, "activeInput", new InputField("tableCell", "9999", "", 6));
             Set(f, "activeField", "tableCell");
@@ -689,13 +848,13 @@ internal static class CanvasTests
                 "soft-delete footer copy is clear and contains no legacy Unicode undo glyph");
             Render(f);
             RectangleF strikeTable = (RectangleF)Get(f, "calTableRect"), strikeBody = (RectangleF)Get(f, "calTableBodyRect");
-            float strikeUsable = strikeTable.Width - 80f, strikeCol2 = strikeTable.X + strikeUsable * 0.42f, strikeCol3 = strikeTable.X + strikeUsable * 0.72f;
-            int strikeRowY = (int)Math.Round(strikeBody.Y + 2 * 27f + 13.5f) + 8;
+            float strikeUsable = strikeTable.Width - 98f, strikeCol2 = strikeTable.X + strikeUsable * 0.37f, strikeCol3 = strikeTable.X + strikeUsable * 0.66f;
+            int strikeRowY = (int)Math.Round(strikeBody.Y + 2 * 29f + 14.5f) + 8;
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
             {
-                Color gap1 = bmp.GetPixel((int)Math.Round(strikeTable.X + 85f) + 8, strikeRowY);
-                Color gap2 = bmp.GetPixel((int)Math.Round(strikeCol2 + 70f) + 8, strikeRowY);
-                Color gap3 = bmp.GetPixel((int)Math.Round(strikeCol3 + 65f) + 8, strikeRowY);
+                Color gap1 = bmp.GetPixel((int)Math.Round(strikeCol2 - 4f) + 8, strikeRowY);
+                Color gap2 = bmp.GetPixel((int)Math.Round(strikeCol3 - 4f) + 8, strikeRowY);
+                Color gap3 = bmp.GetPixel((int)Math.Round(strikeTable.Right - 98f - 4f) + 8, strikeRowY);
                 Check(gap1.R < 45 && gap1.G < 45 && gap1.B < 50 && gap2.R < 45 && gap2.G < 45 && gap2.B < 50
                     && gap3.R < 45 && gap3.G < 45 && gap3.B < 50,
                     "soft-deleted row strikethrough is segmented per cell and leaves column gaps clear (" + gap1 + "/" + gap2 + "/" + gap3 + ")");
@@ -813,28 +972,29 @@ internal static class CanvasTests
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Set(f, "demoPosition", 2.0m); Refresh(f); Render(f);
-            Click(f, "calMin");
+            Click(f, "calSample0");
             int capturedRaw = f.Points[0].Raw;
             bool boardMinOriginal = ((CalibrationPoint)((IList)Get(f, "demoBoard"))[0]).Raw == 1390;
             Check(f.PointCount == 6 && f.Points[0].Position == 0 && capturedRaw != 1390 && boardMinOriginal && f.HasCalibrationChanges,
-                "endpoint capture stages raw ADC locally and keeps demo board baseline");
+                "row live-ADC sample button stages raw ADC locally onto endpoint and keeps demo board baseline");
             Render(f);
-            Check(HasZone(f, "calRevert0") && HasZone(f, "calTrash0"), "captured endpoint row shows revert + trash actions");
+            Check(HasZone(f, "calRevert0") && HasZone(f, "calTrash0") && HasZone(f, "calSample0"), "resampled endpoint row shows sample + revert + trash actions");
             Click(f, "calRevert0");
-            Check(f.Points[0].Raw == 1390 && !f.HasCalibrationChanges, "revert on captured endpoint restores original board ADC");
+            Check(f.Points[0].Raw == 1390 && !f.HasCalibrationChanges, "revert on resampled endpoint restores original board ADC");
         }
 
         using (MainForm f = new MainForm(true, true))
         {
             Refresh(f); Render(f);
-            string[] addPos = { "12.5", "15.0", "17.5" }, addRaw = { "2000", "2145", "2250" };
+            string[] addPos = { "5.0", "12.5", "15.0", "17.5", "25.0", "35.0" }, addRaw = { "1650", "2000", "2145", "2250", "2560", "2920" };
             for (int i = 0; i < addPos.Length; i++)
             {
                 SetText(f, "point", addPos[i]); f.FieldById("pointRaw").Text = addRaw[i]; Update(f); Render(f); Click(f, "addPoint");
             }
+            Set(f, "calFirstRow", 0); Set(f, "tableScrollOffset", 0f);
             Render(f);
-            Check(f.PointCount == 9 && (int)Get(f, "calVisibleRows") == 6 && HasZone(f, "tableScrollDrag") && ((RectangleF)Get(f, "calTableScrollTrack")).Height > 0f,
-                "more than 6 rows enables internal table scrollbar only");
+            Check(f.PointCount == 12 && (int)Get(f, "calVisibleRows") == 8 && HasZone(f, "tableScrollDrag") && ((RectangleF)Get(f, "calTableScrollTrack")).Height > 0f,
+                "more than visible rows (12 > 8 dirty viewport) enables internal table scrollbar only");
             RectangleF tbody = (RectangleF)Get(f, "calTableBodyRect");
             Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, Px(tbody, false), Px(tbody, true), -120));
             Check((int)Get(f, "calFirstRow") == 3, "wheel over table body scrolls rows (first row 0 -> 3)");
@@ -1234,7 +1394,7 @@ internal static class CanvasTests
             f.BeginCalibrationEdit(1, 0);
             Render(f);
             Check(HasZone(f, "tableCell") && !HasZone(f, "calRow1"), "inline edit exposes tableCell and removes the row click hot zone");
-            int px = (int)Math.Round(body.Right - 6f) + 8, py = (int)Math.Round(body.Y + 27f + 13f) + 8;
+            int px = (int)Math.Round(body.Right - 6f) + 8, py = (int)Math.Round(body.Y + 29f + 14f) + 8;
             Set(f, "hoverId", "calRow1"); Render(f);
             Color withHover;
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false)) withHover = bmp.GetPixel(px, py);
@@ -1461,28 +1621,28 @@ internal static class CanvasTests
             Feed(f, "A,OK,READY_3PIN_V8");
             Set(f, "calListNextSendAt", DateTime.UtcNow.AddMilliseconds(-1));
             Call(f, "PollSerial", f, EventArgs.Empty);
-            string nine = "C,9,0,1390,5000,1500,10000,1610,15000,1720,20000,1830,25000,1940,30000,2050,35000,2160,50000,2350";
-            Feed(f, nine); Feed(f, "A,OK,CAL_LIST");
+            string twelve = "C,12,0,1390,4000,1480,8000,1570,12000,1660,16000,1750,20000,1840,24000,1930,28000,2020,32000,2110,36000,2200,40000,2290,50000,2500";
+            Feed(f, twelve); Feed(f, "A,OK,CAL_LIST");
             Render(f);
-            Check(f.PointCount == 9 && f.BoardPointCount == 9 && f.RenderedCalibrationRowCount == 6
-                && Near(f.tableScrollOffset, 0f) && Near(f.tableMaxScroll, 81f),
-                "first board list sync fills the row cache and starts clamped at the top (9 rows, 6 visible, maxScroll 81)");
+            Check(f.PointCount == 12 && f.BoardPointCount == 12 && f.RenderedCalibrationRowCount == 9
+                && Near(f.tableScrollOffset, 0f) && Near(f.tableMaxScroll, 87f),
+                "first board list sync fills the row cache and starts clamped at the top (12 rows, 9 visible, maxScroll 87)");
             RectangleF tbl = (RectangleF)Get(f, "calTableRect");
             int wx = (int)Math.Round(tbl.X + tbl.Width / 2f) + 8, wy = (int)Math.Round(tbl.Y + tbl.Height / 2f) + 8;
             Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, wx, wy, -120));
             Render(f);
-            Check((int)Get(f, "calFirstRow") == 3 && Near(f.tableScrollOffset, 81f) && Near(f.tableScrollOffset, f.tableMaxScroll),
-                "wheel scrolling bottoms out at the last 6 of 9 rows with tableScrollOffset synced to maxScroll (81)");
+            Check((int)Get(f, "calFirstRow") == 3 && Near(f.tableScrollOffset, 87f) && Near(f.tableScrollOffset, f.tableMaxScroll),
+                "wheel scrolling bottoms out at the last 9 of 12 rows with tableScrollOffset synced to maxScroll (87)");
 
             Queue<Action> posted = new Queue<Action>();
             f.TestUiPost = delegate(Action action) { posted.Enqueue(action); };
             string two = "C,2,0,1000,50000,3200";
             f.ProcessSerialChunkForTest(two.Substring(0, 13));
-            Check(posted.Count == 0 && f.PointCount == 9 && f.RenderedCalibrationRowCount == 6 && Near(f.tableScrollOffset, 81f),
+            Check(posted.Count == 0 && f.PointCount == 12 && f.RenderedCalibrationRowCount == 9 && Near(f.tableScrollOffset, 87f),
                 "fragmented calibration frame stays in the ring buffer without prematurely touching UI collections");
             f.ProcessSerialChunkForTest(two.Substring(13) + "\r");
             f.ProcessSerialChunkForTest("\n");
-            Check(posted.Count == 1 && f.PointCount == 9 && ((IList)Get(f, "boardPoints")).Count == 9 && f.RenderedCalibrationRowCount == 6,
+            Check(posted.Count == 1 && f.PointCount == 12 && ((IList)Get(f, "boardPoints")).Count == 12 && f.RenderedCalibrationRowCount == 9,
                 "background serial chunk completes the frame and posts exactly one UI callback without writing render collections off-thread");
             while (posted.Count > 0) posted.Dequeue()();
             List<RectangleF> cache = (List<RectangleF>)Get(f, "calRowRectCache");
@@ -1541,8 +1701,8 @@ internal static class CanvasTests
                 "clean calibration page hides the saved badge text and gives its 22 px line to the table viewport (" + clean.Height + ")");
             f.SoftDeleteCalibrationPoint(2); Render(f);
             RectangleF dirty = (RectangleF)Get(f, "calTableRect");
-            Check(Str(f, "savedValueText") == "● 有未保存更改" && Near(dirty.Height, 195f, 8f) && clean.Height - dirty.Height >= 18f && clean.Height - dirty.Height <= 26f,
-                "unsaved draft reserves the amber badge row again and shrinks the table viewport by ~22 px (" + clean.Height + " -> " + dirty.Height + ")");
+            Check(Str(f, "savedValueText") == "● 有未保存更改" && Near(dirty.Height, 280f, 8f) && clean.Height - dirty.Height >= 18f && clean.Height - dirty.Height <= 26f,
+                "unsaved draft reserves the amber badge row again and shrinks the expanded table viewport by ~22 px (" + clean.Height + " -> " + dirty.Height + ")");
         }
 
         // 浅色模式：弹窗阴影柔和（最大 Alpha <= 26）、箭头对齐新旧 ADC 大数字几何中心。
@@ -1589,8 +1749,9 @@ internal static class CanvasTests
         {
             List<string> log = new List<string>();
             f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
-            f.SetTheme(true); Feed(f, IdleFrame()); Feed(f, CalListLine()); Render(f);
-            RectangleF cap = Zone(f, "calMin"), pp = (RectangleF)Get(f, "portPickerRect"), themeR = Zone(f, "theme");
+            f.SetTheme(true); Feed(f, IdleFrame()); Feed(f, CalListLine());
+            f.SoftDeleteCalibrationPoint(0); Render(f);
+            RectangleF cap = Zone(f, "calQuickMin"), pp = (RectangleF)Get(f, "portPickerRect"), themeR = Zone(f, "theme");
             int px = (int)Math.Round(cap.X + 7f) + 8, py = (int)Math.Round(cap.Y + cap.Height / 2f) + 8;
             Set(f, "motionEnabled", false);
             Color idleFill; using (Bitmap b = f.RenderSceneBitmap(1136, 696, false)) idleFill = b.GetPixel(px, py);

@@ -766,8 +766,48 @@ namespace StrokeController
             Dp.Text(g, toastText, UiFonts.Small, ink, new RectangleF(tx, y, w - (tx - x) - 12f, h), Dp.LeftMidEllipsis);
         }
 
+        private void PaintCalibrationRolePopup(Graphics g)
+        {
+            if (device == null || rolePopupRow < 0 || rolePopupRow >= points.Count || calSoftDeleted.Contains(points[rolePopupRow]))
+            {
+                ClosePopup();
+                return;
+            }
+            CalibrationPoint pt = points[rolePopupRow];
+            int currentRole = pt.Position == 0 ? 0 : (pt.Position == device.Span ? 2 : 1);
+            string[] labels =
+            {
+                "缩回端  0.00 mm",
+                "中间点  自定义位置",
+                "伸出端  " + FmtCalMm(device.Span) + " mm"
+            };
+            float w = 178f;
+            float itemH = 31f;
+            float h = 10f + labels.Length * itemH;
+            float x = Math.Max(10f, Math.Min(rolePopupAnchor.X, winW - 14f - w));
+            float y = rolePopupAnchor.Bottom + 4f;
+            if (y + h > winH - 10f) y = Math.Max(10f, rolePopupAnchor.Y - h - 4f);
+            popupRect = new RectangleF(x, y, w, h);
+            Dp.Round(g, new RectangleF(x, y + 4f, w, h), 13f, Color.FromArgb(52, 0, 0, 0), Color.Transparent, 1f);
+            Dp.Round(g, popupRect, 13f, theme.Surface, theme.Line, 1f);
+            int targetRow = rolePopupRow;
+            for (int i = 0; i < labels.Length; i++)
+            {
+                int roleChoice = i;
+                RectangleF ir = new RectangleF(x + 4f, y + 5f + i * itemH, w - 8f, itemH);
+                string rid = "popupRole" + i;
+                bool selected = i == currentRole;
+                if (hoverId == rid) Dp.FillRound(g, ir, 8f, theme.ControlHover);
+                if (selected) Dp.Icon(g, "check", x + 10f, ir.Y + (itemH - 14f) / 2f, 14f, theme.Primary);
+                Dp.Text(g, labels[i], UiFonts.Small, selected ? theme.Primary : theme.Text,
+                    new RectangleF(x + 29f, ir.Y, w - 38f, itemH), Dp.LeftMidEllipsis);
+                AddRegion(rid, ir, delegate { ApplyCalibrationPointRole(targetRow, roleChoice); });
+            }
+        }
+
         private void PaintPopup(Graphics g)
         {
+            if (popupKind == "calRole") { PaintCalibrationRolePopup(g); return; }
             List<KeyValuePair<string, int>> items = new List<KeyValuePair<string, int>>();
             BuildPopupItems(items);
             float w = Math.Max(portPickerRect.Width, 226f);

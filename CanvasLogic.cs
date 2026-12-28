@@ -192,6 +192,12 @@ namespace StrokeController
         private readonly InputField measurePositionBox = new InputField("measurePos", "", "mm", 8);
         private bool invertChecked;
         private string suggestedPoint = "0.00", suggestedRaw = "0";
+        private bool pointRawManualLock;
+        internal int conflictHighlightPosUm = -1;
+        internal DateTime conflictHighlightUntil = DateTime.MinValue;
+        internal string popupKind = "port";
+        internal int rolePopupRow = -1;
+        internal RectangleF rolePopupAnchor = RectangleF.Empty;
 
         private readonly Timer pollTimer = new Timer(), jogTimer = new Timer();
         private readonly object serialRxLock = new object();
@@ -225,7 +231,7 @@ namespace StrokeController
         private const double CalListRetryIntervalMs = 350.0;
         private const int CalListMaxRetries = 4;
         private const double CalListSelfHealCooldownMs = 1000.0;
-        private const float CalTableRowHeight = 27f;
+        internal const float CalTableRowHeight = 29f;
         private bool calListAwaitingList, calListAutoReadActive;
         private int calListRetryCount;
         private DateTime calListNextSendAt = DateTime.MinValue, calListSentAt = DateTime.MinValue, calListCooldownUntil = DateTime.MinValue;
@@ -461,6 +467,8 @@ namespace StrokeController
             clearFaultAlpha = 1f; clearFaultOffsetX = 0f; clearFaultRect = RectangleF.Empty;
             lock (serialRxLock) { serialSession++; serialRing.Clear(); }
             pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
+            pointRawManualLock = false; conflictHighlightPosUm = -1; conflictHighlightUntil = DateTime.MinValue;
+            ClosePopup();
             boardPoints.Clear(); boardListSyncedOnce = false;
             points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); demoBoard.Clear(); listReceived = false;
             tableScrollOffset = 0f; tableMaxScroll = 0f; calRowRectCache.Clear(); lastCalibrationRowCount = -1;
@@ -544,12 +552,13 @@ namespace StrokeController
                 TryNumber(limitBox, 0m, 1200m, 0, out limitValue) &&
                 TryStartupDelay(startupDelayBox, out startupDelayValue) &&
                 TryStartupDelay(overCurrentConfirmBox, out overCurrentConfirmValue);
-            // Follow the live sample until the user starts entering a manual pair.
-            if (sampleValid && activeField != "point" && activeField != "pointRaw" &&
-                pointBox.Text == suggestedPoint && pointRawBox.Text == suggestedRaw)
+            // C4: Decouple position & ADC live-follow so typing a caliper position never freezes live ADC tracking.
+            if (sampleValid)
             {
-                pointBox.Text = suggestedPoint = Distance.Exact(Distance.Mm(EstimatePositionUm(device.Raw)));
-                pointRawBox.Text = suggestedRaw = device.Raw.ToString(CultureInfo.InvariantCulture);
+                if (activeField != "point" && pointBox.Text == suggestedPoint)
+                    pointBox.Text = suggestedPoint = Distance.Exact(Distance.Mm(EstimatePositionUm(device.Raw)));
+                if (activeField != "pointRaw" && !pointRawManualLock && pointRawBox.Text == suggestedRaw)
+                    pointRawBox.Text = suggestedRaw = device.Raw.ToString(CultureInfo.InvariantCulture);
             }
             bool addPointValid = device != null &&
                 TryNumber(pointBox, 0m, Distance.Mm(device.Span), 3, out addPositionMm) &&
@@ -878,6 +887,123 @@ namespace StrokeController
                 StagePoint(position, raw, existing, "已更新标定点");
             });
         }
+        internal static string FmtCalMm(int um) { return Distance.Exact(Distance.Mm(um)); }
+        internal bool PointRawFollowsLive
+        {
+            get { return !pointRawManualLock && pointRawBox.Text == suggestedRaw; }
+        }
+        internal void MarkPointRawManualEdit()
+        {
+            pointRawManualLock = true;
+        }
+        internal void SyncPointRawToLive()
+        {
+            pointRawManualLock = false;
+            if (Fresh && device != null && device.Raw >= 0 && device.Raw <= 4095 &&
+                device.Status != "ADC_ERROR" && device.Status != "SENSOR_INVALID")
+            {
+                pointRawBox.Text = suggestedRaw = device.Raw.ToString(CultureInfo.InvariantCulture);
+                Feedback("ADC 输入框已恢复实时跟随当前采样 (" + device.Raw + ")。", false);
+            }
+            UpdateControls(); RequestFrame();
+        }
+        private void EnsureCalibrationRowVisible(int rowIdx)
+        {
+            if (rowIdx < 0 || rowIdx >= points.Count) return;
+            int vis = EffectiveCalibrationVisibleRows();
+            int targetFirst = calFirstRow;
+            if (rowIdx < targetFirst) targetFirst = rowIdx;
+            else if (rowIdx >= targetFirst + vis) targetFirst = rowIdx - vis + 1;
+            SetCalibrationFirstRow(targetFirst);
+        }
+        private void MarkCalibrationConflict(int conflictPosUm)
+        {
+            if (conflictPosUm >= 0)
+            {
+                conflictHighlightPosUm = conflictPosUm;
+                conflictHighlightUntil = DateTime.UtcNow.AddMilliseconds(2200);
+            }
+        }
+        internal bool TryValidateEffectiveCalibration(out string errorReason, out int conflictPosUm)
+        {
+            errorReason = null;
+            conflictPosUm = -1;
+            if (device == null) { errorReason = "等待控制板连接。"; return false; }
+            List<CalibrationPoint> effective = EffectivePoints();
+            effective.Sort(CompareCalibrationPoints);
+            if (effective.Count > device.Capacity)
+            {
+                errorReason = "标定表已超出容量上限（最多 " + device.Capacity + " 点）。";
+                return false;
+            }
+            int sign = 0;
+            for (int i = 0; i < effective.Count; i++)
+            {
+                CalibrationPoint cur = effective[i];
+                if (cur.Position < 0 || cur.Position > device.Span)
+                {
+                    conflictPosUm = cur.Position;
+                    errorReason = "点位 " + FmtCalMm(cur.Position) + " mm 超出当前总行程 0.00–" + FmtCalMm(device.Span) + " mm。";
+                    return false;
+                }
+                if (cur.Raw < 0 || cur.Raw > 4095)
+                {
+                    conflictPosUm = cur.Position;
+                    errorReason = "点位 " + FmtCalMm(cur.Position) + " mm 的 ADC 值 (" + cur.Raw + ") 超出 0–4095 范围。";
+                    return false;
+                }
+                if (i > 0)
+                {
+                    CalibrationPoint prev = effective[i - 1];
+                    int posGap = cur.Position - prev.Position;
+                    if (posGap == 0)
+                    {
+                        conflictPosUm = prev.Position;
+                        errorReason = "位置 " + FmtCalMm(cur.Position) + " mm 存在重复标定点，请直接修改已有行。";
+                        return false;
+                    }
+                    if (posGap < Distance.MinimumSpacing)
+                    {
+                        conflictPosUm = prev.Position;
+                        errorReason = "点位 " + FmtCalMm(prev.Position) + " mm 与 " + FmtCalMm(cur.Position) + " mm 仅相隔 " + FmtCalMm(posGap) + " mm（相邻点至少间隔 0.50 mm）。";
+                        return false;
+                    }
+                    int delta = cur.Raw - prev.Raw;
+                    if (sign != 0 && delta != 0 && Math.Sign(delta) != sign)
+                    {
+                        conflictPosUm = prev.Position;
+                        errorReason = "点位 " + FmtCalMm(cur.Position) + " mm (ADC " + cur.Raw + ") 破坏单调" + (sign > 0 ? "递增" : "递减") + "顺序（相邻点 " + FmtCalMm(prev.Position) + " mm 为 ADC " + prev.Raw + "）。";
+                        return false;
+                    }
+                    if (Math.Abs(delta) < 8)
+                    {
+                        conflictPosUm = prev.Position;
+                        errorReason = "点位 " + FmtCalMm(prev.Position) + " mm (ADC " + prev.Raw + ") 与 " + FmtCalMm(cur.Position) + " mm (ADC " + cur.Raw + ") 仅差 " + Math.Abs(delta) + " 码（相邻点至少相差 8 码）。";
+                        return false;
+                    }
+                    if (sign == 0) sign = Math.Sign(delta);
+                }
+            }
+            if (effective.Count > 1 && effective[0].Position == 0 && effective[effective.Count - 1].Position == device.Span)
+            {
+                int spanAdc = Math.Abs(effective[effective.Count - 1].Raw - effective[0].Raw);
+                if (spanAdc < 100)
+                {
+                    conflictPosUm = 0;
+                    errorReason = "缩回端 (ADC " + effective[0].Raw + ") 与伸出端 (ADC " + effective[effective.Count - 1].Raw + ") 总跨度仅 " + spanAdc + " 码（首尾至少相差 100 码）。";
+                    return false;
+                }
+            }
+            StringBuilder line = new StringBuilder("C," + effective.Count);
+            foreach (CalibrationPoint p in effective) line.Append("," + p.Position + "," + p.Raw);
+            List<CalibrationPoint> validated;
+            if (!CalibrationPoint.TryParseList(line.ToString(), device.Span, device.Capacity, out validated))
+            {
+                errorReason = "标定点顺序或间距无效。";
+                return false;
+            }
+            return true;
+        }
         private void StagePoint(int position, int raw, CalibrationPoint existing, string success)
         {
             if (!Idle || Busy || !SpanMatches || device.Fault != "NONE" || !listReceived || confirmationActive) return;
@@ -890,17 +1016,19 @@ namespace StrokeController
             int oldRaw = point.Raw;
             bool wasDeleted = calSoftDeleted.Remove(point);
             point.Raw = raw;
-            if (!ValidateEffectiveCalibration())
+            string conflictReason; int conflictUm;
+            if (!TryValidateEffectiveCalibration(out conflictReason, out conflictUm))
             {
                 if (added) points.Remove(point);
                 else { point.Raw = oldRaw; if (wasDeleted) calSoftDeleted.Add(point); }
-                Feedback("请检查标定顺序。相邻位置至少相隔 0.50 mm，ADC 差至少 8 码，两端至少相差 100 码。", true);
+                MarkCalibrationConflict(conflictUm);
+                Feedback(conflictReason, true);
                 UpdateControls(); RequestFrame(); return;
             }
+            conflictHighlightPosUm = -1;
             points.Sort(CompareCalibrationPoints);
             selectedPoint = points.IndexOf(point);
-            int targetFirst = Math.Max(0, Math.Min(selectedPoint, Math.Max(calFirstRow, selectedPoint - EffectiveCalibrationVisibleRows() + 1)));
-            SetCalibrationFirstRow(targetFirst);
+            EnsureCalibrationRowVisible(selectedPoint);
             CancelTableEdit();
             Feedback(HasCalibrationChanges ? success + "，保存后写入控制板。" : "标定点与板上数据一致。", false);
             UpdateControls(); RequestFrame();
@@ -912,10 +1040,180 @@ namespace StrokeController
             string estimate = Distance.Exact(Distance.Mm(EstimatePositionUm(device.Raw)));
             StartCommands("测量点位 ADC", new PendingCommand("CAL_MEASURE " + estimate, "CAL_MEASURED"));
         }
+        internal void SampleCalibrationRowAdc(int row)
+        {
+            if (!canEditPoints || !Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return;
+            if (row < 0 || row >= points.Count) return;
+            if (device.Raw < 0 || device.Raw > 4095 || device.Status == "ADC_ERROR" || device.Status == "SENSOR_INVALID")
+            { Feedback("当前 ADC 采样无效，无法更新该点位。", true); return; }
+            CalibrationPoint pt = points[row];
+            if (calSoftDeleted.Contains(pt)) return;
+            CancelTableEdit();
+            ClosePopup();
+            int liveRaw = device.Raw;
+            if (pt.Raw == liveRaw)
+            {
+                selectedPoint = row;
+                Feedback("点位 " + FmtCalMm(pt.Position) + " mm 的 ADC 未变化（" + liveRaw + "）。", false);
+                UpdateControls(); RequestFrame();
+                return;
+            }
+            int oldRaw = pt.Raw;
+            pt.Raw = liveRaw;
+            string conflictReason; int conflictUm;
+            if (!TryValidateEffectiveCalibration(out conflictReason, out conflictUm))
+            {
+                pt.Raw = oldRaw;
+                MarkCalibrationConflict(conflictUm);
+                Feedback(conflictReason, true);
+                UpdateControls(); RequestFrame();
+                return;
+            }
+            conflictHighlightPosUm = -1;
+            selectedPoint = row;
+            Feedback("已将点位 " + FmtCalMm(pt.Position) + " mm 更新为当前实时 ADC " + liveRaw + "；保存后生效。", false);
+            UpdateControls(); RequestFrame();
+        }
+        internal void OpenCalibrationRolePopup(int row, RectangleF anchor)
+        {
+            if (!canEditPoints || row < 0 || row >= points.Count || calSoftDeleted.Contains(points[row])) return;
+            if (popupOpen && popupKind == "calRole" && rolePopupRow == row)
+            {
+                ClosePopup();
+                RequestFrame();
+                return;
+            }
+            if (activeField == "tableCell") CommitCalibrationEdit();
+            else if (activeField != null) CancelField();
+            selectedPoint = row;
+            popupKind = "calRole";
+            rolePopupRow = row;
+            rolePopupAnchor = anchor;
+            popupOpen = true;
+            RequestFrame();
+        }
+        internal void ApplyCalibrationPointRole(int row, int targetRole)
+        {
+            ClosePopup();
+            if (!canEditPoints || !Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return;
+            if (row < 0 || row >= points.Count) return;
+            CalibrationPoint pt = points[row];
+            if (calSoftDeleted.Contains(pt)) return;
+            int currentRole = pt.Position == 0 ? 0 : (pt.Position == device.Span ? 2 : 1);
+            if (targetRole == 1)
+            {
+                selectedPoint = row;
+                BeginCalibrationEdit(row, 0);
+                if (currentRole != 1)
+                    Feedback("请输入该中间点的实际位置 (mm)，按回车确认。", false);
+                RequestFrame();
+                return;
+            }
+            int targetPos = targetRole == 0 ? 0 : device.Span;
+            string roleName = targetRole == 0 ? "缩回端" : "伸出端";
+            if (pt.Position == targetPos)
+            {
+                selectedPoint = row;
+                UpdateControls(); RequestFrame();
+                return;
+            }
+            CalibrationPoint existingActive = PointAt(targetPos);
+            if (existingActive != null && existingActive != pt)
+            {
+                int originalSpan = device.Span;
+                int oldTargetRaw = existingActive.Raw;
+                int newTargetRaw = pt.Raw;
+                string message = FmtCalMm(targetPos) + " mm（" + roleName + "）：原标定值 " + oldTargetRaw + " ADC → 新标定值 " + newTargetRaw + " ADC。";
+                AskOverwriteConfirmation(targetPos, oldTargetRaw, newTargetRaw, message, delegate(DialogResult answer)
+                {
+                    if (answer != DialogResult.OK) { Feedback("已取消切换点位角色，原端点未改变。", false); return; }
+                    if (device == null || device.Span != originalSpan || PointAt(targetPos) != existingActive || !points.Contains(pt))
+                    { Feedback("标定表已变化，请重新操作。", true); return; }
+                    bool ptIsBaseline = calBaseline.ContainsKey(pt);
+                    int ptIndexBefore = points.IndexOf(pt);
+                    existingActive.Raw = newTargetRaw;
+                    if (ptIsBaseline) calSoftDeleted.Add(pt);
+                    else points.Remove(pt);
+                    string err; int conflictUm;
+                    if (!TryValidateEffectiveCalibration(out err, out conflictUm))
+                    {
+                        existingActive.Raw = oldTargetRaw;
+                        if (ptIsBaseline) calSoftDeleted.Remove(pt);
+                        else if (ptIndexBefore >= 0 && ptIndexBefore <= points.Count) points.Insert(ptIndexBefore, pt);
+                        else points.Add(pt);
+                        points.Sort(CompareCalibrationPoints);
+                        MarkCalibrationConflict(conflictUm);
+                        Feedback(err, true);
+                        UpdateControls(); RequestFrame();
+                        return;
+                    }
+                    conflictHighlightPosUm = -1;
+                    points.Sort(CompareCalibrationPoints);
+                    selectedPoint = points.IndexOf(existingActive);
+                    EnsureCalibrationRowVisible(selectedPoint);
+                    Feedback("已将该行合并设为" + roleName + " (" + FmtCalMm(targetPos) + " mm · ADC " + newTargetRaw + ")；保存后生效。", false);
+                    UpdateControls(); RequestFrame();
+                });
+                return;
+            }
+            // No active point at targetPos; check if a soft-deleted baseline row already occupies targetPos.
+            CalibrationPoint softAtTarget = points.Find(delegate(CalibrationPoint p) { return p != pt && p.Position == targetPos; });
+            if (softAtTarget != null)
+            {
+                int prevSoftRaw = softAtTarget.Raw;
+                bool ptIsBaseline = calBaseline.ContainsKey(pt);
+                int ptIndexBefore = points.IndexOf(pt);
+                calSoftDeleted.Remove(softAtTarget);
+                softAtTarget.Raw = pt.Raw;
+                if (ptIsBaseline) calSoftDeleted.Add(pt);
+                else points.Remove(pt);
+                string err; int conflictUm;
+                if (!TryValidateEffectiveCalibration(out err, out conflictUm))
+                {
+                    softAtTarget.Raw = prevSoftRaw;
+                    calSoftDeleted.Add(softAtTarget);
+                    if (ptIsBaseline) calSoftDeleted.Remove(pt);
+                    else if (ptIndexBefore >= 0 && ptIndexBefore <= points.Count) points.Insert(ptIndexBefore, pt);
+                    else points.Add(pt);
+                    points.Sort(CompareCalibrationPoints);
+                    MarkCalibrationConflict(conflictUm);
+                    Feedback(err, true);
+                    UpdateControls(); RequestFrame();
+                    return;
+                }
+                conflictHighlightPosUm = -1;
+                points.Sort(CompareCalibrationPoints);
+                selectedPoint = points.IndexOf(softAtTarget);
+                EnsureCalibrationRowVisible(selectedPoint);
+                Feedback("已设为" + roleName + " (" + FmtCalMm(targetPos) + " mm)；保存后生效。", false);
+                UpdateControls(); RequestFrame();
+                return;
+            }
+            int oldPos = pt.Position;
+            pt.Position = targetPos;
+            points.Sort(CompareCalibrationPoints);
+            string conflictMsg; int cUm;
+            if (!TryValidateEffectiveCalibration(out conflictMsg, out cUm))
+            {
+                pt.Position = oldPos;
+                points.Sort(CompareCalibrationPoints);
+                MarkCalibrationConflict(cUm);
+                Feedback(conflictMsg, true);
+                UpdateControls(); RequestFrame();
+                return;
+            }
+            conflictHighlightPosUm = -1;
+            selectedPoint = points.IndexOf(pt);
+            EnsureCalibrationRowVisible(selectedPoint);
+            Feedback("已设为" + roleName + " (" + FmtCalMm(targetPos) + " mm)；点击“保存到控制板”写入控制板。", false);
+            UpdateControls(); RequestFrame();
+        }
         internal void BeginCalibrationEdit(int row, int col)
         {
             if (row < 0 || row >= points.Count || (col != 0 && col != 1)) return;
             if (!canEditPoints || calSoftDeleted.Contains(points[row])) return;
+            ClosePopup();
+            selectedPoint = row;
             editTableRow = row; editTableCol = col;
             string text = col == 0 ? Distance.Exact(Distance.Mm(points[row].Position)) : points[row].Raw.ToString(CultureInfo.InvariantCulture);
             if (col == 0) activeInput = new InputField("tableCell", text, "", 8);
@@ -923,16 +1221,16 @@ namespace StrokeController
             activeField = "tableCell"; selectAll = true; caretPos = text.Length; lastEditTick = DateTime.UtcNow;
             RequestFrame();
         }
-        internal void CommitCalibrationEdit()
+        private bool TryCommitCalibrationEdit()
         {
-            if (editTableRow < 0 || editTableRow >= points.Count) { CancelTableEdit(); return; }
+            if (editTableRow < 0 || editTableRow >= points.Count) { CancelTableEdit(); return false; }
             int row = editTableRow, col = editTableCol;
             InputField edited = activeField == "tableCell" ? activeInput : null;
             string text = edited == null ? "" : edited.Text.Trim();
             CancelTableEdit();
-            if (!Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return;
+            if (!Idle || Busy || device == null || !SpanMatches || device.Fault != "NONE") return false;
             CalibrationPoint point = points[row];
-            if (calSoftDeleted.Contains(point)) { UpdateControls(); RequestFrame(); return; }
+            if (calSoftDeleted.Contains(point)) { UpdateControls(); RequestFrame(); return false; }
             int oldPosition = point.Position, oldRaw = point.Raw;
             decimal oldPositionMm = Distance.Mm(oldPosition);
             decimal newPosition = oldPositionMm;
@@ -940,25 +1238,66 @@ namespace StrokeController
             if (col == 0)
             {
                 if (!TryNumber(edited, 0m, Distance.Mm(device.Span), 3, out newPosition))
-                { Feedback("位置须为 0.00 mm 到行程上限，最多 3 位小数", true); RenderPoints(); UpdateControls(); RequestFrame(); return; }
+                { Feedback("位置须为 0.00 mm 到行程上限，最多 3 位小数", true); RenderPoints(); UpdateControls(); RequestFrame(); return false; }
             }
             else
             {
                 if (!Int32.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out raw) || raw < 0 || raw > 4095)
-                { Feedback("ADC须为0到4095", true); RenderPoints(); UpdateControls(); RequestFrame(); return; }
+                { Feedback("ADC须为0到4095", true); RenderPoints(); UpdateControls(); RequestFrame(); return false; }
             }
-            if (newPosition == oldPositionMm && raw == oldRaw) { UpdateControls(); RequestFrame(); return; }
+            if (newPosition == oldPositionMm && raw == oldRaw) { UpdateControls(); RequestFrame(); return true; }
             point.Position = Distance.Um(newPosition); point.Raw = raw;
             points.Sort(CompareCalibrationPoints);
-            if (!ValidateEffectiveCalibration())
+            string conflictReason; int conflictUm;
+            if (!TryValidateEffectiveCalibration(out conflictReason, out conflictUm))
             {
                 point.Position = oldPosition; point.Raw = oldRaw;
                 points.Sort(CompareCalibrationPoints);
-                Feedback("标定点顺序或间距无效", true); RenderPoints(); UpdateControls(); RequestFrame(); return;
+                MarkCalibrationConflict(conflictUm);
+                Feedback(conflictReason, true); RenderPoints(); UpdateControls(); RequestFrame(); return false;
             }
+            conflictHighlightPosUm = -1;
             selectedPoint = points.IndexOf(point);
+            EnsureCalibrationRowVisible(selectedPoint);
             Feedback("已修改标定点；点击“保存到控制板”写入控制板。", false);
             UpdateControls(); RequestFrame();
+            return true;
+        }
+        internal void CommitCalibrationEdit()
+        {
+            TryCommitCalibrationEdit();
+        }
+        internal void StepCalibrationTableEdit(int step, bool sameColumnVertical)
+        {
+            if (activeField != "tableCell" || editTableRow < 0 || editTableRow >= points.Count) return;
+            int curCol = editTableCol;
+            CalibrationPoint curPt = points[editTableRow];
+            if (!TryCommitCalibrationEdit()) return;
+            int resolvedRow = points.IndexOf(curPt);
+            if (resolvedRow < 0) return;
+            List<int> editableRows = new List<int>();
+            for (int i = 0; i < points.Count; i++)
+                if (!calSoftDeleted.Contains(points[i])) editableRows.Add(i);
+            if (editableRows.Count == 0) return;
+            int rowSlot = editableRows.IndexOf(resolvedRow);
+            if (rowSlot < 0) rowSlot = 0;
+            int nextRow, nextCol;
+            if (sameColumnVertical)
+            {
+                int nextSlot = (rowSlot + step + editableRows.Count) % editableRows.Count;
+                nextRow = editableRows[nextSlot];
+                nextCol = curCol;
+            }
+            else
+            {
+                int totalCells = editableRows.Count * 2;
+                int cellIndex = rowSlot * 2 + (curCol == 1 ? 1 : 0);
+                int nextCell = (cellIndex + step + totalCells) % totalCells;
+                nextRow = editableRows[nextCell / 2];
+                nextCol = nextCell % 2;
+            }
+            EnsureCalibrationRowVisible(nextRow);
+            BeginCalibrationEdit(nextRow, nextCol);
         }
         internal void CancelTableEdit()
         {
@@ -970,6 +1309,7 @@ namespace StrokeController
             if (!canEditPoints || row < 0 || row >= points.Count) return;
             CalibrationPoint point = points[row];
             if (calSoftDeleted.Contains(point)) return;
+            ClosePopup();
             calSoftDeleted.Add(point);
             selectedPoint = row;
             if (editTableRow == row) CancelTableEdit();
@@ -981,11 +1321,14 @@ namespace StrokeController
             if (!canEditPoints || row < 0 || row >= points.Count) return;
             CalibrationPoint point = points[row];
             if (!calSoftDeleted.Remove(point)) return;
-            if (!ValidateEffectiveCalibration())
+            string conflictReason; int conflictUm;
+            if (!TryValidateEffectiveCalibration(out conflictReason, out conflictUm))
             {
                 calSoftDeleted.Add(point);
-                Feedback("无法撤销删除，请先检查标定间距或表容量。", true); RequestFrame(); return;
+                MarkCalibrationConflict(conflictUm);
+                Feedback("无法撤销删除：" + conflictReason, true); RequestFrame(); return;
             }
+            conflictHighlightPosUm = -1;
             selectedPoint = row;
             Feedback("已撤销删除，该点将在保存时按当前值保留。", false);
             UpdateControls(); RequestFrame();
@@ -993,6 +1336,7 @@ namespace StrokeController
         internal void RevertCalibrationPoint(int row)
         {
             if (!canEditPoints || row < 0 || row >= points.Count) return;
+            ClosePopup();
             CalibrationPoint point = points[row];
             if (calSoftDeleted.Contains(point)) { RestoreCalibrationRow(row); return; }
             CalibrationPoint origin;
@@ -1009,13 +1353,16 @@ namespace StrokeController
             int oldPosition = point.Position, oldRaw = point.Raw;
             point.Position = origin.Position; point.Raw = origin.Raw;
             points.Sort(CompareCalibrationPoints);
-            if (!ValidateEffectiveCalibration())
+            string conflictReason; int conflictUm;
+            if (!TryValidateEffectiveCalibration(out conflictReason, out conflictUm))
             {
                 point.Position = oldPosition; point.Raw = oldRaw;
                 points.Sort(CompareCalibrationPoints);
-                Feedback("无法恢复原值：与其他本地修改冲突。", true);
+                MarkCalibrationConflict(conflictUm);
+                Feedback("无法恢复原值：" + conflictReason, true);
                 UpdateControls(); RequestFrame(); return;
             }
+            conflictHighlightPosUm = -1;
             selectedPoint = points.IndexOf(point);
             Feedback("已恢复为板上原值。", false);
             UpdateControls(); RequestFrame();
@@ -1023,6 +1370,7 @@ namespace StrokeController
         internal void RequestClearCalibration()
         {
             if (!canEditPoints || points.Count == 0) return;
+            ClosePopup();
             AskInDrawer("清空标定", "清空后标定表所有点将标记为待删除；点击底部“保存到控制板”后才会真正写入控制板。继续清空？", "确认清空", true,
                 delegate(DialogResult answer)
                 {
@@ -1040,13 +1388,8 @@ namespace StrokeController
         }
         private bool ValidateEffectiveCalibration()
         {
-            if (device == null) return false;
-            List<CalibrationPoint> effective = EffectivePoints();
-            effective.Sort(CompareCalibrationPoints);
-            StringBuilder line = new StringBuilder("C," + effective.Count);
-            foreach (CalibrationPoint p in effective) line.Append("," + p.Position + "," + p.Raw);
-            List<CalibrationPoint> validated;
-            return CalibrationPoint.TryParseList(line.ToString(), device.Span, device.Capacity, out validated);
+            string err; int cUm;
+            return TryValidateEffectiveCalibration(out err, out cUm);
         }
         internal bool HasCalibrationChanges
         {
@@ -1204,8 +1547,9 @@ namespace StrokeController
             if (activeField == "tableCell") CommitCalibrationEdit();
             List<CalibrationPoint> effective = EffectivePoints();
             effective.Sort(CompareCalibrationPoints);
-            if (!ValidateEffectiveCalibration())
-            { Feedback("标定点顺序或间距无效，无法保存。", true); UpdateControls(); RequestFrame(); return; }
+            string saveErr; int saveConflictUm;
+            if (!TryValidateEffectiveCalibration(out saveErr, out saveConflictUm))
+            { MarkCalibrationConflict(saveConflictUm); Feedback(saveErr, true); UpdateControls(); RequestFrame(); return; }
             if (!HasCalibrationChanges)
             {
                 Feedback("标定表已保存，无需重复写入控制板。", false);
@@ -1336,7 +1680,7 @@ namespace StrokeController
         private void StopJog() { jogTimer.Stop(); if (jogCommand == null) return; jogCommand = null; WriteCommand("STOP", true); UpdateControls(); }
         internal void EmergencyStop()
         {
-            jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands(); popupOpen = false;
+            jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands(); ClosePopup();
             bool sent = Connected && WriteCommand("STOP", true);
             if (activeMotionRun != null && !activeMotionRun.Completed && !activeMotionRun.SawFirmwareTrace)
                 FinalizeActiveMotionRun("STOPPED", -1);
@@ -1821,7 +2165,7 @@ namespace StrokeController
                 device.OverCurrentConfirmMs = Int32.Parse(pending.Text.Substring(24), CultureInfo.InvariantCulture);
             if (detail == "SPAN_SET_CAL_CLEARED")
             {
-                pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0";
+                pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0"; pointRawManualLock = false;
                 points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); boardPoints.Clear(); listReceived = false;
                 tableScrollOffset = 0f; calFirstRow = 0; lastCalibrationRowCount = 0;
                 // Do not re-enable moves on the previous calibration while awaiting the next T frame.
@@ -2124,10 +2468,17 @@ namespace StrokeController
             field.Text = text; selectAll = false; caretPos = text.Length; lastEditTick = DateTime.UtcNow;
             UpdateControls();
         }
+        internal void ClosePopup()
+        {
+            popupOpen = false;
+            popupKind = "port";
+            rolePopupRow = -1;
+        }
         internal void SwitchDrawer(int index)
         {
             if (confirmationActive) return;
             if (index < 0 || index > 2) return;
+            ClosePopup();
             if (activeField == "tableCell") CommitCalibrationEdit();
             else if (activeField != null && activeField != "measurePos" && activeField != "target") CancelField();
             drawerIndex = index;

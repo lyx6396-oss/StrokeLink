@@ -217,7 +217,7 @@ namespace StrokeController
             if (popupOpen)
             {
                 if (hit != null && hit.Id.StartsWith("popup", StringComparison.Ordinal) && hit.OnClick != null) hit.OnClick();
-                else popupOpen = false;
+                else ClosePopup();
                 RequestFrame();
                 return;
             }
@@ -331,6 +331,8 @@ namespace StrokeController
             if (e.KeyCode == Keys.Escape)
             {
                 if (confirmationActive && confirmationOverwriteActive) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (popupOpen && popupKind == "calRole") { ClosePopup(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
+                if (activeField == "tableCell") { CancelTableEdit(); Feedback("已取消单元格编辑。", false); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return;
             }
             if (e.Control && e.KeyCode == Keys.L)
@@ -354,6 +356,16 @@ namespace StrokeController
             if (activeField == "invert" && e.KeyCode == Keys.Space)
             {
                 ToggleInvert(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
+            }
+            if ((e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) && activeField == "tableCell")
+            {
+                StepCalibrationTableEdit(e.KeyCode == Keys.Up ? -1 : 1, true);
+                e.Handled = true; e.SuppressKeyPress = true; return;
+            }
+            if (e.KeyCode == Keys.Tab && activeField == "tableCell")
+            {
+                StepCalibrationTableEdit(e.Shift ? -1 : 1, false);
+                e.Handled = true; e.SuppressKeyPress = true; return;
             }
             if (e.KeyCode == Keys.Tab && activeField != null)
             {
@@ -381,6 +393,7 @@ namespace StrokeController
                 if (!selectAll && caretPos > 0) { current.Text = current.Text.Remove(caretPos - 1, 1); caretPos--; }
                 else if (selectAll) { current.Text = ""; caretPos = 0; }
                 selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField == "pointRaw") MarkPointRawManualEdit();
                 if (activeField != "tableCell") UpdateControls();
                 e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
             }
@@ -389,6 +402,7 @@ namespace StrokeController
                 if (selectAll) { current.Text = ""; caretPos = 0; }
                 else if (caretPos < current.Text.Length) current.Text = current.Text.Remove(caretPos, 1);
                 selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField == "pointRaw") MarkPointRawManualEdit();
                 if (activeField != "tableCell") UpdateControls();
                 e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
             }
@@ -418,6 +432,7 @@ namespace StrokeController
                     check += ch;
                 }
                 current.Text = baseText.Insert(baseCaret, paste); caretPos = baseCaret + paste.Length; selectAll = false; lastEditTick = DateTime.UtcNow;
+                if (activeField == "pointRaw") MarkPointRawManualEdit();
                 if (activeField != "tableCell") UpdateControls();
                 e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return;
             }
@@ -441,16 +456,13 @@ namespace StrokeController
             if (char.IsControl(ch)) return;
             InputField current = activeField == "tableCell" ? activeInput : FieldById(activeField);
             if (current == null) return;
-            if (activeField != "tableCell")
-            {
-                if (!AllowedFieldChar(activeField, ch, selectAll ? "" : current.Text)) { e.Handled = true; return; }
-            }
+            if (!AllowedFieldChar(activeField, ch, selectAll ? "" : current.Text)) { e.Handled = true; return; }
             string baseText = selectAll ? "" : current.Text;
             int baseCaret = selectAll ? 0 : Math.Max(0, Math.Min(caretPos, baseText.Length));
-            if (baseText.Length >= current.MaxLength) { e.Handled = true; return; }
-            if (activeField != "tableCell" && baseText.Length + 1 > current.MaxLength) { e.Handled = true; return; }
+            if (baseText.Length >= current.MaxLength || baseText.Length + 1 > current.MaxLength) { e.Handled = true; return; }
             current.Text = baseText.Insert(baseCaret, ch.ToString());
             caretPos = baseCaret + 1; selectAll = false; lastEditTick = DateTime.UtcNow;
+            if (activeField == "pointRaw") MarkPointRawManualEdit();
             if (activeField != "tableCell") UpdateControls();
             e.Handled = true; RequestFrame();
         }
@@ -489,7 +501,9 @@ namespace StrokeController
         internal void OpenPorts()
         {
             if (!portEnabled) return;
-            popupOpen = !popupOpen; RequestFrame();
+            if (popupOpen && popupKind == "port") ClosePopup();
+            else { popupKind = "port"; rolePopupRow = -1; popupOpen = true; }
+            RequestFrame();
         }
         private void BuildPopupItems(List<KeyValuePair<string, int>> items)
         {
@@ -501,7 +515,7 @@ namespace StrokeController
         }
         private void ClickPopupItem(int code)
         {
-            popupOpen = false;
+            ClosePopup();
             if (code >= 0) SelectPort(code);
             else if (code == -3) { SetDemo(false); }
             else if (code == -4) { SetDemo(true); }

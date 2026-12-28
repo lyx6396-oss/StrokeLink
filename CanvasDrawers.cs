@@ -33,11 +33,30 @@ namespace StrokeController
             float padX = 12f;
             float left = r.X + padX, right = r.Right - padX;
             string unit = field.Unit ?? "";
+            Color unitColor = editable ? theme.Muted : theme.Disabled;
+            bool showSyncRawBtn = false;
+            if (id == "pointRaw" && !active && Fresh && device != null && device.Raw >= 0 && device.Raw <= 4095 &&
+                device.Status != "ADC_ERROR" && device.Status != "SENSOR_INVALID")
+            {
+                if (PointRawFollowsLive)
+                {
+                    unit = "实时";
+                    unitColor = editable ? theme.Success : theme.Disabled;
+                }
+                else if (editable)
+                {
+                    showSyncRawBtn = true;
+                }
+            }
             float unitW = 0f;
-            if (unit.Length > 0)
+            if (showSyncRawBtn)
+            {
+                unitW = 24f;
+            }
+            else if (unit.Length > 0)
             {
                 unitW = Dp.Measure(g, unit, UiFonts.Small).Width + 5f;
-                Dp.Text(g, unit, UiFonts.Small, editable ? theme.Muted : theme.Disabled,
+                Dp.Text(g, unit, UiFonts.Small, unitColor,
                     new RectangleF(right - unitW + 4f, r.Y, unitW - 4f, r.Height), Dp.RightMid);
             }
             if (!String.IsNullOrEmpty(insideLabel))
@@ -80,6 +99,11 @@ namespace StrokeController
             {
                 AddRegion(id, r, null, delegate { SetActiveField(id); }, null, true);
                 focusOrder.Add(id);
+                if (showSyncRawBtn)
+                {
+                    RectangleF syncR = new RectangleF(r.Right - 29f, r.Y + (r.Height - 24f) / 2f, 24f, 24f);
+                    DrawCalibrationIconButton(g, "syncRaw", syncR, "refresh", theme.Muted, Color.Transparent, theme.Primary, theme.AccentSoft, false, SyncPointRawToLive, true);
+                }
             }
         }
 
@@ -172,8 +196,7 @@ namespace StrokeController
             float x = body.X, W = body.Width;
             float topY = body.Y;
 
-            // 顶部录入栏与底部操作栏固定，只有中间标定表数据行在内部滚动（不再对整页做外层滚动）。
-            // 页面属于非滚动容器：裁剪框外扩 10px 保护 Hover 放大后的抗锯齿描边；标定表数据区仍是滚动视口（左右另扩 8px）。
+            // 顶部录入栏与底部操作栏固定，只有中间标定表数据行在内部滚动（移除原顶部双灰卡“端点采集”，释放约 85px 给标定表）。
             GraphicsState pageState = g.Save();
             RectangleF pageClip = RectangleF.Inflate(body, 10f, 10f);
             calibratedPageClipRect = pageClip;
@@ -182,24 +205,16 @@ namespace StrokeController
             bool previousClipOn = clipRegions;
             regionClip = pageClip; clipRegions = true;
 
-            Dp.Text(g, "端点采集", UiFonts.Strong, theme.Text, x, topY, 160f, 23f, Dp.LeftMid);
-            Dp.Text(g, connectionHintText, UiFonts.Small, theme.Muted, x + W - 166f, topY, 166f, 23f, Dp.RightMidEllipsis);
-
-            float endY = topY + 29f;
-            float endGap = 10f, endW = (W - endGap) / 2f;
-            PaintEndpointCard(g, new RectangleF(x, endY, endW, 54f), true, "缩回端", endpointMinText, "calMin", calMinEnabled);
-            PaintEndpointCard(g, new RectangleF(x + endW + endGap, endY, endW, 54f), false, "伸出端", endpointMaxText, "calMax", calMaxEnabled);
-
-            float inputY = topY + 91f;
+            float inputY = topY;
             Dp.Text(g, "标定点录入", UiFonts.Strong, theme.Text, x, inputY, 160f, 28f, Dp.LeftMid);
             RectangleF captureR = new RectangleF(x + W - 156f, inputY, 156f, 28f);
             DrawButton(g, "captureAdc", captureR, pending != null && pending.Expected == "CAL_MEASURED" ? "正在测量…" : "测量该位置 ADC", "activity", BtnTone.PrimaryOutline, captureEnabled, MeasureCalibrationPoint,
                 999f, UiFonts.Small, false, null, false, null, theme.Panel);
 
-            float fieldsY = topY + 126f;
+            float fieldsY = topY + 35f;
             float addW = 98f, gap = 8f;
             float fieldSpace = W - addW - gap * 2f;
-            float posW = fieldSpace * 0.52f, adcW = fieldSpace - posW;
+            float posW = fieldSpace * 0.50f, adcW = fieldSpace - posW;
             RectangleF posR = new RectangleF(x, fieldsY, posW, 40f);
             RectangleF adcR = new RectangleF(posR.Right + gap, fieldsY, adcW, 40f);
             RectangleF addR = new RectangleF(x + W - addW, fieldsY, addW, 40f);
@@ -211,31 +226,31 @@ namespace StrokeController
             DrawButton(g, "addPoint", addR, "增加点位", "plus", BtnTone.Primary, addPointEnabled, AddCalibrationPointFromEditor,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
 
-            float titleY = topY + 173f;
-            Dp.Text(g, "标定表", UiFonts.Strong, theme.Text, x, titleY, 80f, 22f, Dp.LeftMid);
-            Dp.Text(g, calibrationText, UiFonts.Small, theme.Muted, x + W - 140f, titleY, 140f, 22f, Dp.RightMidEllipsis);
+            float titleY = topY + 86f;
+            Dp.Text(g, "标定表", UiFonts.Strong, theme.Text, x, titleY, 72f, 24f, Dp.LeftMid);
+            PaintCalibrationHeaderStatus(g, x, titleY, W);
 
-            // 无未保存草稿时隐藏“已保存”小字，把释放出的纵向高度全部分配给标定表数据视口。
+            // 无未保存草稿时隐藏“有未保存更改”小字，把释放出的纵向高度全部分配给标定表数据视口。
             float btnY = body.Bottom - 40f;
             bool showSavedBadge = HasCalibrationChanges;
             float savedTop = btnY - 22f;
             float tableBottomLimit = btnY - (showSavedBadge ? 22f : 0f) - 8f;
-            float tableY = topY + 199f;
+            float tableY = topY + 114f;
             float tableH = Math.Max(92f, tableBottomLimit - tableY);
             RectangleF table = new RectangleF(x, tableY, W, tableH);
             calTableRect = table;
-            int visRows = Math.Max(1, (int)((table.Height - 31f) / 27f));
+            int visRows = Math.Max(1, (int)((table.Height - 31f) / CalTableRowHeight));
             calVisibleRows = visRows;
             ClampTableScroll(tableScrollOffset, false);
 
             Dp.Round(g, table, 14f, theme.Field, Color.FromArgb(theme.IsLight ? 255 : 150, theme.Line), 1f);
-            float opColW = 80f;
+            float opColW = 98f;
             float opLeft = table.Right - opColW;
-            float usable = Math.Max(80f, opLeft - table.X);
-            float col2 = table.X + usable * 0.42f, col3 = table.X + usable * 0.72f;
-            Dp.Text(g, "位置 (mm)", UiFonts.Small, theme.Muted, new RectangleF(table.X + 11f, table.Y, col2 - table.X - 14f, 29f), Dp.LeftMidEllipsis);
-            Dp.Text(g, "ADC 原始值", UiFonts.Small, theme.Muted, new RectangleF(col2, table.Y, col3 - col2 - 6f, 29f), Dp.LeftMidEllipsis);
-            Dp.Text(g, "点位", UiFonts.Small, theme.Muted, new RectangleF(col3, table.Y, Math.Max(10f, opLeft - col3 - 6f), 29f), Dp.LeftMidEllipsis);
+            float usable = Math.Max(90f, opLeft - table.X);
+            float col2 = table.X + usable * 0.37f, col3 = table.X + usable * 0.66f;
+            Dp.Text(g, "位置 (mm)", UiFonts.Small, theme.Muted, new RectangleF(table.X + 14f, table.Y, col2 - table.X - 18f, 29f), Dp.LeftMidEllipsis);
+            Dp.Text(g, "ADC 原始值", UiFonts.Small, theme.Muted, new RectangleF(col2 + 2f, table.Y, col3 - col2 - 8f, 29f), Dp.LeftMidEllipsis);
+            Dp.Text(g, "点位", UiFonts.Small, theme.Muted, new RectangleF(col3 + 2f, table.Y, Math.Max(10f, opLeft - col3 - 8f), 29f), Dp.LeftMidEllipsis);
             Dp.Text(g, "操作", UiFonts.Small, theme.Muted, new RectangleF(opLeft, table.Y, opColW - 16f, 29f), Dp.RightMid);
             Dp.Line(g, theme.TableRule, table.X + 1f, table.Y + 29f, table.Right - 1f, table.Y + 29f, 1f);
 
@@ -246,10 +261,17 @@ namespace StrokeController
             // 滚动数据视口仅裁剪上下边界，左右两侧外扩 8px，避免行内小图标按钮 Hover 放大后的外描边被裁切。
             calibrationTableClipRect = new RectangleF(tableBody.X - 8f, tableBody.Y, tableBody.Width + 16f, tableBody.Height);
             g.SetClip(calibrationTableClipRect, CombineMode.Intersect);
+
             Color trashInk = theme.Disabled;
             Color trashHoverInk = Color.FromArgb(0xD9, 0x30, 0x25);
-            float actionYOff = (27f - 26f) / 2f;
+            float rowH = CalTableRowHeight;
+            float actionYOff = (rowH - 26f) / 2f;
             float rightEdge = table.Right - 16f;
+            bool liveRawOk = canEditPoints && Fresh && device != null && device.Raw >= 0 && device.Raw <= 4095 &&
+                             device.Status != "ADC_ERROR" && device.Status != "SENSOR_INVALID";
+            bool conflictActive = conflictHighlightPosUm >= 0 && DateTime.UtcNow < conflictHighlightUntil;
+            if (conflictActive) RequestFrame();
+
             for (int r = 0; r < visRows; r++)
             {
                 int idx = calFirstRow + r;
@@ -259,36 +281,62 @@ namespace StrokeController
                 bool modified = IsCalibrationPointModified(pt);
                 bool isNew = IsCalibrationPointNew(pt);
                 Color ink = deleted ? theme.Disabled : theme.Text;
-                Color kindInk = deleted ? theme.Disabled : theme.Muted;
-                RectangleF row = new RectangleF(table.X + 1f, tableBody.Y + r * 27f, table.Width - 2f, 27f);
+                RectangleF row = new RectangleF(table.X + 1f, tableBody.Y + r * rowH, table.Width - 2f, rowH);
                 bool editingRow = editTableRow == idx;
                 bool editingCell = editingRow && (editTableCol == 0 || editTableCol == 1) && activeField == "tableCell" && activeInput != null;
-                // 编辑中的行锁定背景与悬停热区，避免悬停态切换导致编辑框像素偏移。
-                if (!deleted && (idx == selectedPoint || editingRow))
-                    Dp.FillRound(g, new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f), 7f, theme.RowSelected);
-                else if (!editingRow && hoverId == "calRow" + idx)
-                    Dp.FillRound(g, new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f), 7f, theme.RowHover);
+                bool rowHovered = hoverId == "calRow" + idx || hoverId == "calCellPos" + idx || hoverId == "calCellAdc" + idx || hoverId == "calRole" + idx;
+                bool isConflictRow = conflictActive && !deleted && pt.Position == conflictHighlightPosUm;
 
-                string posText = Mm(Distance.Mm(pt.Position));
+                // 编辑中的行锁定背景与悬停热区，避免悬停态切换导致编辑框像素偏移。
+                RectangleF rowBg = new RectangleF(row.X + 2f, row.Y + 1f, row.Width - 4f, row.Height - 2f);
+                if (isConflictRow)
+                    Dp.Round(g, rowBg, 7f, theme.DangerTint, CanvasTheme.Alpha(theme.Danger, 0.60f), 1f);
+                else if (!deleted && (idx == selectedPoint || editingRow))
+                    Dp.FillRound(g, rowBg, 7f, theme.RowSelected);
+                else if (!editingRow && rowHovered)
+                    Dp.FillRound(g, rowBg, 7f, theme.RowHover);
+
+                if (!deleted && (modified || isNew))
+                {
+                    using (Brush dirtyDot = new SolidBrush(theme.Warning))
+                        g.FillEllipse(dirtyDot, row.X + 5.5f, row.Y + (rowH - 4.8f) / 2f, 4.8f, 4.8f);
+                }
+
+                RectangleF posCellR = new RectangleF(row.X + 10f, row.Y + 3f, col2 - row.X - 14f, rowH - 6f);
+                RectangleF adcCellR = new RectangleF(col2 - 1f, row.Y + 3f, col3 - col2 - 5f, rowH - 6f);
+                if (!deleted && canEditPoints && !editingCell)
+                {
+                    if (hoverId == "calCellPos" + idx)
+                        Dp.Round(g, posCellR, 6f, CanvasTheme.Alpha(theme.Field, 0.72f), CanvasTheme.Alpha(theme.Primary, 0.58f), 1f);
+                    else if (hoverId == "calCellAdc" + idx)
+                        Dp.Round(g, adcCellR, 6f, CanvasTheme.Alpha(theme.Field, 0.72f), CanvasTheme.Alpha(theme.Primary, 0.58f), 1f);
+                }
+
+                string posText = FmtCalMm(pt.Position);
                 string rawText = pt.Raw.ToString(CultureInfo.InvariantCulture);
-                string kind = pt.Position == 0 ? "缩回端" : device != null && pt.Position == device.Span ? "伸出端" : "中间点";
+                int roleCode = pt.Position == 0 ? 0 : (device != null && pt.Position == device.Span ? 2 : 1);
+                string kind = roleCode == 0 ? "缩回端" : roleCode == 2 ? "伸出端" : "中间点";
+
                 // 内联编辑激活时跳过该单元格静态文本，杜绝底层原数字与编辑文字重叠形成残影。
                 if (!(editingCell && editTableCol == 0))
-                    Dp.Text(g, posText, UiFonts.MonoSmall, ink, new RectangleF(row.X + 10f, row.Y, col2 - row.X - 14f, 27f), Dp.LeftMidEllipsis);
+                    Dp.Text(g, posText, UiFonts.MonoSmall, ink, new RectangleF(row.X + 14f, row.Y, col2 - row.X - 18f, rowH), Dp.LeftMidEllipsis);
                 if (!(editingCell && editTableCol == 1))
-                    Dp.Text(g, rawText, UiFonts.MonoSmall, ink, new RectangleF(col2, row.Y, col3 - col2 - 6f, 27f), Dp.LeftMidEllipsis);
-                Dp.Text(g, kind, UiFonts.Small, kindInk, new RectangleF(col3, row.Y, Math.Max(10f, opLeft - col3 - 6f), 27f), Dp.LeftMidEllipsis);
+                    Dp.Text(g, rawText, UiFonts.MonoSmall, ink, new RectangleF(col2 + 3f, row.Y, col3 - col2 - 9f, rowH), Dp.LeftMidEllipsis);
+
+                float pillW = Math.Min(70f, Math.Max(58f, opLeft - col3 - 6f));
+                RectangleF rolePill = new RectangleF(col3 + 1f, row.Y + (rowH - 21f) / 2f, pillW, 21f);
                 if (deleted)
                 {
+                    Dp.Text(g, kind, UiFonts.Small, theme.Disabled, new RectangleF(col3 + 3f, row.Y, Math.Max(10f, opLeft - col3 - 8f), rowH), Dp.LeftMidEllipsis);
                     // 分段删除线：仅覆盖每列文字自身宽度，不穿过列间空白区。
                     SizeF posSize = g.MeasureString(posText, UiFonts.MonoSmall);
                     SizeF rawSize = g.MeasureString(rawText, UiFonts.MonoSmall);
                     SizeF kindSize = g.MeasureString(kind, UiFonts.Small);
                     float strikeY = row.Y + row.Height / 2f;
-                    float posX = row.X + 10f, rawX = col2, kindX = col3;
-                    float strikePosW = Math.Min(posSize.Width, Math.Max(0f, col2 - posX - 4f));
-                    float strikeRawW = Math.Min(rawSize.Width, Math.Max(0f, col3 - rawX - 6f));
-                    float strikeKindW = Math.Min(kindSize.Width, Math.Max(0f, opLeft - kindX - 6f));
+                    float posX = row.X + 14f, rawX = col2 + 3f, kindX = col3 + 3f;
+                    float strikePosW = Math.Min(posSize.Width, Math.Max(0f, col2 - posX - 6f));
+                    float strikeRawW = Math.Min(rawSize.Width, Math.Max(0f, col3 - rawX - 8f));
+                    float strikeKindW = Math.Min(kindSize.Width, Math.Max(0f, opLeft - kindX - 8f));
                     using (Pen strike = new Pen(theme.Disabled, 1f))
                     {
                         g.DrawLine(strike, posX, strikeY, posX + strikePosW, strikeY);
@@ -296,19 +344,26 @@ namespace StrokeController
                         g.DrawLine(strike, kindX, strikeY, kindX + strikeKindW, strikeY);
                     }
                 }
+                else
+                {
+                    PaintCalibrationRoleCapsule(g, idx, rolePill, kind, roleCode != 1, canEditPoints);
+                }
 
                 RectangleF trashR = new RectangleF(rightEdge - 26f, row.Y + actionYOff, 26f, 26f);
-                RectangleF revertR = new RectangleF(trashR.X - 4f - 26f, row.Y + actionYOff, 26f, 26f);
+                RectangleF revertR = new RectangleF(trashR.X - 2f - 26f, row.Y + actionYOff, 26f, 26f);
+                RectangleF sampleR = (modified || isNew)
+                    ? new RectangleF(revertR.X - 2f - 26f, row.Y + actionYOff, 26f, 26f)
+                    : new RectangleF(trashR.X - 2f - 26f, row.Y + actionYOff, 26f, 26f);
+
                 if (editingCell)
                 {
-                    RectangleF cell = editTableCol == 0 ? new RectangleF(row.X + 4f, row.Y + 2f, col2 - row.X - 8f, 23f)
-                                                        : new RectangleF(col2 + 2f, row.Y + 2f, col3 - col2 - 4f, 23f);
+                    RectangleF cell = editTableCol == 0 ? posCellR : adcCellR;
                     Dp.Round(g, cell, 6f, theme.Field, theme.Primary, 1.4f);
                     Font cf = UiFonts.MonoSmall;
                     string cellText = activeInput.Text;
                     decimal position;
                     if (editTableCol == 0 && selectAll && TryNumber(activeInput, 0m, 500m, 3, out position))
-                        cellText = Mm(position);
+                        cellText = Distance.Exact(position);
                     SizeF cs = Dp.Measure(g, cellText, cf);
                     float tx = cell.X + 5f;
                     if (selectAll && activeInput.Text.Length > 0)
@@ -324,36 +379,64 @@ namespace StrokeController
                 }
                 else
                 {
-                    int rowIdx = idx;
+                    CalibrationPoint rowPt = pt;
                     AddRegion("calRow" + idx, new RectangleF(row.X, row.Y, row.Width, row.Height), null,
-                        delegate { ClickCalibrationRow(rowIdx, mouseLogical.X, table.X, table.Width, opLeft); }, null, false);
+                        delegate
+                        {
+                            int liveIdx = points.IndexOf(rowPt);
+                            if (liveIdx >= 0) { selectedPoint = liveIdx; UpdateControls(); RequestFrame(); }
+                        }, null, false);
+                    if (!deleted && canEditPoints)
+                    {
+                        AddRegion("calCellPos" + idx, posCellR,
+                            delegate
+                            {
+                                int liveIdx = points.IndexOf(rowPt);
+                                if (liveIdx >= 0) BeginCalibrationEdit(liveIdx, 0);
+                            }, null, null, false);
+                        AddRegion("calCellAdc" + idx, adcCellR,
+                            delegate
+                            {
+                                int liveIdx = points.IndexOf(rowPt);
+                                if (liveIdx >= 0) BeginCalibrationEdit(liveIdx, 1);
+                            }, null, null, false);
+                        RectangleF roleAnchor = rolePill;
+                        AddRegion("calRole" + idx, rolePill,
+                            delegate
+                            {
+                                int liveIdx = points.IndexOf(rowPt);
+                                if (liveIdx >= 0) OpenCalibrationRolePopup(liveIdx, roleAnchor);
+                            }, null, null, false);
+                    }
                 }
 
                 if (deleted)
                 {
-                    int rowIdx = idx;
+                    CalibrationPoint rowPt = pt;
                     DrawCalibrationIconButton(g, "calRestore" + idx, trashR, "undo", theme.Primary, theme.AccentSoft, theme.Primary, theme.AccentSoft, true,
-                        delegate { RestoreCalibrationRow(rowIdx); }, canEditPoints);
+                        delegate { int liveIdx = points.IndexOf(rowPt); if (liveIdx >= 0) RestoreCalibrationRow(liveIdx); }, canEditPoints);
                 }
                 else
                 {
-                    int rowIdx = idx;
+                    CalibrationPoint rowPt = pt;
+                    DrawCalibrationIconButton(g, "calSample" + idx, sampleR, "activity", liveRawOk ? theme.Muted : theme.Disabled, Color.Transparent, theme.Primary, theme.AccentSoft, false,
+                        delegate { int liveIdx = points.IndexOf(rowPt); if (liveIdx >= 0) SampleCalibrationRowAdc(liveIdx); }, liveRawOk);
                     if (modified || isNew)
                         DrawCalibrationIconButton(g, "calRevert" + idx, revertR, "undo", theme.Muted, Color.Transparent, theme.Primary, theme.AccentSoft, false,
-                            delegate { RevertCalibrationPoint(rowIdx); }, canEditPoints);
+                            delegate { int liveIdx = points.IndexOf(rowPt); if (liveIdx >= 0) RevertCalibrationPoint(liveIdx); }, canEditPoints);
                     DrawCalibrationIconButton(g, "calTrash" + idx, trashR, "trash", trashInk, Color.Transparent, trashHoverInk, theme.DangerTint, false,
-                        delegate { SoftDeleteCalibrationPoint(rowIdx); }, canEditPoints);
+                        delegate { int liveIdx = points.IndexOf(rowPt); if (liveIdx >= 0) SoftDeleteCalibrationPoint(liveIdx); }, canEditPoints);
                 }
 
                 if (idx < points.Count - 1)
                     Dp.Line(g, theme.TableRule, row.X + 10f, row.Bottom - 0.5f, row.Right - 10f, row.Bottom - 0.5f, 1f);
             }
             if (points.Count == 0)
-                Dp.Text(g, !Fresh ? "连接设备或选择离线演示" : !listReceived ? "等待标定表" : "先采集缩回端和伸出端，再添加中间点",
+                Dp.Text(g, !Fresh ? "连接设备或选择离线演示" : !listReceived ? "等待标定表" : "点右上角补齐首尾端点，或在上方录入标定点",
                     UiFonts.Body, theme.Muted, tableBody, Dp.CenterMidEllipsis);
             g.Restore(ts);
 
-            // 仅表格数据行区域内部滚动条（默认 6 行无需滚动）。
+            // 仅表格数据行区域内部滚动条（默认 9 行以内无需滚动）。
             if (points.Count > visRows)
             {
                 int maxFirst = Math.Max(0, points.Count - visRows);
@@ -383,6 +466,89 @@ namespace StrokeController
             g.Restore(pageState);
         }
 
+        private void PaintCalibrationHeaderStatus(Graphics g, float x, float titleY, float W)
+        {
+            if (!Fresh || !listReceived || device == null)
+            {
+                string hint = !Fresh ? connectionHintText : "正在读取标定表";
+                Dp.Text(g, hint, UiFonts.Small, theme.Muted, x + W - 166f, titleY, 166f, 24f, Dp.RightMidEllipsis);
+                return;
+            }
+            bool hasMin = PointAt(0) != null;
+            bool hasMax = PointAt(device.Span) != null;
+            if (hasMin && hasMax)
+            {
+                string readyLabel = "首尾端点已就绪";
+                float tw = Dp.Measure(g, readyLabel, UiFonts.Small).Width;
+                float pillW = tw + 24f;
+                RectangleF pill = new RectangleF(x + W - pillW, titleY + 1f, pillW, 22f);
+                Dp.FillRound(g, pill, 11f, theme.SuccessTint);
+                using (Brush dot = new SolidBrush(theme.Success))
+                    g.FillEllipse(dot, pill.X + 8f, pill.Y + (pill.Height - 5.5f) / 2f, 5.5f, 5.5f);
+                Dp.Text(g, readyLabel, UiFonts.Small, theme.Success, new RectangleF(pill.X + 17f, pill.Y, pill.Width - 21f, pill.Height), Dp.LeftMid);
+                return;
+            }
+            float rightX = x + W;
+            if (!hasMax)
+            {
+                string maxLabel = "+ 补伸出端 " + Mm(Distance.Mm(device.Span));
+                float bw = Math.Min(138f, Dp.Measure(g, maxLabel, UiFonts.Small).Width + 18f);
+                RectangleF maxR = new RectangleF(rightX - bw, titleY, bw, 24f);
+                DrawButton(g, "calQuickMax", maxR, maxLabel, null, BtnTone.EndpointCapsule, calMaxEnabled,
+                    delegate { CapturePoint("CAL_MAX"); }, 12f, UiFonts.Small, false, null, false, null, theme.Panel);
+                rightX = maxR.X - 6f;
+            }
+            if (!hasMin)
+            {
+                string minLabel = "+ 补缩回端 0.00";
+                float bw = Math.Min(130f, Dp.Measure(g, minLabel, UiFonts.Small).Width + 18f);
+                RectangleF minR = new RectangleF(rightX - bw, titleY, bw, 24f);
+                DrawButton(g, "calQuickMin", minR, minLabel, null, BtnTone.EndpointCapsule, calMinEnabled,
+                    delegate { CapturePoint("CAL_MIN"); }, 12f, UiFonts.Small, false, null, false, null, theme.Panel);
+            }
+        }
+
+        private void PaintCalibrationRoleCapsule(Graphics g, int idx, RectangleF r, string label, bool isEndpoint, bool editable)
+        {
+            string id = "calRole" + idx;
+            float mix = editable ? HoverMix(id) : 0f;
+            bool openHere = popupOpen && popupKind == "calRole" && rolePopupRow == idx;
+            if (openHere) mix = 1f;
+            Color baseFill = isEndpoint
+                ? (theme.IsLight ? Color.FromArgb(0xE8, 0xF0, 0xFE) : CanvasTheme.Blend(theme.Field, theme.Primary, 0.17f))
+                : (theme.IsLight ? Color.FromArgb(0xF1, 0xF3, 0xF4) : Color.FromArgb(0x2B, 0x2D, 0x31));
+            Color hoverFill = isEndpoint
+                ? (theme.IsLight ? Color.FromArgb(0xD2, 0xE3, 0xFC) : CanvasTheme.Blend(theme.Field, theme.Primary, 0.28f))
+                : theme.ControlHover;
+            Color baseLine = isEndpoint
+                ? CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.28f : 0.34f)
+                : CanvasTheme.Alpha(theme.ControlLine, theme.IsLight ? 0.45f : 0.32f);
+            Color hoverLine = isEndpoint ? theme.Primary : HoverLineColor(theme.ControlLine);
+            Color baseInk = isEndpoint ? theme.Primary : theme.Muted;
+            Color hoverInk = isEndpoint ? theme.Primary : theme.Text;
+
+            Color fill = CanvasTheme.Blend(baseFill, hoverFill, mix);
+            Color line = CanvasTheme.Blend(baseLine, hoverLine, mix);
+            Color ink = CanvasTheme.Blend(baseInk, hoverInk, mix);
+
+            GraphicsState st = BeginButtonTransform(g, id, r, editable, 1.04f);
+            Dp.Round(g, r, r.Height / 2f, fill, line, openHere ? 1.3f : 1f);
+            if (editable)
+            {
+                Dp.Text(g, label, UiFonts.Small, ink, new RectangleF(r.X + 8f, r.Y, Math.Max(10f, r.Width - 21f), r.Height), Dp.LeftMidEllipsis);
+                float cx = r.Right - 10.5f, cy = r.Y + r.Height / 2f + 0.3f;
+                using (Pen cp = new Pen(CanvasTheme.Alpha(ink, 0.90f), 1.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    g.DrawLines(cp, new PointF[] { new PointF(cx - 2.8f, cy - 1.5f), new PointF(cx, cy + 1.5f), new PointF(cx + 2.8f, cy - 1.5f) });
+                }
+            }
+            else
+            {
+                Dp.Text(g, label, UiFonts.Small, ink, new RectangleF(r.X + 4f, r.Y, r.Width - 8f, r.Height), Dp.CenterMidEllipsis);
+            }
+            if (st != null) g.Restore(st);
+        }
+
         private void DrawCalibrationIconButton(Graphics g, string id, RectangleF r, string icon, Color ink, Color fill, Color hoverInk, Color hoverFill, bool alwaysFill, Action onClick, bool enabled)
         {
             float mix = enabled ? HoverMix(id) : 0f;
@@ -402,32 +568,6 @@ namespace StrokeController
             if (enabled && onClick != null) AddRegion(id, r, onClick, null, null, false);
         }
 
-        private void PaintEndpointCard(Graphics g, RectangleF r, bool minimum, string title, string status, string buttonId, bool buttonEnabled)
-        {
-            Dp.Round(g, r, 14f, theme.Surface, Color.FromArgb(theme.IsLight ? 255 : 90, theme.Line), 1f);
-            Dp.Text(g, title, UiFonts.Strong, theme.Text, new RectangleF(r.X + 10f, r.Y + 6f, r.Width - 70f, 22f), Dp.LeftMid);
-            Dp.Text(g, status, UiFonts.Small, theme.Muted, new RectangleF(r.X + 10f, r.Y + 27f, r.Width - 66f, 21f), Dp.LeftMidEllipsis);
-            RectangleF br = new RectangleF(r.Right - 54f, r.Y + (r.Height - 28f) / 2f, 46f, 28f);
-            DrawButton(g, buttonId, br, "采集", null, BtnTone.EndpointCapsule, buttonEnabled, delegate { CapturePoint(minimum ? "CAL_MIN" : "CAL_MAX"); }, 14f, UiFonts.Small, false, null, false, null, theme.Surface);
-        }
-
-        private int lastCalRow = -1, lastCalCol = -1; private int lastCalClickTick;
-        private void ClickCalibrationRow(int idx, float lx, float tableX, float tableW, float opLeft)
-        {
-            float usable = Math.Max(80f, opLeft - tableX);
-            float col2 = tableX + usable * 0.42f, col3 = tableX + usable * 0.72f;
-            int col = lx < col2 ? 0 : lx < col3 ? 1 : 2;
-            int now = Environment.TickCount;
-            if (idx == lastCalRow && col == lastCalCol && col <= 1 && now - lastCalClickTick < 420)
-            {
-                lastCalClickTick = 0;
-                BeginCalibrationEdit(idx, col);
-                RequestFrame();
-                return;
-            }
-            selectedPoint = idx; lastCalRow = idx; lastCalCol = col; lastCalClickTick = now;
-            UpdateControls(); RequestFrame();
-        }
         private void BeginTableScrollDrag(float pointerY)
         {
             int maxFirst = Math.Max(0, points.Count - calVisibleRows);
