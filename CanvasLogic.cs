@@ -271,7 +271,7 @@ namespace StrokeController
         internal Color linkColor = Color.Gray, linkPillFill = Color.Gray;
         internal string positionValueText = "—", targetStatText = "— mm", errorStatText = "— mm", rawStatText = "—", currentStatText = "— mA";
         internal string stateText = "未连接", feedbackQualityText = "", statusText = " ", calibrationText = "等待控制板标定表", savedText = "保存状态未知";
-        internal string percentText = "—", serialSummaryText = "串口未连接", trafficText = "", sessionBadgeText = AppInfo.Version;
+        internal string percentText = "—", serialSummaryText = "未连接设备", trafficText = "", sessionBadgeText = AppInfo.Version;
         internal string draftHintText = "等待控制板参数。", connectionHintText = "等待设备", endpointMinText = "等待板上标定", endpointMaxText = "等待板上标定";
         internal string moveText = "移动到目标位置", connectText = "连接实机", feedbackText = "", savedValueText = "保存状态未知";
         internal Color motionColor = Color.Gray, stateColor = Color.Gray, qualityColor = Color.Gray, statusColor = Color.Gray;
@@ -297,7 +297,17 @@ namespace StrokeController
         internal DateTime lastEditTick;
         internal int editTableRow = -1, editTableCol = -1;
         private string confirmationTitle = "", confirmationText = "", confirmationVerb = "确认";
-        internal bool confirmationMeasureActive, confirmationDanger, confirmationOverwriteActive;
+        internal bool confirmationMeasureActive, confirmationDanger, confirmationOverwriteActive, confirmationClearModalActive;
+        internal int confirmationClearPointCount;
+        internal string confirmationClearRangeText = "";
+        internal RectangleF clearCalModalRect = RectangleF.Empty;
+        internal bool jogLocked;
+        internal string jogDraggingId = "";
+        internal float jogDragStartX;
+        internal float jogSlideProgress;
+        internal string jogLockAnimKind = ""; // "lock" | "unlock"
+        internal string jogLockAnimId = "";
+        internal int jogLockAnimStarted;
         private bool confirmationActive;
         private Action<DialogResult> confirmationAnswer;
         private Action<DialogResult, decimal> confirmationMeasureAnswer;
@@ -463,6 +473,7 @@ namespace StrokeController
             CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
             StopCalibrationListAutoRead();
             calListCooldownUntil = DateTime.MinValue;
+            jogLocked = false; jogDraggingId = ""; jogSlideProgress = 0f; jogLockAnimKind = ""; jogLockAnimId = "";
             moveAckPending = false; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false; clearFaultSawFaultTelemetryAfterRequest = false;
             clearFaultAlpha = 1f; clearFaultOffsetX = 0f; clearFaultRect = RectangleF.Empty;
             lock (serialRxLock) { serialSession++; serialRing.Clear(); }
@@ -651,7 +662,7 @@ namespace StrokeController
             gaugeTarget = active && boardTarget >= 0 ? boardTarget : typedValid ? typed : boardTarget;
             percentText = gaugeValid && ready ? (gaugePosition / Math.Max(1m, gaugeSpan) * 100m).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "—";
             bool noSerial = demo || TestConnected || !(Connected && serial != null);
-            serialSummaryText = demo || TestConnected ? "串口未连接" : Connected && serial != null ? serial.PortName + " · 115200 8N1" : "串口未连接";
+            serialSummaryText = demo ? "本地仿真" : (Connected && serial != null) ? (serial.PortName + " · 115200") : Connected ? "设备在线" : "未连接设备";
             trafficText = noSerial ? "" : "RX " + rxFrames + "  TX " + txFrames;
             sessionBadgeText = ready ? AppInfo.Version + " · " + lastTelemetryAt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture)
                 : Connected ? AppInfo.Version + " · 等待遥测" : AppInfo.Version;
@@ -1371,7 +1382,14 @@ namespace StrokeController
         {
             if (!canEditPoints || points.Count == 0) return;
             ClosePopup();
-            AskInDrawer("清空标定", "清空后标定表所有点将标记为待删除；点击底部“保存到控制板”后才会真正写入控制板。继续清空？", "确认清空", true,
+            List<CalibrationPoint> eff = EffectivePoints();
+            eff.Sort(CompareCalibrationPoints);
+            string range = eff.Count == 0
+                ? "无有效点"
+                : eff.Count == 1
+                    ? (FmtCalMm(eff[0].Position) + " mm")
+                    : (FmtCalMm(eff[0].Position) + " – " + FmtCalMm(eff[eff.Count - 1].Position) + " mm");
+            AskClearCalibrationModal(eff.Count, range,
                 delegate(DialogResult answer)
                 {
                     if (answer != DialogResult.OK) return;
@@ -1671,15 +1689,82 @@ namespace StrokeController
                 Feedback(demo ? "离线模拟：位置变化仅供界面演示，不驱动电机。" : "目标已发送，等待控制板确认…", false);
             UpdateControls();
         }
+        internal void StartJogLockAnimation(string paddleId, string kind)
+        {
+            jogLockAnimId = paddleId ?? "";
+            jogLockAnimKind = kind ?? "";
+            jogLockAnimStarted = Environment.TickCount;
+            RequestFrame();
+        }
+        internal float JogLockAnimProgress(string paddleId, string expectedKind, int durationMs)
+        {
+            if (jogLockAnimId != paddleId || jogLockAnimKind != expectedKind) return -1f;
+            if (!motionEnabled) return 1f;
+            uint elapsed = unchecked((uint)(Environment.TickCount - jogLockAnimStarted));
+            if (elapsed >= (uint)durationMs) return 1f;
+            RequestFrame();
+            return (float)elapsed / durationMs;
+        }
+        internal void EngageJogLock(string paddleId)
+        {
+            if (jogCommand == null || !Connected) return;
+            jogLocked = true;
+            jogHeld = false;
+            jogDraggingId = "";
+            jogSlideProgress = 1f;
+            StartJogLockAnimation(paddleId, "lock");
+            Feedback((paddleId == "jogExtend" ? "已上锁连续伸出" : "已上锁连续缩回") + "：点击按钮锁扣或按 Esc 键即可解锁停止。", false);
+            UpdateControls();
+            RequestFrame();
+        }
+        internal void UnlockJog()
+        {
+            if (!jogLocked && jogCommand == null) return;
+            string lockedId = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
+            bool wasLocked = jogLocked;
+            jogLocked = false;
+            jogHeld = false;
+            jogDraggingId = "";
+            jogSlideProgress = 0f;
+            if (wasLocked) StartJogLockAnimation(lockedId, "unlock");
+            StopJog();
+            if (wasLocked) Feedback("已解锁点动，推杆已停止。", false);
+            RequestFrame();
+        }
         private void BeginJog(string command)
         {
+            if (jogLocked) { UnlockJog(); return; }
             if (!Idle || Busy || device.Fault != "NONE" || device.Status == "ADC_ERROR" || jogCommand != null || confirmationActive) return;
             jogCommand = command; WriteCommand(command, true);
             if (jogCommand != null) jogTimer.Start(); UpdateControls();
         }
-        private void StopJog() { jogTimer.Stop(); if (jogCommand == null) return; jogCommand = null; WriteCommand("STOP", true); UpdateControls(); }
+        private void StopJog()
+        {
+            jogTimer.Stop();
+            if (jogLocked)
+            {
+                string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
+                jogLocked = false;
+                jogDraggingId = "";
+                jogSlideProgress = 0f;
+                StartJogLockAnimation(lid, "unlock");
+            }
+            if (jogCommand == null) return;
+            jogCommand = null;
+            WriteCommand("STOP", true);
+            UpdateControls();
+        }
         internal void EmergencyStop()
         {
+            if (jogLocked)
+            {
+                string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
+                jogLocked = false;
+                jogHeld = false;
+                jogDraggingId = "";
+                jogSlideProgress = 0f;
+                StartJogLockAnimation(lid, "unlock");
+            }
             jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands(); ClosePopup();
             bool sent = Connected && WriteCommand("STOP", true);
             if (activeMotionRun != null && !activeMotionRun.Completed && !activeMotionRun.SawFirmwareTrace)
@@ -2487,11 +2572,28 @@ namespace StrokeController
         }
 
         // ---------------- Confirmation state ----------------
+        internal bool IsModalConfirmation { get { return confirmationOverwriteActive || confirmationClearModalActive; } }
+        internal bool ConfirmationIsClearModal { get { return confirmationClearModalActive; } }
         private void AskInDrawer(string title, string text, string verb, bool danger, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
-            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false;
+            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false; confirmationClearModalActive = false;
             confirmationTitle = title; confirmationText = text; confirmationVerb = verb; confirmationDanger = danger;
+            confirmationAnswer = answer; confirmationMeasureAnswer = null;
+            if (activeField != null) CancelField();
+            UpdateControls(); RequestFrame();
+        }
+        // “清空标定”使用与“覆盖已有标定点”一致的居中遮罩双卡对比模态弹窗，保留底层标定表。
+        private void AskClearCalibrationModal(int effectiveCount, string rangeText, Action<DialogResult> answer)
+        {
+            if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false; confirmationClearModalActive = true;
+            confirmationClearPointCount = effectiveCount;
+            confirmationClearRangeText = rangeText ?? "";
+            confirmationTitle = "清空标定";
+            confirmationText = "清空后标定表所有点将标记为待删除；点击底部“保存到控制板”后才会真正写入控制板。";
+            confirmationVerb = "确认清空";
+            confirmationDanger = true;
             confirmationAnswer = answer; confirmationMeasureAnswer = null;
             if (activeField != null) CancelField();
             UpdateControls(); RequestFrame();
@@ -2500,7 +2602,7 @@ namespace StrokeController
         private void AskOverwriteConfirmation(int position, int oldAdc, int newAdc, string text, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
-            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = true;
+            confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = true; confirmationClearModalActive = false;
             confirmationPositionUm = position; confirmationOldAdc = oldAdc; confirmationNewAdc = newAdc;
             confirmationTitle = "覆盖已有标定点？"; confirmationText = text; confirmationVerb = "确认覆盖"; confirmationDanger = false;
             confirmationAnswer = answer; confirmationMeasureAnswer = null;
@@ -2512,6 +2614,7 @@ namespace StrokeController
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
             confirmationActive = true;
             confirmationOverwriteActive = false;
+            confirmationClearModalActive = false;
             confirmationTitle = "确认标定点"; confirmationText = ""; confirmationVerb = "加入标定点"; confirmationDanger = false;
             confirmationMeasureRaw = raw; confirmationMeasureLow = low; confirmationMeasureHigh = high;
             confirmationMeasureMaxMm = device == null ? 500m : Distance.Mm(device.Span);
@@ -2529,7 +2632,7 @@ namespace StrokeController
             Action<DialogResult> answer = confirmationAnswer;
             Action<DialogResult, decimal> measureAnswer = confirmationMeasureAnswer;
             bool wasMeasure = confirmationMeasureActive;
-            confirmationActive = false; confirmationMeasureActive = false; confirmationOverwriteActive = false;
+            confirmationActive = false; confirmationMeasureActive = false; confirmationOverwriteActive = false; confirmationClearModalActive = false;
             confirmationAnswer = null; confirmationMeasureAnswer = null;
             if (activeField == "measurePos") CancelField();
             if (result == DialogResult.OK && (!Idle || Busy || moveAckPending || jogCommand != null)) result = DialogResult.Cancel;

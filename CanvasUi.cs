@@ -23,7 +23,7 @@ namespace StrokeController
         internal RectangleF rightPageClipRect, calibratedPageClipRect, calibrationTableClipRect;
         private float settingsTileHoverScale = 1.028f;
         
-        private enum BtnTone { Neutral, Quiet, Primary, Danger, Stop, WindowClose, Outline, EndpointCapsule, PrimaryOutline, DangerOutline, Tab, Inactive, Placeholder, SoftPrimary }
+        private enum BtnTone { Neutral, Quiet, Primary, Danger, Stop, WindowClose, Outline, EndpointCapsule, PrimaryOutline, DangerOutline, Tab, Inactive, Placeholder, SoftPrimary, SoftDanger }
 
         private sealed class HitZone
         {
@@ -90,7 +90,7 @@ namespace StrokeController
             MouseUp += OnCanvasMouseUp;
             MouseWheel += OnCanvasMouseWheel;
             MouseLeave += delegate { SetHover(""); };
-            MouseCaptureChanged += delegate { if (!Capture && jogHeld) { jogHeld = false; StopJog(); SetPressed(""); RequestFrame(); } };
+            MouseCaptureChanged += delegate { if (!Capture && jogHeld && !jogLocked) { jogHeld = false; jogDraggingId = ""; jogSlideProgress = 0f; StopJog(); SetPressed(""); RequestFrame(); } };
             KeyDown += OnCanvasKeyDown;
             KeyPress += OnCanvasKeyPress;
         }
@@ -199,6 +199,22 @@ namespace StrokeController
         private void OnCanvasMouseMove(object sender, MouseEventArgs e)
         {
             PointF p = ToLogical(e.Location); mouseLogical = p;
+            if (jogHeld && !jogLocked && !String.IsNullOrEmpty(jogDraggingId))
+            {
+                bool ext = jogDraggingId == "jogExtend";
+                RectangleF pad = ext ? jogExtendRect : jogRetractRect;
+                float outward = ext ? (p.X - jogDragStartX) : (jogDragStartX - p.X);
+                // Center-origin half-paddle travel (~pad.Width * 0.5f - 44f), with 10px deadzone so ordinary presses keep rail 100% hidden
+                float halfRunway = Math.Max(48f, pad.Width * 0.5f - 44f);
+                float effective = Math.Max(0f, outward - 10f);
+                float nextProg = Math.Max(0f, Math.Min(1f, effective / (halfRunway * 0.88f)));
+                if (Math.Abs(nextProg - jogSlideProgress) > 0.003f)
+                {
+                    jogSlideProgress = nextProg;
+                    RequestFrame();
+                }
+                return;
+            }
             if (dragKind == "gauge") { UpdateGaugeFromLogical(p.X); return; }
             if (dragKind == "tableScroll") { UpdateTableScrollDrag(p.Y); return; }
             HitZone hit = HitRegion(p);
@@ -258,7 +274,22 @@ namespace StrokeController
             }
             if (jogHeld)
             {
-                jogHeld = false; StopJog(); SetPressed(""); RequestFrame(); return;
+                string draggedId = jogDraggingId;
+                float slide = jogSlideProgress;
+                jogHeld = false;
+                jogDraggingId = "";
+                SetPressed("");
+                if (slide >= 0.82f && !String.IsNullOrEmpty(draggedId) && jogCommand != null)
+                {
+                    EngageJogLock(draggedId);
+                }
+                else
+                {
+                    jogSlideProgress = 0f;
+                    StopJog();
+                }
+                RequestFrame();
+                return;
             }
             string id = pressedId; SetPressed("");
             if (id != "")
@@ -330,7 +361,7 @@ namespace StrokeController
         {
             if (e.KeyCode == Keys.Escape)
             {
-                if (confirmationActive && confirmationOverwriteActive) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (confirmationActive && IsModalConfirmation) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 if (popupOpen && popupKind == "calRole") { ClosePopup(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "tableCell") { CancelTableEdit(); Feedback("已取消单元格编辑。", false); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return;
@@ -345,7 +376,7 @@ namespace StrokeController
             }
             if (e.KeyCode == Keys.Enter)
             {
-                if (confirmationActive && confirmationOverwriteActive) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
+                if (confirmationActive && IsModalConfirmation) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
                 if (activeField == "invert") { ToggleInvert(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "tableCell") { CommitCalibrationEdit(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "measurePos" && confirmationActive) { ConfirmCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }

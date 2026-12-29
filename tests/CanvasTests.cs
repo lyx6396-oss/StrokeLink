@@ -362,7 +362,7 @@ internal static class CanvasTests
         {
             ProtocolTests();
             ThemeTests();
-            HostTests();
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT) HostTests();
             LayoutTests();
             InteractionTests();
             FieldTests();
@@ -378,7 +378,8 @@ internal static class CanvasTests
             ParamMatrixAndScaleBleedTests();
             RollbackAndPiecewiseTests();
             MotionLogExportTests();
-        CalibrationRedesignTests();
+            CalibrationRedesignTests();
+            HudAndJogRedesignTests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -1348,20 +1349,25 @@ internal static class CanvasTests
             Render(f);
             RectangleF dock = (RectangleF)Get(f, "statsDockRect");
             RectangleF jl = (RectangleF)Get(f, "jogRetractRect"), jr = (RectangleF)Get(f, "jogExtendRect");
-            Check(Near(dock.X, jl.X) && Near(dock.Right, jr.Right) && Near(dock.Height, 68f) && dock.Bottom < jl.Top,
-                "metric cluster is a single 68px recessed dock whose outer edges align with the 4-column grid");
-            Check(UiFonts.StatValue.Size == 17f && UiFonts.StatValue.Bold && UiFonts.StatValue.FontFamily.Name == "Consolas"
+            Check(Near(dock.X, jl.X) && Near(dock.Right, jr.Right) && Near(dock.Height, 74f) && dock.Bottom < jl.Top,
+                "metric cluster spans 74px height and aligns outer edges with the 4-column grid");
+            Check(UiFonts.HudValue.Size == 18.5f && UiFonts.HudValue.Bold
                 && UiFonts.StatLabel.Size == 9.5f && UiFonts.StatUnit.Size == 9.5f,
-                "stats dock uses 17pt Consolas Bold values, 9.5pt labels and 9.5pt units");
+                "arcade scoreboard HUD uses 18.5pt bold primary numerals and 9.5pt units");
             RectangleF bar = (RectangleF)Get(f, "currentBarRect");
             Color barColor = (Color)Get(f, "currentBarColor");
             float barRatio = (float)Get(f, "currentBarRatio");
             Check(Near(bar.Height, 2f) && Near(barRatio, 238f / 660f, 0.001f) && barColor == CanvasTheme.Dark().Success,
-                "current bar uses 2px track and normal #81C995 color below 75% of limit");
+                "current module keeps classic 2px smooth bar and normal #81C995 color below 75% of limit");
             using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
             {
-                Color dockFill = bmp.GetPixel((int)Math.Round(dock.X + 50f) + 8, (int)Math.Round(dock.Bottom - 3f) + 8);
-                Check(dockFill.R == 0x20 && dockFill.G == 0x21 && dockFill.B == 0x24, "dark recessed stats dock uses #202124 fill (" + dockFill + ")");
+                Color screenPx = bmp.GetPixel((int)Math.Round(dock.X + 50f) + 8, (int)Math.Round(dock.Bottom - 6f) + 8);
+                Check(screenPx.R == 0x16 && screenPx.G == 0x18 && screenPx.B == 0x1C,
+                    "non-current scoreboard screens use pure #16181C fill without bottom bars (" + screenPx + ")");
+                float colW = (dock.Width - 30f) / 4f;
+                Color gapPx = bmp.GetPixel((int)Math.Round(dock.X + colW + 5f) + 8, (int)Math.Round(dock.Y + 37f) + 8);
+                Check(gapPx.R == 0x29 && gapPx.G == 0x2A && gapPx.B == 0x2D,
+                    "4 scoreboard modules are physically separated by #292A2D card panel gap (" + gapPx + ")");
                 int barX = (int)Math.Round(bar.X + 5f) + 8, barY = (int)Math.Round(bar.Y + 0.8f) + 8;
                 bool green = false;
                 for (int dy = -1; dy <= 2 && !green; dy++) for (int dx = -1; dx <= 1 && !green; dx++)
@@ -1369,22 +1375,22 @@ internal static class CanvasTests
                     Color c = bmp.GetPixel(barX + dx, barY + dy);
                     if (Math.Abs(c.G - 0xC9) < 45 && Math.Abs(c.R - 0x81) < 45 && Math.Abs(c.B - 0x95) < 45) green = true;
                 }
-                Check(green, "current bar paints visible green fill at the start of the track");
+                Check(green, "current card 2px progress bar paints visible green fill at the start of the track");
             }
             Feed(f, Frame(2000, 28400, 35000, "MOVE", "OK", "NONE", 500, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Render(f);
             Check((Color)Get(f, "currentBarColor") == CanvasTheme.Dark().Warning && Near((float)Get(f, "currentBarRatio"), 500f / 660f, 0.001f),
-                "current bar switches to amber above 75% of protection limit");
+                "current accent switches to amber above 75% of protection limit");
             Feed(f, Frame(2000, 28400, 35000, "MOVE", "OK", "NONE", 660, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Render(f);
             Check((Color)Get(f, "currentBarColor") == CanvasTheme.Dark().Danger && Near((float)Get(f, "currentBarRatio"), 1f, 0.001f),
-                "current bar turns red at 100% when current reaches the protection limit");
+                "current accent turns red at 100% when current reaches the protection limit");
         }
         using (MainForm f = new MainForm(false, true))
         {
             Render(f);
             Check(!((RectangleF)Get(f, "currentBarRect")).IsEmpty && (Color)Get(f, "currentBarColor") == Color.Transparent && Near((float)Get(f, "currentBarRatio"), 0f),
-                "no-value state leaves the dock bar empty and ready for -- placeholders");
+                "no-value state leaves the 2px current bar track empty and ready for -- placeholders");
         }
 
         using (MainForm f = new MainForm(true, true))
@@ -2116,6 +2122,180 @@ internal static class CanvasTests
         finally
         {
             try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static void HudAndJogRedesignTests()
+    {
+        Section("4-module arcade scoreboard HUD / stealth center-origin slide-to-lock jog / clear-cal modal / red lens & footer");
+
+        // 1) 4-Module Independent Arcade Scoreboard HUD: physical panel gaps, % badge & 2px bar ONLY on Current (card 3)
+        List<string> writes;
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, Frame(2310, 23450, 38000, "MOVE", "OK", "NONE", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                RectangleF dock = (RectangleF)Get(f, "statsDockRect");
+                RectangleF cbar = (RectangleF)Get(f, "currentBarRect");
+                Check(Near(dock.Height, 74f, 0.5f), "HUD statsDockRect height is 74px");
+
+                float gap = 10f;
+                float cardW = (dock.Width - gap * 3f) / 4f;
+                Color darkPanel = CanvasTheme.Dark().Panel;
+                bool allThreeGapsSeparated = true;
+                for (int gIdx = 1; gIdx <= 3; gIdx++)
+                {
+                    int gx = (int)Math.Round(dock.X + gIdx * cardW + (gIdx - 0.5f) * gap) + 8;
+                    int gy = (int)Math.Round(dock.Y + dock.Height * 0.55f) + 8;
+                    if (!CloseColor(bmp.GetPixel(gx, gy), darkPanel, 3)) allThreeGapsSeparated = false;
+                }
+                Check(allThreeGapsSeparated, "all 4 HUD modules are physically separated by 10px panel gaps");
+
+                // Lower recessed OLED screen fill (#16181C) & exclusive 2px current progress bar on card 3
+                int screenSampleX = (int)Math.Round(dock.X + cardW - 14f) + 8;
+                int screenSampleY = (int)Math.Round(dock.Y + 34f) + 8;
+                Check(CloseColor(bmp.GetPixel(screenSampleX, screenSampleY), Color.FromArgb(0x16, 0x18, 0x1C), 3),
+                    "HUD lower readout screen uses recessed #16181C OLED fill");
+                float card3X = dock.X + 3f * (cardW + gap);
+                Check(Near(cbar.Height, 2f, 0.1f) && cbar.X > card3X + 8f && cbar.Right < card3X + cardW - 8f,
+                    "2px rounded load progress bar renders exclusively inside card 3 (Current)");
+
+                // Verify top-cap right-side % badge is absent on cards 0 (目标位置), 1 (距目标), 2 (ADC) and present ONLY on card 3 (电流)
+                bool noPctOnFirstThree = true;
+                int currentPctPixels = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    float cx0 = dock.X + i * (cardW + gap);
+                    int baseCapX = (int)Math.Round(cx0 + cardW * 0.56f) + 8;
+                    int baseCapY = (int)Math.Round(dock.Y + 11f) + 8;
+                    Color capBg = bmp.GetPixel(baseCapX, baseCapY);
+                    int diffPixels = 0;
+                    int rxStart = (int)Math.Round(cx0 + cardW - 36f) + 8;
+                    int rxEnd = (int)Math.Round(cx0 + cardW - 10f) + 8;
+                    int ryStart = (int)Math.Round(dock.Y + 5f) + 8;
+                    int ryEnd = (int)Math.Round(dock.Y + 18f) + 8;
+                    for (int py = ryStart; py <= ryEnd; py++)
+                    {
+                        for (int px = rxStart; px <= rxEnd; px++)
+                        {
+                            if (!CloseColor(bmp.GetPixel(px, py), capBg, 8)) diffPixels++;
+                        }
+                    }
+                    if (i < 3 && diffPixels > 0) noPctOnFirstThree = false;
+                    if (i == 3) currentPctPixels = diffPixels;
+                }
+                Check(noPctOnFirstThree && currentPctPixels >= 16,
+                    "top-cap percentage readout removed from 目标位置/距目标/ADC (0 stray pixels) and kept exclusively on 电流 (" + currentPctPixels + " glyph pixels)");
+            }
+        }
+
+        // 2) Stealth Center-Origin Slide-to-Lock Jog Paddles + Crimson Lock/Unlock Animations + Click & Esc Unlock
+        using (MainForm f = NewConnected(out writes))
+        {
+            Render(f);
+            RectangleF je = (RectangleF)Get(f, "jogExtendRect");
+            RectangleF jr = (RectangleF)Get(f, "jogRetractRect");
+            int jeCx = Px(je, false), jeCy = Px(je, true);
+
+            // a) Deadzone check: <= 10px outward drag keeps rail 100% hidden (jogSlideProgress == 0)
+            writes.Clear();
+            MouseDown(f, jeCx, jeCy);
+            MouseMove(f, jeCx + 8, jeCy);
+            Check((bool)Get(f, "jogHeld") && !(bool)Get(f, "jogLocked") && Near((float)Get(f, "jogSlideProgress"), 0f, 0.001f),
+                "outward drag <= 10px stays inside deadzone with rail 100% hidden");
+            MouseUp(f, jeCx + 8, jeCy);
+            Check(!(bool)Get(f, "jogHeld") && !(bool)Get(f, "jogLocked") && writes.Count == 2 && writes[0] == "JOG EXTEND" && writes[1] == "STOP",
+                "releasing inside deadzone stops jog normally without latching");
+
+            // b) Full outward drag to right edge latches jogLocked = true with Crimson Red styling & "lock" animation
+            writes.Clear();
+            MouseDown(f, jeCx, jeCy);
+            MouseMove(f, jeCx + 120, jeCy);
+            float slideProg = (float)Get(f, "jogSlideProgress");
+            Check(slideProg >= 0.90f, "dragging outward to paddle end reaches slide progress >= 0.90 (" + slideProg.ToString("0.00", CultureInfo.InvariantCulture) + ")");
+            MouseUp(f, jeCx + 120, jeCy);
+            Check((bool)Get(f, "jogLocked") && !(bool)Get(f, "jogHeld") && Str(f, "jogCommand") == "JOG EXTEND"
+                && !writes.Contains("STOP") && Str(f, "jogLockAnimKind") == "lock" && Str(f, "jogLockAnimId") == "jogExtend",
+                "releasing at end engages continuous jog lock without sending STOP and starts lock animation");
+
+            using (Bitmap lockedBmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                Check(HasZone(f, "jogExtendLock"), "locked paddle exposes dedicated thumb lock zone");
+                RectangleF lockThumb = Zone(f, "jogExtendLock");
+                Color tc = lockedBmp.GetPixel(Px(lockThumb, false), Px(lockThumb, true));
+                Check(tc.R >= 160 && tc.R > tc.G + 80 && tc.R > tc.B + 80,
+                    "locked jog thumb renders in Crimson Red rather than blue or amber (" + tc + ")");
+            }
+
+            // c) Clicking locked thumb unlocks, sends STOP, and triggers "unlock" animation
+            writes.Clear();
+            Click(f, "jogExtendLock");
+            Render(f);
+            Check(!(bool)Get(f, "jogLocked") && Get(f, "jogCommand") == null
+                && writes.Count == 1 && writes[0] == "STOP"
+                && Str(f, "jogLockAnimKind") == "unlock" && Str(f, "jogLockAnimId") == "jogExtend",
+                "clicking locked thumb cancels lock, sends STOP, and triggers unlock return animation");
+
+            // d) Retract slide-to-lock + Esc emergency stop unlock
+            int jrCx = Px(jr, false), jrCy = Px(jr, true);
+            writes.Clear();
+            MouseDown(f, jrCx, jrCy);
+            MouseMove(f, jrCx - 120, jrCy);
+            MouseUp(f, jrCx - 120, jrCy);
+            Check((bool)Get(f, "jogLocked") && Str(f, "jogCommand") == "JOG RETRACT",
+                "dragging left on 缩回 paddle engages JOG RETRACT lock");
+            writes.Clear();
+            KeyDown(f, Keys.Escape);
+            Check(!(bool)Get(f, "jogLocked") && Get(f, "jogCommand") == null
+                && writes.Contains("STOP") && Str(f, "jogLockAnimKind") == "unlock" && Str(f, "jogLockAnimId") == "jogRetract",
+                "pressing Esc while jog-locked unlocks paddle, sends STOP, and triggers unlock animation");
+        }
+
+        // 3) Red Translucent Lens on 清空标定 (BtnTone.SoftDanger) & Centered Detailed 清空全部标定点？ Modal
+        using (MainForm f = NewConnected(out writes))
+        {
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                RectangleF clearBtn = Zone(f, "clearCal");
+                // Sample an interior background pixel near left padding (away from centered text)
+                int bx = (int)Math.Round(clearBtn.X + 14f) + 8;
+                int by = (int)Math.Round(clearBtn.Y + clearBtn.Height * 0.5f) + 8;
+                Color lensFill = bmp.GetPixel(bx, by);
+                Check(lensFill.R >= 65 && lensFill.R >= lensFill.G + 25 && lensFill.R >= lensFill.B + 25,
+                    "清空标定 uses red translucent lens fill (BtnTone.SoftDanger: " + lensFill + ")");
+            }
+
+            writes.Clear();
+            Click(f, "clearCal");
+            Render(f);
+            RectangleF modalR = (RectangleF)Get(f, "clearCalModalRect");
+            Check(f.HasConfirmation && f.IsModalConfirmation && f.ConfirmationIsClearModal && f.ConfirmationDanger
+                && HasZone(f, "modalScrim") && HasZone(f, "confirmCancel") && HasZone(f, "confirmOk")
+                && Near(modalR.Width, 446f, 1f) && Near(modalR.Height, 292f, 1f)
+                && Near(modalR.X + modalR.Width / 2f, 560f, 1f),
+                "clicking 清空标定 opens centered 446x292 detailed modal over window scrim");
+
+            KeyDown(f, Keys.Escape);
+            Render(f);
+            Check(!f.HasConfirmation && f.EffectivePointCount == 6 && !f.HasCalibrationChanges,
+                "pressing Esc dismisses clear-calibration modal without altering points");
+
+            Click(f, "clearCal");
+            Render(f);
+            Click(f, "confirmOk");
+            Render(f);
+            Check(!f.HasConfirmation && f.EffectivePointCount == 0 && f.HasCalibrationChanges && writes.Count == 0,
+                "confirming clear-calibration modal soft-deletes all 6 points locally without immediate serial erase");
+        }
+
+        // 4) Symmetric Bottom Footer Status Capsule Text
+        using (MainForm f = new MainForm(false, true))
+        {
+            Update(f);
+            Check(Str(f, "serialSummaryText") == "未连接设备", "disconnected footer capsule displays concise 未连接设备");
+            Call(f, "SetDemo", true);
+            Check(Str(f, "serialSummaryText") == "本地仿真", "demo mode footer capsule displays 本地仿真");
         }
     }
 

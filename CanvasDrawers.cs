@@ -131,7 +131,7 @@ namespace StrokeController
 
         private float AdvanceDrawerTransition()
         {
-            bool inlineConfirmation = confirmationActive && !confirmationOverwriteActive;
+            bool inlineConfirmation = confirmationActive && !IsModalConfirmation;
             if (drawnDrawer != drawerIndex || drawnConfirmation != inlineConfirmation ||
                 (drawerIndex == 1 && drawnGroup != settingsOpenGroup))
             {
@@ -178,7 +178,7 @@ namespace StrokeController
             GraphicsState pageClipState = g.Save();
             rightPageClipRect = RectangleF.Inflate(bodyRect, 10f, 10f);
             g.SetClip(rightPageClipRect, CombineMode.Intersect);
-            if (confirmationActive && !confirmationOverwriteActive) PaintConfirmation(g, bodyRect);
+            if (confirmationActive && !IsModalConfirmation) PaintConfirmation(g, bodyRect);
             else if (drawerIndex == 0) PaintCalibration(g, bodyRect);
             else if (drawerIndex == 1) PaintSettings(g, bodyRect);
             else PaintMonitor(g, bodyRect);
@@ -457,7 +457,7 @@ namespace StrokeController
             float clearW = (W - btnGap) * 0.30f;
             RectangleF clearR = new RectangleF(x, btnY, clearW, 40f);
             RectangleF saveR = new RectangleF(clearR.Right + btnGap, btnY, W - clearW - btnGap, 40f);
-            DrawButton(g, "clearCal", clearR, "清空标定", null, BtnTone.DangerOutline, clearCalEnabled, RequestClearCalibration,
+            DrawButton(g, "clearCal", clearR, "清空标定", null, BtnTone.SoftDanger, clearCalEnabled, RequestClearCalibration,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
             DrawButton(g, "saveCal", saveR, "保存到控制板", null, HasCalibrationChanges ? BtnTone.Primary : BtnTone.Inactive, saveCalEnabled, SaveCalibrationToBoard,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
@@ -940,6 +940,114 @@ namespace StrokeController
             RectangleF cancelR = new RectangleF(confirmR.X - 10f - 84f, btnY, 84f, 36f);
             DrawButton(g, "confirmCancel", cancelR, "取消", null, BtnTone.Neutral, true, CancelCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
             DrawButton(g, "confirmOk", confirmR, "确认覆盖", null, BtnTone.Primary, confirmEnabled, ConfirmCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
+        }
+
+        // 清空标定：居中遮罩双卡对比模态危险确认弹窗，携带详尽的影响范围与恢复机制说明。
+        private void PaintClearCalibrationModal(Graphics g)
+        {
+            float w = winW, h = winH;
+            Color scrim = theme.IsLight ? Color.FromArgb(90, 32, 33, 36) : Color.FromArgb(145, 0, 0, 0);
+            using (Brush sb = new SolidBrush(scrim)) g.FillRectangle(sb, 0f, 0f, w, h);
+            AddRegion("modalScrim", new RectangleF(0f, 0f, w, h), null, null, null, false);
+
+            float modalW = 446f, modalH = 292f;
+            RectangleF card = new RectangleF((w - modalW) / 2f, (h - modalH) / 2f, modalW, modalH);
+            clearCalModalRect = card;
+
+            int shadowMax = theme.IsLight ? 16 : 24;
+            int shadowStep = theme.IsLight ? 3 : 5;
+            for (int i = 1; i <= 4; i++)
+            {
+                float spread = i * 2.2f;
+                int alpha = shadowMax - i * shadowStep;
+                RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
+                Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+            }
+            Color cardBorder = theme.IsLight ? theme.Line : Color.FromArgb(95, 99, 104);
+            Dp.Round(g, card, 18f, theme.Panel, cardBorder, 1f);
+
+            const float pad = 20f;
+            // 第 1 层：红色透镜图标块 + 标题 + 右侧点位数胶囊
+            RectangleF iconBox = new RectangleF(card.X + pad, card.Y + pad, 28f, 28f);
+            Dp.FillRound(g, iconBox, 8f, theme.DangerTint);
+            Dp.Icon(g, "trash", iconBox.X + 5f, iconBox.Y + 5f, 18f, theme.DangerText);
+
+            string pillText = "共 " + confirmationClearPointCount.ToString(CultureInfo.InvariantCulture) + " 个点位";
+            SizeF pillSize = Dp.Measure(g, pillText, UiFonts.SmallBold);
+            float pillW = pillSize.Width + 22f, pillH = 26f;
+            RectangleF pill = new RectangleF(card.Right - pad - pillW, card.Y + pad + 1f, pillW, pillH);
+            Dp.Round(g, pill, pillH / 2f, theme.DangerTint, Color.Transparent, 1f);
+            Dp.Text(g, pillText, UiFonts.SmallBold, theme.DangerText, pill, Dp.CenterMid);
+
+            RectangleF titleRect = new RectangleF(iconBox.Right + 10f, card.Y + pad - 1f, Math.Max(80f, pill.X - iconBox.Right - 16f), 30f);
+            Dp.Text(g, "清空全部标定点？", UiFonts.ModalTitle, theme.Text, titleRect, Dp.LeftMid);
+
+            // 第 2 层：左右双卡对比区（当前有效标定 -> 清空后状态）
+            float compareY = card.Y + 56f, compareH = 78f;
+            float areaX = card.X + pad, areaW = modalW - pad * 2f;
+            float oldW = areaW * 0.44f, midW = areaW * 0.12f, newW = areaW * 0.44f;
+            RectangleF oldCard = new RectangleF(areaX, compareY, oldW, compareH);
+            RectangleF midRect = new RectangleF(oldCard.Right, compareY, midW, compareH);
+            RectangleF newCard = new RectangleF(midRect.Right, compareY, newW, compareH);
+
+            Dp.FillRound(g, oldCard, 12f, theme.IsLight ? Color.FromArgb(0xF1, 0xF3, 0xF4) : Color.FromArgb(0x20, 0x21, 0x24));
+            Dp.Text(g, "当前有效标定", UiFonts.ModalLabel, theme.Muted, new RectangleF(oldCard.X + 12f, oldCard.Y + 4f, oldCard.Width - 24f, 24f), Dp.LeftMid);
+            string oldNumOnly = confirmationClearPointCount.ToString(CultureInfo.InvariantCulture);
+            float baseOldY = oldCard.Y + 47.5f;
+            DrawBaselineText(g, oldNumOnly, UiFonts.ModalOldValue, theme.Muted, oldCard.X + 12f, baseOldY);
+            float oldNumW = Dp.Measure(g, oldNumOnly, UiFonts.ModalOldValue).Width;
+            DrawBaselineText(g, "点", UiFonts.ModalLabel, theme.Muted, oldCard.X + 12f + oldNumW + 4f, baseOldY - 1f);
+            using (Pen strike = new Pen(theme.Muted, 1.1f))
+            {
+                float sw = Math.Min(oldNumW + 18f, oldCard.Width - 24f);
+                float sy = oldCard.Y + 38f;
+                g.DrawLine(strike, oldCard.X + 11f, sy, oldCard.X + 11f + sw, sy);
+            }
+            Dp.Text(g, confirmationClearRangeText, UiFonts.GaugeLabel, theme.Disabled, new RectangleF(oldCard.X + 12f, oldCard.Bottom - 23f, oldCard.Width - 24f, 22f), Dp.LeftMid);
+
+            float acx = midRect.X + midRect.Width / 2f, acy = compareY + 40f;
+            using (Pen arrow = new Pen(theme.Muted, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawLine(arrow, acx - 8.5f, acy, acx + 8.5f, acy);
+                g.DrawLines(arrow, new PointF[]
+                {
+                    new PointF(acx + 4f, acy - 4.6f),
+                    new PointF(acx + 8.5f, acy),
+                    new PointF(acx + 4f, acy + 4.6f)
+                });
+            }
+
+            Dp.Round(g, newCard, 12f, theme.DangerTint, CanvasTheme.Alpha(theme.Danger, 0.72f), 1f);
+            Dp.Text(g, "清空后草稿", UiFonts.ModalLabel, theme.DangerText, new RectangleF(newCard.X + 12f, newCard.Y + 4f, newCard.Width * 0.56f, 24f), Dp.LeftMid);
+            Dp.Text(g, "待保存", UiFonts.SmallBold, theme.DangerText, new RectangleF(newCard.X + newCard.Width * 0.52f, newCard.Y + 4f, newCard.Width * 0.48f - 12f, 24f), Dp.RightMid);
+            float baseNewY = newCard.Y + 48f;
+            DrawBaselineText(g, "0", UiFonts.ModalNewValue, theme.DangerText, newCard.X + 12f, baseNewY);
+            float zeroW = Dp.Measure(g, "0", UiFonts.ModalNewValue).Width;
+            DrawBaselineText(g, "点", UiFonts.ModalLabel, theme.DangerText, newCard.X + 12f + zeroW + 5f, baseNewY - 1f);
+            Dp.Text(g, "需重新标定首尾端", UiFonts.Small, CanvasTheme.Alpha(theme.DangerText, 0.88f), new RectangleF(newCard.X + 12f, newCard.Bottom - 23f, newCard.Width - 24f, 22f), Dp.LeftMid);
+
+            // 第 3 层：详尽操作影响与恢复说明块（重要危险弹窗专属完整提示）
+            RectangleF detailBox = new RectangleF(areaX, compareY + compareH + 10f, areaW, 76f);
+            Color detailFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x22, 0x24, 0x28);
+            Dp.Round(g, detailBox, 10f, detailFill, CanvasTheme.Alpha(theme.Line, 0.85f), 1f);
+            string[] lines =
+            {
+                "• 确认后仅在本地将全部标定点标记为“待删除”，不会立即擦写控制板。",
+                "• 未点击“保存到控制板”前，可随时点击任意行右侧撤回图标无损恢复。",
+                "• 写入控制板 Flash 后原标定将永久清除，闭环目标定位需重采端点后启用。"
+            };
+            for (int i = 0; i < lines.Length; i++)
+            {
+                Dp.Text(g, lines[i], UiFonts.Small, theme.Muted,
+                    new RectangleF(detailBox.X + 10f, detailBox.Y + 5f + i * 22f, detailBox.Width - 20f, 22f), Dp.LeftMid);
+            }
+
+            // 第 4 层：底部右对齐胶囊按钮
+            float btnY = card.Bottom - pad - 36f;
+            RectangleF confirmR = new RectangleF(card.Right - pad - 108f, btnY, 108f, 36f);
+            RectangleF cancelR = new RectangleF(confirmR.X - 10f - 84f, btnY, 84f, 36f);
+            DrawButton(g, "confirmCancel", cancelR, "取消", null, BtnTone.Neutral, true, CancelCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
+            DrawButton(g, "confirmOk", confirmR, "确认清空", null, BtnTone.Danger, confirmEnabled, ConfirmCurrentDialog, 999f, UiFonts.ModalButton, false, null, false, null, theme.Panel);
         }
     }
 }

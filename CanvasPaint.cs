@@ -89,6 +89,7 @@ namespace StrokeController
             PaintFooter(g);
             PaintToast(g);
             if (confirmationActive && confirmationOverwriteActive) PaintOverwriteModal(g);
+            else if (confirmationActive && confirmationClearModalActive) PaintClearCalibrationModal(g);
         }
 
         private void DrawCard(Graphics g, RectangleF r, float radius)
@@ -110,6 +111,11 @@ namespace StrokeController
                     fill = theme.IsLight ? Color.FromArgb(0xE8, 0xF0, 0xFE) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.16f);
                     ink = theme.IsLight ? Color.FromArgb(0x1A, 0x73, 0xE8) : theme.Primary;
                     line = Color.Transparent; break;
+                case BtnTone.SoftDanger:
+                    // 与顶栏“设备标定”蓝色透镜同级质感的红色半透明透镜态（无生硬单线红框）：
+                    fill = theme.IsLight ? Color.FromArgb(0xFC, 0xE8, 0xE6) : CanvasTheme.Blend(theme.Panel, theme.Danger, 0.22f);
+                    ink = theme.DangerText;
+                    line = CanvasTheme.Alpha(theme.DangerText, theme.IsLight ? 0.14f : 0.16f); break;
                 case BtnTone.Danger: fill = theme.Danger; ink = Color.White; line = Color.Transparent; break;
                 case BtnTone.Stop: fill = theme.Danger; ink = Color.White; line = Color.Transparent; break;
                 case BtnTone.WindowClose: fill = Color.Transparent; ink = theme.Muted; line = Color.Transparent; break;
@@ -209,6 +215,7 @@ namespace StrokeController
             {
                 if (tone == BtnTone.Primary) hoverFill = theme.PrimaryHover;
                 else if (tone == BtnTone.SoftPrimary) hoverFill = theme.IsLight ? Color.FromArgb(0xD2, 0xE3, 0xFC) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.24f);
+                else if (tone == BtnTone.SoftDanger) { hoverFill = theme.IsLight ? Color.FromArgb(0xFA, 0xD2, 0xCF) : CanvasTheme.Blend(theme.Panel, theme.Danger, 0.34f); hoverLine = CanvasTheme.Alpha(theme.DangerText, 0.32f); }
                 else if (tone == BtnTone.Danger || tone == BtnTone.Stop) hoverFill = theme.DangerHover;
                 else if (tone == BtnTone.WindowClose) { hoverFill = theme.Danger; hoverInk = Color.White; }
                 else if (tone == BtnTone.PrimaryOutline) { hoverFill = theme.AccentSoft; }
@@ -407,7 +414,7 @@ namespace StrokeController
             // 纵向弹性排版：收紧上方“实时行程 → 主数字/波形 → 四格读数舱”的间距，
             // 把行程进度轨道锚定在左卡片高度约 49% 的黄金腰线位置，作为监测区与运动控制区的视觉分界；
             // 剩余呼吸留白分配给进度条与运动控制之间以及底部内边距。
-            float posH = 78f, statsH = 68f, progressH = 64f;
+            float posH = 78f, statsH = 74f, progressH = 64f;
             float gap5 = 8f, gap6 = 10f, gap7 = 10f;
             float gaugeTrackInBlock = 18f + Math.Min(26f, Math.Max(14f, (progressH - 18f) * 0.38f));
             float desiredTrackY = card.Y + card.Height * 0.49f;
@@ -440,10 +447,20 @@ namespace StrokeController
             RectangleF jogL = GridCell(inner, gap, rowY, 48f, 0, 2);
             RectangleF jogR = GridCell(inner, gap, rowY, 48f, 2, 2);
             jogRetractRect = jogL; jogExtendRect = jogR;
-            DrawButton(g, "jogRetract", jogL, "缩回", "left", BtnTone.Neutral, jogRetractEnabled, null, 14f, UiFonts.Strong, false,
-                delegate { jogHeld = true; BeginJog("JOG RETRACT"); }, false, null, theme.Panel, true);
-            DrawButton(g, "jogExtend", jogR, "伸出", "right", BtnTone.Neutral, jogExtendEnabled, null, 14f, UiFonts.Strong, false,
-                delegate { jogHeld = true; BeginJog("JOG EXTEND"); }, false, null, theme.Panel, true);
+            PaintJogPaddle(g, "jogRetract", jogL, false, jogRetractEnabled,
+                delegate
+                {
+                    if (jogLocked) { UnlockJog(); return; }
+                    jogHeld = true; jogDraggingId = "jogRetract"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
+                    BeginJog("JOG RETRACT");
+                });
+            PaintJogPaddle(g, "jogExtend", jogR, true, jogExtendEnabled,
+                delegate
+                {
+                    if (jogLocked) { UnlockJog(); return; }
+                    jogHeld = true; jogDraggingId = "jogExtend"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
+                    BeginJog("JOG EXTEND");
+                });
             rowY += 48f + gap6;
 
             targetFieldRect = GridCell(inner, gap, rowY, 48f, 0, 2);
@@ -453,7 +470,7 @@ namespace StrokeController
             rowY += 48f + gap7;
 
             RectangleF presetLabel = GridCell(inner, gap, rowY, 28f, 0, 1);
-            Dp.Text(g, "快捷点位", UiFonts.Small, theme.Muted, presetLabel, Dp.LeftMidEllipsis);
+            Dp.Text(g, "快捷点位", UiFonts.Strong, theme.Text, presetLabel, Dp.LeftMid);
             string[] presetNames = { "起点", "中点", "终点" };
             for (int i = 0; i < 3; i++)
             {
@@ -499,71 +516,324 @@ namespace StrokeController
             if (clickable && alpha >= 0.999f) AddRegion("clearFault", r, ClearFaultNow, null, null, false);
         }
 
+        // ---------------- 4-Module Independent Arcade Scoreboard HUD (四模块独立电玩像素计分屏仪表盘) ----------------
+        private static void GetMicroGlyph3x5(char c, out int cols, out byte[] rows)
+        {
+            switch (c)
+            {
+                case '0': cols = 3; rows = new byte[] { 0x7, 0x5, 0x5, 0x5, 0x7 }; return;
+                case '1': cols = 3; rows = new byte[] { 0x2, 0x6, 0x2, 0x2, 0x7 }; return;
+                case '2': cols = 3; rows = new byte[] { 0x7, 0x1, 0x7, 0x4, 0x7 }; return;
+                case '3': cols = 3; rows = new byte[] { 0x7, 0x1, 0x7, 0x1, 0x7 }; return;
+                case '4': cols = 3; rows = new byte[] { 0x5, 0x5, 0x7, 0x1, 0x1 }; return;
+                case '5': cols = 3; rows = new byte[] { 0x7, 0x4, 0x7, 0x1, 0x7 }; return;
+                case '6': cols = 3; rows = new byte[] { 0x7, 0x4, 0x7, 0x5, 0x7 }; return;
+                case '7': cols = 3; rows = new byte[] { 0x7, 0x1, 0x2, 0x2, 0x2 }; return;
+                case '8': cols = 3; rows = new byte[] { 0x7, 0x5, 0x7, 0x5, 0x7 }; return;
+                case '9': cols = 3; rows = new byte[] { 0x7, 0x5, 0x7, 0x1, 0x7 }; return;
+                case '%': cols = 5; rows = new byte[] { 0x19, 0x1A, 0x04, 0x0B, 0x13 }; return;
+                default:  cols = 3; rows = new byte[] { 0x0, 0x0, 0x7, 0x0, 0x0 }; return;
+            }
+        }
+
+        private static int MeasureMicroPixelText(string text, int px)
+        {
+            if (String.IsNullOrEmpty(text)) return 0;
+            int totalCols = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                int cols; byte[] rows;
+                GetMicroGlyph3x5(text[i], out cols, out rows);
+                totalCols += cols + (i < text.Length - 1 ? 1 : 0);
+            }
+            return totalCols * px;
+        }
+
+        private static void DrawMicroPixelText(Graphics g, string text, RectangleF box, int px, Color color)
+        {
+            if (String.IsNullOrEmpty(text)) return;
+            int w = MeasureMicroPixelText(text, px);
+            int h = 5 * px;
+            int startX = (int)Math.Round(box.X + (box.Width - w) / 2f);
+            int startY = (int)Math.Round(box.Y + (box.Height - h) / 2f);
+            GraphicsState st = g.Save();
+            g.SmoothingMode = SmoothingMode.None;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (Brush b = new SolidBrush(color))
+            {
+                int cx = startX;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    int cols; byte[] rows;
+                    GetMicroGlyph3x5(text[i], out cols, out rows);
+                    for (int r = 0; r < 5; r++)
+                    {
+                        byte bits = rows[r];
+                        for (int c = 0; c < cols; c++)
+                        {
+                            if (((bits >> (cols - 1 - c)) & 1) != 0)
+                                g.FillRectangle(b, cx + c * px, startY + r * px, px, px);
+                        }
+                    }
+                    cx += (cols + 1) * px;
+                }
+            }
+            g.Restore(st);
+        }
+
+        // Draws an authentic 2-step pixel-chamfered cartridge box (zero smooth GDI+ curves — crisp integer pixel steps)
+        private static void DrawPixelSteppedBox(Graphics g, RectangleF rect, int step, Color fill, Color border, Color? topBevel, Color? shoulderAccent)
+        {
+            int x = (int)Math.Round(rect.X), y = (int)Math.Round(rect.Y);
+            int w = Math.Max(16, (int)Math.Round(rect.Width)), h = Math.Max(12, (int)Math.Round(rect.Height));
+            int s = Math.Max(1, step);
+            int c2 = s * 2;
+
+            GraphicsState st = g.Save();
+            g.SmoothingMode = SmoothingMode.None;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+
+            using (Brush fb = new SolidBrush(fill))
+            {
+                g.FillRectangle(fb, x + c2, y, w - c2 * 2, h);
+                g.FillRectangle(fb, x + s, y + s, w - s * 2, h - s * 2);
+                g.FillRectangle(fb, x, y + c2, w, h - c2 * 2);
+            }
+
+            if (topBevel.HasValue && topBevel.Value.A > 0)
+            {
+                using (Brush tb = new SolidBrush(topBevel.Value))
+                    g.FillRectangle(tb, x + c2, y + 1, w - c2 * 2, 1);
+            }
+
+            if (border.A > 0)
+            {
+                using (Brush bb = new SolidBrush(border))
+                {
+                    g.FillRectangle(bb, x + c2, y, w - c2 * 2, 1);
+                    g.FillRectangle(bb, x + c2, y + h - 1, w - c2 * 2, 1);
+                    g.FillRectangle(bb, x, y + c2, 1, h - c2 * 2);
+                    g.FillRectangle(bb, x + w - 1, y + c2, 1, h - c2 * 2);
+
+                    g.FillRectangle(bb, x + s, y + s, s, 1);
+                    g.FillRectangle(bb, x + s, y + s, 1, s);
+
+                    g.FillRectangle(bb, x + w - c2, y + s, s, 1);
+                    g.FillRectangle(bb, x + w - s - 1, y + s, 1, s);
+
+                    g.FillRectangle(bb, x + s, y + h - s - 1, s, 1);
+                    g.FillRectangle(bb, x + s, y + h - c2, 1, s);
+
+                    g.FillRectangle(bb, x + w - c2, y + h - s - 1, s, 1);
+                    g.FillRectangle(bb, x + w - s - 1, y + h - c2, 1, s);
+                }
+            }
+
+            if (shoulderAccent.HasValue && shoulderAccent.Value.A > 0)
+            {
+                using (Brush ab = new SolidBrush(shoulderAccent.Value))
+                using (Brush pb = new SolidBrush(CanvasTheme.Alpha(shoulderAccent.Value, 0.55f)))
+                {
+                    g.FillRectangle(ab, x + c2 + 4, y, 26, 2);
+                    g.FillRectangle(pb, x + c2 + 33, y, 3, 2);
+                    g.FillRectangle(pb, x + c2 + 38, y, 3, 2);
+                }
+            }
+
+            g.Restore(st);
+        }
+
+        private static void DrawPixelTopCap(Graphics g, RectangleF card, float capH, int step, Color capFill, Color dividerColor)
+        {
+            int x = (int)Math.Round(card.X), y = (int)Math.Round(card.Y);
+            int w = Math.Max(16, (int)Math.Round(card.Width));
+            int h = Math.Max(8, (int)Math.Round(capH));
+            int s = Math.Max(1, step), c2 = s * 2;
+            GraphicsState st = g.Save();
+            g.SmoothingMode = SmoothingMode.None;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            using (Brush fb = new SolidBrush(capFill))
+            {
+                g.FillRectangle(fb, x + c2, y + 1, w - c2 * 2, s);
+                g.FillRectangle(fb, x + s, y + s, w - s * 2, s);
+                g.FillRectangle(fb, x + 1, y + c2, w - 2, Math.Max(1, h - c2));
+            }
+            if (dividerColor.A > 0)
+            {
+                using (Brush db = new SolidBrush(dividerColor))
+                    g.FillRectangle(db, x + 1, y + h, w - 2, 1);
+            }
+            g.Restore(st);
+        }
+
+        private void GetChannelHudState(int idx, out string title, out Color accent, out string badgePct,
+            out string valText, out string unitText, out bool hasVal, out float normRatio, out bool isLockedTol, out bool isOver)
+        {
+            bool hasDev = Fresh && device != null;
+            int raw = hasDev ? device.Raw : -1;
+            int current = device != null ? device.Current : -1;
+            int limit = device != null ? device.Limit : 0;
+            bool hasErr = hasDev && device.PositionValid && device.Target >= 0;
+            int errUm = hasErr ? (device.Target - device.Position) : 0;
+            isLockedTol = hasErr && Math.Abs(errUm) <= Math.Max(1, device.Tolerance);
+            isOver = false;
+            normRatio = 0f;
+            badgePct = "";
+
+            if (idx == 0)
+            {
+                title = "目标位置";
+                accent = theme.Primary;
+                ParseStatValue(targetStatText, out valText, out unitText, out hasVal);
+                if (gaugeHasSpan && gaugeTarget >= 0m && gaugeSpan > 0m)
+                    normRatio = Math.Max(0f, Math.Min(1f, (float)(gaugeTarget / gaugeSpan)));
+            }
+            else if (idx == 1)
+            {
+                title = "距目标";
+                ParseStatValue(errorStatText, out valText, out unitText, out hasVal);
+                if (hasErr)
+                {
+                    if (isLockedTol)
+                    {
+                        accent = theme.Success;
+                    }
+                    else
+                    {
+                        accent = (device.State == "SETTLE")
+                            ? theme.Warning
+                            : (theme.IsLight ? Color.FromArgb(0x3B, 0x5B, 0xDB) : Color.FromArgb(0x9A, 0xA8, 0xFF));
+                    }
+                }
+                else
+                {
+                    accent = theme.IsLight ? Color.FromArgb(0x3B, 0x5B, 0xDB) : Color.FromArgb(0x9A, 0xA8, 0xFF);
+                }
+            }
+            else if (idx == 2)
+            {
+                title = "ADC";
+                accent = theme.IsLight ? Color.FromArgb(0x00, 0x7B, 0x83) : Color.FromArgb(0x78, 0xD9, 0xEC);
+                ParseStatValue(rawStatText, out valText, out unitText, out hasVal);
+                if (raw >= 0 && raw <= 4095)
+                    normRatio = raw / 4095f;
+            }
+            else
+            {
+                title = "电流";
+                ParseStatValue(currentStatText, out valText, out unitText, out hasVal);
+                if (current >= 0 && limit > 0)
+                {
+                    normRatio = Math.Max(0f, Math.Min(1f, (float)current / limit));
+                    isOver = current >= limit || (device != null && device.Fault == "OVERCURRENT");
+                    accent = isOver ? theme.Danger : normRatio > 0.75f ? theme.Warning : theme.Success;
+                    badgePct = Math.Min(999, (int)Math.Round((float)current / limit * 100f)).ToString(CultureInfo.InvariantCulture) + "%";
+                }
+                else
+                {
+                    accent = theme.Success;
+                }
+            }
+        }
+
+        // 1x4 Independent Arcade Scoreboard Split-Screen Modules (无前置图标纯文字顶帽 + 大字数显屏 + 电流专属微像素负载百分比与 2px 进度条)
         private void PaintStatsDock(Graphics g, RectangleF dock)
         {
             statsDockRect = dock;
             currentBarRect = RectangleF.Empty;
             currentBarColor = Color.Transparent;
             currentBarRatio = 0f;
-            Color dockFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x20, 0x21, 0x24);
-            Color dockBorder = theme.IsLight ? Color.FromArgb(0xDA, 0xDC, 0xE0) : Color.FromArgb(0x3C, 0x40, 0x43);
-            Dp.Round(g, dock, 16f, dockFill, dockBorder, 1f);
-            float cellW = dock.Width / 4f;
-            Color divider = CanvasTheme.Alpha(dockBorder, 0.9f);
-            float divTop = dock.Y + dock.Height * 0.22f, divBottom = dock.Y + dock.Height * 0.78f;
-            for (int i = 1; i < 4; i++)
-                Dp.Line(g, divider, dock.X + cellW * i, divTop, dock.X + cellW * i, divBottom, 1f);
 
-            string[] titles = { "目标位置", "距目标", "ADC", "电流" };
-            string[] values = { targetStatText, errorStatText, rawStatText, currentStatText };
-            Color[] dots =
-            {
-                Color.FromArgb(0x8A, 0xB4, 0xF8),
-                Color.FromArgb(0x8A, 0xB4, 0xF8),
-                theme.IsLight ? Color.FromArgb(0x9A, 0xA0, 0xA6) : Color.FromArgb(0xBD, 0xC1, 0xC6),
-                theme.IsLight ? Color.FromArgb(0x13, 0x73, 0x33) : Color.FromArgb(0x81, 0xC9, 0x95)
-            };
+            const float gap = 10f;
+            const float capH = 23f;
+            Color screenFill = theme.IsLight ? Color.FromArgb(0xFA, 0xFB, 0xFE) : Color.FromArgb(0x16, 0x18, 0x1C);
+            Color frameBorder = theme.IsLight ? Color.FromArgb(0xC9, 0xD2, 0xDF) : Color.FromArgb(0x3D, 0x42, 0x4B);
+
             for (int i = 0; i < 4; i++)
             {
-                RectangleF cell = new RectangleF(dock.X + cellW * i, dock.Y, cellW, dock.Height);
-                float padX = 12f, labelY = cell.Y + 8f, labelH = 17f, dotSize = 4f;
-                using (Brush dotBrush = new SolidBrush(dots[i])) g.FillEllipse(dotBrush, cell.X + padX, labelY + (labelH - dotSize) / 2f, dotSize, dotSize);
-                Dp.Text(g, titles[i], UiFonts.StatLabel, theme.Muted, new RectangleF(cell.X + padX + dotSize + 6f, labelY, Math.Max(10f, cell.Width - padX * 2f - dotSize - 6f), labelH), Dp.LeftMidEllipsis);
+                RectangleF card = GridCell(dock, gap, dock.Y, dock.Height, i, 1);
+                string title, badgePct, valText, unitText;
+                Color accent; bool hasVal, isLockedTol, isOver;
+                float normRatio;
+                GetChannelHudState(i, out title, out accent, out badgePct, out valText, out unitText, out hasVal,
+                    out normRatio, out isLockedTol, out isOver);
 
-                string valueText, unitText; bool hasValue;
-                ParseStatValue(values[i], out valueText, out unitText, out hasValue);
-                float baselineY = cell.Y + 49f;
-                if (!hasValue)
+                // 1) Recessed OLED/LCD Screen Base + Tinted Pixel Marquee Cap + Crisp 2-Step Pixel Outer Frame
+                DrawPixelSteppedBox(g, card, 2, screenFill, Color.Transparent, null, null);
+                Color capBase = theme.IsLight ? Color.FromArgb(0xEC, 0xF0, 0xF7) : Color.FromArgb(0x24, 0x27, 0x2E);
+                Color capFill = CanvasTheme.Blend(capBase, accent, theme.IsLight ? 0.14f : 0.18f);
+                Color capRule = CanvasTheme.Alpha(accent, theme.IsLight ? 0.25f : 0.30f);
+                DrawPixelTopCap(g, card, capH, 2, capFill, capRule);
+                DrawPixelSteppedBox(g, card, 2, Color.Transparent, frameBorder, null, null);
+
+                // 2) Clean Icon-Free Marquee Cap Header: Title flush on left; 3x5 Micro-Pixel % ONLY on Current card
+                float padX = 11f;
+                float rightReserve = badgePct.Length > 0 ? 34f : 0f;
+                Dp.Text(g, title, UiFonts.SmallBold, theme.IsLight ? theme.Text : Color.FromArgb(0xDC, 0xE0, 0xE6),
+                    new RectangleF(card.X + padX, card.Y, card.Width - padX * 2f - rightReserve, capH), Dp.LeftMid);
+
+                if (badgePct.Length > 0)
                 {
-                    DrawBaselineText(g, "--", UiFonts.StatValue, theme.Disabled, cell.X + padX, baselineY);
+                    int mpw = MeasureMicroPixelText(badgePct, 2);
+                    RectangleF mpBox = new RectangleF(card.Right - padX - mpw - 1f, card.Y + 4f, mpw + 2f, 15f);
+                    DrawMicroPixelText(g, badgePct, mpBox, 2, accent);
+                }
+
+                // 3) Lower Recessed Screen: Enlarged 18.5pt Solid Readout on a Unified Baseline across all 4 cards
+                float screenTop = card.Y + capH + 1f;
+                float screenH = card.Bottom - screenTop;
+                float screenMidY = screenTop + screenH * 0.5f - 1.2f;
+
+                if (!hasVal)
+                {
+                    float emPx = UiFonts.HudValue.SizeInPoints * g.DpiY / 72f;
+                    DrawBaselineText(g, "--", UiFonts.HudValue, theme.Disabled, card.X + padX, screenMidY + emPx * 0.34f);
                 }
                 else
                 {
-                    DrawBaselineText(g, valueText, UiFonts.StatValue, theme.Text, cell.X + padX, baselineY);
-                    if (unitText.Length > 0)
+                    Font vFont = UiFonts.HudValue; // 18.5pt Consolas Bold
+                    float maxTextW = card.Width - padX * 2f + 2f;
+                    float uw = unitText.Length > 0 ? (Dp.Measure(g, unitText, UiFonts.StatUnit).Width + 3.5f) : 0f;
+                    float vw = Dp.Measure(g, valText, vFont).Width;
+                    if (vw + uw > maxTextW)
                     {
-                        float valueW = Dp.Measure(g, valueText, UiFonts.StatValue).Width;
-                        DrawBaselineText(g, unitText, UiFonts.StatUnit, theme.Muted, cell.X + padX + valueW + 4f, baselineY);
+                        vFont = UiFonts.StatValue;
+                        vw = Dp.Measure(g, valText, vFont).Width;
                     }
+                    if (vw + uw > maxTextW)
+                    {
+                        vFont = UiFonts.ParamValue;
+                        vw = Dp.Measure(g, valText, vFont).Width;
+                    }
+                    float emPx = vFont.SizeInPoints * g.DpiY / 72f;
+                    float numBaseY = screenMidY + emPx * 0.34f;
+                    Color vCol = (i == 1 && isLockedTol) ? theme.Success : (i == 3 && isOver) ? theme.DangerText : theme.Text;
+                    DrawBaselineText(g, valText, vFont, vCol, card.X + padX, numBaseY);
+                    if (unitText.Length > 0)
+                        DrawBaselineText(g, unitText, UiFonts.StatUnit, theme.Muted, card.X + padX + vw + 3.5f, numBaseY);
                 }
 
+                // 4) Classic 2px Smooth Rounded Progress Bar ONLY on Current Card (i == 3)
                 if (i == 3)
                 {
-                    float barX = cell.X + padX, barW = Math.Max(0f, cell.Width - padX * 2f), barH = 2f, barY = dock.Bottom - 8f;
+                    float barX = card.X + padX;
+                    float barW = Math.Max(8f, card.Width - padX * 2f);
+                    float barH = 2f;
+                    float barY = card.Bottom - 8.5f;
                     RectangleF track = new RectangleF(barX, barY, barW, barH);
                     currentBarRect = track;
-                    Dp.FillRound(g, track, 1f, CanvasTheme.Alpha(dockBorder, 0.75f));
-                    int current = device != null ? device.Current : -1;
-                    int limit = device != null ? device.Limit : 0;
-                    if (current >= 0 && limit > 0)
+
+                    Color trackCol = theme.IsLight ? Color.FromArgb(0xDC, 0xE2, 0xEC) : Color.FromArgb(0x2F, 0x33, 0x3B);
+                    Dp.FillRound(g, track, 1f, trackCol);
+
+                    if (device != null && device.Current >= 0 && device.Limit > 0)
                     {
-                        float ratio = Math.Max(0f, Math.Min(1f, (float)current / limit));
-                        bool over = (limit > 0 && current >= limit) || (device != null && device.Fault == "OVERCURRENT");
-                        Color barColor = over ? theme.Danger : ratio > 0.75f ? theme.Warning : theme.Success;
-                        currentBarRatio = ratio;
-                        currentBarColor = barColor;
-                        if (ratio > 0f)
-                            Dp.FillRound(g, new RectangleF(barX, barY, Math.Max(barH, barW * ratio), barH), 1f, barColor);
+                        currentBarRatio = normRatio;
+                        currentBarColor = accent;
+                        if (normRatio > 0f)
+                        {
+                            Dp.FillRound(g, new RectangleF(barX, barY, Math.Max(barH, barW * normRatio), barH), 1f, accent);
+                        }
                     }
                 }
             }
@@ -688,37 +958,561 @@ namespace StrokeController
             }
         }
 
+        private static float EaseOutCubic(float t)
+        {
+            t = Math.Max(0f, Math.Min(1f, t));
+            float inv = 1f - t;
+            return 1f - inv * inv * inv;
+        }
+        private static float EaseOutBack(float t)
+        {
+            t = Math.Max(0f, Math.Min(1f, t));
+            const float c1 = 1.70158f;
+            const float c3 = c1 + 1f;
+            float tm1 = t - 1f;
+            return 1f + c3 * tm1 * tm1 * tm1 + c1 * tm1 * tm1;
+        }
+        private static float SmoothRange(float edge0, float edge1, float x)
+        {
+            float t = Math.Max(0f, Math.Min(1f, (x - edge0) / Math.Max(0.0001f, edge1 - edge0)));
+            return t * t * (3f - 2f * t);
+        }
+        private static void DrawMorphPadlock(Graphics g, Color color, float cx, float cy, float size, float openProgress, float strokeWidth)
+        {
+            if (color.A <= 2) return;
+            openProgress = Math.Max(0f, Math.Min(1f, openProgress));
+            float u = size / 20f;
+            RectangleF body = new RectangleF(cx - 5.6f * u, cy - 0.6f * u, 11.2f * u, 8.6f * u);
+            Dp.Round(g, body, 2.4f * u, CanvasTheme.Alpha(color, 0.18f), color, strokeWidth);
+            using (Brush keyhole = new SolidBrush(color))
+                g.FillEllipse(keyhole, cx - 1.15f * u, cy + 2.4f * u, 2.3f * u, 2.3f * u);
+
+            float liftY = -2.8f * u * openProgress;
+            float tiltDeg = -28f * openProgress;
+            float hingeX = cx + 3.4f * u;
+            float hingeY = body.Y;
+            GraphicsState st = g.Save();
+            g.TranslateTransform(hingeX, hingeY + liftY);
+            g.RotateTransform(tiltDeg);
+            g.TranslateTransform(-hingeX, -(hingeY + liftY));
+            using (Pen sp = new Pen(color, strokeWidth) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                float shW = 6.8f * u;
+                float shLeft = cx - shW / 2f;
+                float shTop = body.Y - 6.6f * u + liftY;
+                g.DrawArc(sp, shLeft, shTop, shW, shW, 180f, 180f);
+                float leftBottom = (body.Y + liftY) - (1.8f * u * openProgress);
+                g.DrawLine(sp, shLeft, shTop + shW / 2f, shLeft, leftBottom);
+                g.DrawLine(sp, shLeft + shW, shTop + shW / 2f, shLeft + shW, body.Y - 0.2f * u);
+            }
+            g.Restore(st);
+        }
+
+        // Crisp geometric vector morph: triple chevron <<< / >>> converges & rotates upright into the padlock shackle ∩,
+        // while the lock body rises underneath and the shackle snaps shut at 100% (zero muddy ghost overlap!).
+        private static void DrawThumbMorphIcon(Graphics g, Color baseColor, float cx, float cy, bool isExtend, float morph, float shackleOpen, float pulseShift)
+        {
+            morph = Math.Max(0f, Math.Min(1f, morph));
+            float dirSign = isExtend ? 1f : -1f;
+
+            // Stage 1 (0.00 -> 0.46): outer 2 chevrons converge into the lead chevron & rotate upward toward -90/+90 deg arch
+            float chevPhase = 1f - SmoothRange(0.32f, 0.54f, morph);
+            if (chevPhase > 0.01f)
+            {
+                float compress = SmoothRange(0.02f, 0.42f, morph);
+                float rotDeg = (isExtend ? -90f : 90f) * SmoothRange(0.08f, 0.48f, morph);
+                float liftToShackle = -2.4f * SmoothRange(0.12f, 0.48f, morph);
+                float spread = 4.6f * (1f - compress);
+                float h = 4.3f * (1f - 0.16f * compress);
+                float d = 3.5f * dirSign;
+                float ox = cx + dirSign * pulseShift * (1f - compress);
+
+                GraphicsState cst = g.Save();
+                g.TranslateTransform(ox, cy + liftToShackle);
+                g.RotateTransform(rotDeg);
+                float[] offsets = { -spread, 0f, spread };
+                float[] baseAlphas = { 0.46f, 0.74f, 1.0f };
+                for (int i = 0; i < 3; i++)
+                {
+                    // Outer chevrons fade cleanly as they merge into the center arch
+                    float sideFade = (i == 2) ? 1f : (1f - compress * 0.85f);
+                    Color cc = CanvasTheme.Alpha(baseColor, (baseColor.A / 255f) * baseAlphas[i] * sideFade * chevPhase);
+                    if (cc.A <= 2) continue;
+                    using (Pen cp = new Pen(cc, 1.75f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        float x0 = offsets[i] * dirSign;
+                        g.DrawLines(cp, new PointF[]
+                        {
+                            new PointF(x0 - d * 0.75f, -h),
+                            new PointF(x0 + d * 0.45f, 0f),
+                            new PointF(x0 - d * 0.75f, h)
+                        });
+                    }
+                }
+                g.Restore(cst);
+            }
+
+            // Stage 2 (0.34 -> 1.00): rounded padlock takes over seamlessly with open shackle closing smoothly into lock body
+            float lockPhase = SmoothRange(0.34f, 0.56f, morph);
+            if (lockPhase > 0.01f)
+            {
+                float lockScale = 0.84f + 0.16f * SmoothRange(0.34f, 0.82f, morph);
+                Color lc = CanvasTheme.Alpha(baseColor, (baseColor.A / 255f) * lockPhase);
+                DrawMorphPadlock(g, lc, cx, cy + 0.8f, 16.0f * lockScale, shackleOpen, 1.7f);
+            }
+        }
+
+        private void PaintJogPaddle(Graphics g, string id, RectangleF r, bool isExtend, bool enabled, Action onDown)
+        {
+            string myCmd = isExtend ? "JOG EXTEND" : "JOG RETRACT";
+            bool isDrivingThis = device != null && (isExtend ? device.State == "JOG_EXT" : device.State == "JOG_RET");
+            bool isLockedThis = jogLocked && jogCommand == myCmd && Connected;
+            bool isHeldThis = jogHeld && jogCommand == myCmd && !jogLocked;
+            bool activeDrive = (isDrivingThis || isHeldThis || isLockedThis) && Connected;
+
+            float lockAnimT = JogLockAnimProgress(id, "lock", 340);
+            float unlockAnimT = JogLockAnimProgress(id, "unlock", 300);
+            bool playingLock = lockAnimT >= 0f && lockAnimT < 1f;
+            bool playingUnlock = unlockAnimT >= 0f && unlockAnimT < 1f;
+
+            bool clickable = (enabled || isLockedThis) && onDown != null;
+            float hoverMix = (clickable && !activeDrive) ? HoverMix(id) : 0f;
+            float pressMix = (isHeldThis ? 1f : (clickable && !isLockedThis ? PressAmount(id) : 0f));
+            if (activeDrive && motionEnabled) RequestFrame();
+
+            // Slider travel: 0.0 = default horizontally centered home, 1.0 = pulled outward to directional end
+            float visualSlide = 0f;
+            if (isLockedThis)
+                visualSlide = playingLock ? Math.Max(0f, Math.Min(1.04f, 0.80f + 0.20f * EaseOutBack(lockAnimT))) : 1f;
+            else if (playingUnlock)
+                visualSlide = Math.Max(0f, 1f - EaseOutCubic(unlockAnimT));
+            else if (isHeldThis && jogDraggingId == id)
+                visualSlide = jogSlideProgress;
+
+            float clampedSlide = Math.Max(0f, Math.Min(1f, visualSlide));
+
+            // Crimson Red lock palette
+            Color lockRedFill = theme.Danger; // #D93025
+            Color lockRedAccent = theme.IsLight ? theme.Danger : Color.FromArgb(0xF2, 0x6B, 0x63);
+            float redMix = isLockedThis ? 1f : playingUnlock ? (1f - EaseOutCubic(unlockAnimT)) : SmoothRange(0.22f, 0.86f, clampedSlide);
+            Color dynamicAccent = CanvasTheme.Blend(theme.Primary, lockRedAccent, redMix);
+
+            // Outer paddle housing
+            Color idleFill = theme.IsLight ? Color.FromArgb(0xF3, 0xF5, 0xF8) : Color.FromArgb(0x31, 0x33, 0x37);
+            Color hoverFill = theme.IsLight ? Color.FromArgb(0xEB, 0xEF, 0xF5) : Color.FromArgb(0x38, 0x3B, 0x40);
+            Color idleLine = theme.IsLight ? Color.FromArgb(0xD2, 0xD7, 0xDF) : Color.FromArgb(0x49, 0x4D, 0x54);
+            Color hoverLine = CanvasTheme.Blend(idleLine, theme.Primary, theme.IsLight ? 0.45f : 0.50f);
+
+            Color bodyFill = CanvasTheme.Blend(idleFill, hoverFill, hoverMix);
+            Color bodyLine = CanvasTheme.Blend(idleLine, hoverLine, hoverMix);
+            if (!enabled && !activeDrive && !playingUnlock)
+            {
+                bodyFill = CanvasTheme.Blend(theme.Panel, idleFill, 0.38f);
+                bodyLine = CanvasTheme.Blend(theme.Panel, idleLine, 0.35f);
+            }
+
+            float scale = (clickable || activeDrive)
+                ? (1f + 0.020f * hoverMix) * (1f - 0.012f * pressMix)
+                : 1f;
+            GraphicsState st = ApplyButtonScale(g, r, scale);
+
+            if (activeDrive || playingUnlock)
+            {
+                float glowStrength = playingUnlock ? (1f - EaseOutCubic(unlockAnimT)) : 1f;
+                Color nearEdge = CanvasTheme.Blend(idleFill, isLockedThis ? lockRedFill : dynamicAccent, (theme.IsLight ? 0.18f : 0.28f) * glowStrength);
+                Color farEdge = CanvasTheme.Blend(idleFill, isLockedThis ? lockRedFill : dynamicAccent, (theme.IsLight ? 0.05f : 0.09f) * glowStrength);
+                Color cLeft = isExtend ? farEdge : nearEdge;
+                Color cRight = isExtend ? nearEdge : farEdge;
+                using (GraphicsPath path = Dp.Shape(r, 14f))
+                using (LinearGradientBrush lg = new LinearGradientBrush(
+                    new PointF(r.X - 1f, r.Y), new PointF(r.Right + 1f, r.Y), cLeft, cRight))
+                {
+                    g.FillPath(lg, path);
+                    if (playingLock)
+                    {
+                        GraphicsState sheenClip = g.Save();
+                        g.SetClip(path, CombineMode.Intersect);
+                        float sheenX = isExtend
+                            ? (r.X + (r.Width + 60f) * EaseOutCubic(lockAnimT) - 30f)
+                            : (r.Right - (r.Width + 60f) * EaseOutCubic(lockAnimT) - 30f);
+                        RectangleF sheenR = new RectangleF(sheenX, r.Y, 56f, r.Height);
+                        using (Brush sb = new SolidBrush(CanvasTheme.Alpha(lockRedAccent, (1f - lockAnimT) * 0.26f)))
+                            g.FillRectangle(sb, sheenR);
+                        g.Restore(sheenClip);
+                    }
+                }
+                Dp.StrokeRound(g, r, 14f, CanvasTheme.Blend(idleLine, dynamicAccent, glowStrength), 1f + 0.65f * glowStrength);
+            }
+            else
+            {
+                Dp.Round(g, r, 14f, bodyFill, bodyLine, 1f);
+            }
+
+            // Default Horizontally Centered [Thumb + Text] Pair & Center-Origin Stealth Half-Rail:
+            // Left  (缩回): [<<<]  缩回   centered around cx; rail starts at center (homeX + thumbW) and runs LEFT to r.X + railPad.
+            // Right (伸出): 伸出  [>>>]   centered around cx; rail starts at center (homeX) and runs RIGHT to r.Right - railPad.
+            string baseLabel = isExtend ? "伸出" : "缩回";
+            float cx = r.X + r.Width / 2f;
+            float railPad = 6f;
+            float thumbW = 38f, thumbH = 34f;
+            float thumbY = r.Y + (r.Height - thumbH) / 2f;
+            float pairGap = 9f;
+            float baseLabelW = Dp.Measure(g, baseLabel, UiFonts.Strong).Width;
+            float groupW = thumbW + pairGap + baseLabelW;
+            float groupLeft = cx - groupW / 2f;
+
+            float homeX = isExtend ? (groupLeft + baseLabelW + pairGap) : groupLeft;
+            float endX = isExtend ? (r.Right - railPad - thumbW) : (r.X + railPad);
+            float curThumbX = homeX + (endX - homeX) * clampedSlide;
+
+            // Center-origin rail stays 100% HIDDEN unless slid outward past threshold (clampedSlide > 0.10f)!
+            float railAlpha = SmoothRange(0.10f, 0.32f, clampedSlide);
+            if (railAlpha > 0.01f)
+            {
+                float railLeft = isExtend ? homeX : endX;
+                float railRight = isExtend ? (endX + thumbW) : (homeX + thumbW);
+                RectangleF halfRail = new RectangleF(railLeft, thumbY, Math.Max(thumbW, railRight - railLeft), thumbH);
+                Color grooveFill = CanvasTheme.Alpha(theme.IsLight ? Color.FromArgb(0xE2, 0xE7, 0xEF) : Color.FromArgb(0x1D, 0x1F, 0x23), railAlpha * 0.90f);
+                Color grooveLine = CanvasTheme.Alpha(dynamicAccent, railAlpha * 0.44f);
+                Dp.Round(g, halfRail, 10f, grooveFill, grooveLine, 1f);
+
+                // Directional wake trail from center origin to moving thumb (NO lock button drawn at endX!)
+                float trailLeft = isExtend ? homeX : curThumbX;
+                float trailRight = isExtend ? (curThumbX + thumbW) : (homeX + thumbW);
+                if (trailRight > trailLeft + 4f)
+                {
+                    Dp.FillRound(g, new RectangleF(trailLeft, thumbY, trailRight - trailLeft, thumbH), 10f,
+                        CanvasTheme.Alpha(dynamicAccent, railAlpha * 0.24f));
+                }
+            }
+
+            // Label sits cleanly on its non-rail side of the centered pair (never collided with by the outward-sliding thumb!)
+            string label = isLockedThis
+                ? (isExtend ? "伸出 · 已锁定" : "缩回 · 已锁定")
+                : baseLabel;
+            Color labelInk = (!enabled && !activeDrive) ? theme.Disabled
+                : isLockedThis ? (theme.IsLight ? theme.DangerText : Color.FromArgb(0xFF, 0xB4, 0xAB))
+                : activeDrive ? (theme.IsLight ? theme.Primary : theme.Text)
+                : theme.Text;
+
+            if (isExtend)
+            {
+                RectangleF tr = new RectangleF(r.X + 10f, r.Y, Math.Max(40f, homeX - pairGap - (r.X + 10f)), r.Height);
+                Dp.Text(g, label, UiFonts.Strong, labelInk, tr, Dp.RightMid);
+            }
+            else
+            {
+                float lx = homeX + thumbW + pairGap;
+                RectangleF tr = new RectangleF(lx, r.Y, Math.Max(40f, r.Right - 10f - lx), r.Height);
+                Dp.Text(g, label, UiFonts.Strong, labelInk, tr, Dp.LeftMid);
+            }
+
+            // Unlock animation release ring radiating around the moving thumb itself in Crimson Red
+            if (playingUnlock)
+            {
+                RectangleF movingCapR = new RectangleF(curThumbX, thumbY, thumbW, thumbH);
+                float expand = 2f + 11f * EaseOutCubic(unlockAnimT);
+                RectangleF ring = RectangleF.Inflate(movingCapR, expand, expand * 0.75f);
+                Dp.StrokeRound(g, ring, 10f + expand * 0.5f, CanvasTheme.Alpha(lockRedAccent, (1f - unlockAnimT) * 0.72f), 1.6f);
+            }
+
+            // Moving Thumb Cap
+            RectangleF thumbR = new RectangleF(curThumbX, thumbY, thumbW, thumbH);
+            Color capFill, capLine, iconInk;
+            if (isLockedThis)
+            {
+                capFill = lockRedFill;
+                capLine = lockRedAccent;
+                iconInk = Color.White;
+            }
+            else if (activeDrive || clampedSlide > 0.05f)
+            {
+                Color driveFill = CanvasTheme.Blend(theme.Primary, lockRedFill, redMix);
+                capFill = driveFill;
+                capLine = driveFill;
+                iconInk = redMix > 0.45f ? Color.White : theme.OnAction;
+            }
+            else if (!enabled)
+            {
+                capFill = CanvasTheme.Blend(theme.Panel, theme.Field, 0.35f);
+                capLine = CanvasTheme.Alpha(theme.Line, 0.35f);
+                iconInk = theme.Disabled;
+            }
+            else
+            {
+                Color capIdleFill = theme.IsLight ? Color.White : Color.FromArgb(0x25, 0x27, 0x2C);
+                Color capIdleLine = theme.IsLight ? Color.FromArgb(0xD0, 0xD6, 0xDF) : Color.FromArgb(0x48, 0x4C, 0x55);
+                capFill = CanvasTheme.Blend(capIdleFill, theme.AccentSoft, hoverMix);
+                capLine = CanvasTheme.Blend(capIdleLine, CanvasTheme.Alpha(theme.Primary, 0.70f), hoverMix);
+                iconInk = CanvasTheme.Blend(theme.Text, theme.Primary, Math.Max(0.25f, hoverMix));
+            }
+            Dp.Round(g, thumbR, 10f, capFill, capLine, 1f);
+
+            // Lock animation dual Crimson Red shockwave rings
+            if (playingLock)
+            {
+                for (int w = 0; w < 2; w++)
+                {
+                    float wt = Math.Max(0f, Math.Min(1f, (lockAnimT - w * 0.18f) / 0.82f));
+                    if (wt <= 0f || wt >= 1f) continue;
+                    float grow = 2f + 12f * EaseOutCubic(wt);
+                    RectangleF waveR = RectangleF.Inflate(thumbR, grow, grow * 0.75f);
+                    Dp.StrokeRound(g, waveR, 10f + grow * 0.5f, CanvasTheme.Alpha(lockRedAccent, (1f - wt) * 0.78f), 1.7f - 0.7f * wt);
+                }
+            }
+
+            // Center icon morph inside thumb: <<< / >>> at center -> folds & rotates into 🔒 at outer end!
+            float morphProgress = isLockedThis ? 1f : playingUnlock ? (1f - EaseOutCubic(unlockAnimT)) : clampedSlide;
+            float shackleOpen = isLockedThis
+                ? (playingLock ? Math.Max(0f, 1f - lockAnimT * 2.3f) : 0f)
+                : playingUnlock
+                    ? Math.Min(1f, unlockAnimT * 2.4f)
+                    : (1f - SmoothRange(0.55f, 0.96f, clampedSlide));
+            float pulseShift = 0f;
+            if (activeDrive && !isLockedThis && clampedSlide < 0.15f)
+            {
+                double phase = (Environment.TickCount % 680) / 680.0;
+                pulseShift = motionEnabled ? (float)(Math.Sin(phase * Math.PI * 2.0) * 1.6) : 1.0f;
+            }
+            else if (!activeDrive)
+            {
+                pulseShift = 1.6f * hoverMix;
+            }
+            DrawThumbMorphIcon(g, iconInk, thumbR.X + thumbR.Width / 2f, thumbR.Y + thumbR.Height / 2f, isExtend, morphProgress, shackleOpen, pulseShift);
+
+            if (st != null) g.Restore(st);
+            if (isLockedThis)
+            {
+                AddRegion(id, r, delegate { UnlockJog(); }, null, null, false);
+                AddRegion(id + "Lock", thumbR, delegate { UnlockJog(); }, null, null, false);
+            }
+            else if (clickable)
+            {
+                AddRegion(id, r, null, onDown, null, false);
+            }
+        }
+
         private void PaintGaugeBlock(Graphics g, RectangleF r)
         {
-            Dp.Text(g, "行程进度", UiFonts.Strong, theme.Text, r.X, r.Y, r.Width - 80f, 18f, Dp.LeftMid);
-            Dp.Text(g, percentText, UiFonts.MonoValue, theme.Primary, r.X + r.Width - 80f, r.Y, 80f, 18f, Dp.RightMid);
-            float trackY = r.Y + 18f + Math.Min(26f, Math.Max(14f, (r.Height - 18f) * 0.38f));
-            float trackH = 6f;
-            gaugeTrackRect = new RectangleF(r.X + 7f, trackY - trackH / 2f, r.Width - 14f, trackH);
-            Dp.FillRound(g, gaugeTrackRect, 3f, theme.Surface);
+            bool isTargetLocked = Fresh && device != null && device.State == "IDLE" && device.Status == "TARGET_REACHED" && device.Fault == "NONE";
+            bool isMoving = Fresh && device != null && (device.State == "MOVE" || device.State == "SETTLE" || device.State == "JOG_EXT" || device.State == "JOG_RET");
+            Color mainAccent = isTargetLocked ? theme.Success : (Fresh && device != null && device.State == "SETTLE") ? theme.Warning : theme.Primary;
+
+            // Minimalist header row: ONLY "行程进度" on the left and bold percentage on the right (all extra prose deleted!)
+            Dp.Text(g, "行程进度", UiFonts.Strong, theme.Text, r.X, r.Y - 3f, 108f, 24f, Dp.LeftMid);
+            Dp.Text(g, percentText, UiFonts.MonoValue, gaugeHasSpan && gaugeValid ? mainAccent : theme.Primary, r.X + r.Width - 84f, r.Y - 3f, 84f, 24f, Dp.RightMid);
+
             decimal span = Math.Max(0.1m, gaugeSpan);
+            bool gaugeHovered = hoverId == "gaugeDrag" || dragKind == "gauge";
+
+            float trackY = r.Y + 18f + Math.Min(26f, Math.Max(14f, (r.Height - 18f) * 0.38f));
+            float trackH = 12f;
+            gaugeTrackRect = new RectangleF(r.X + 7f, trackY - trackH / 2f, r.Width - 14f, trackH);
+
+            Color railFill = theme.IsLight ? Color.FromArgb(0xEC, 0xEF, 0xF3) : Color.FromArgb(0x1B, 0x1C, 0x1F);
+            Color railBorder = theme.IsLight ? Color.FromArgb(0xD0, 0xD5, 0xDD) : Color.FromArgb(0x3A, 0x3D, 0x42);
+            Dp.Round(g, gaugeTrackRect, trackH / 2f, railFill, railBorder, 1f);
+
+            float railInnerX = gaugeTrackRect.X + 1.5f;
+            float railInnerW = Math.Max(2f, gaugeTrackRect.Width - 3f);
+            float railInnerY = gaugeTrackRect.Y + 1.5f;
+            float railInnerH = trackH - 3f;
+
+            float pf = (gaugeHasSpan && gaugeValid) ? Math.Max(0f, Math.Min(1f, (float)(gaugePosition / span))) : 0f;
+            float px = gaugeTrackRect.X + gaugeTrackRect.Width * pf;
+            bool hasTarget = gaugeHasSpan && gaugeTarget >= 0m;
+            float tf = hasTarget ? Math.Max(0f, Math.Min(1f, (float)(gaugeTarget / span))) : -1f;
+            float tx = hasTarget ? (gaugeTrackRect.X + gaugeTrackRect.Width * tf) : -1f;
+
+            GraphicsState railClip = g.Save();
+            using (GraphicsPath clipPath = Dp.Shape(new RectangleF(railInnerX, railInnerY, railInnerW, railInnerH), railInnerH / 2f))
+            {
+                g.SetClip(clipPath, CombineMode.Intersect);
+
+                if (hasTarget && Fresh && device != null && device.NearTargetUm > 0 && (!isTargetLocked || isMoving))
+                {
+                    float nearFrac = Math.Min(0.25f, (float)Distance.Mm(device.NearTargetUm) / (float)span);
+                    float nx0 = Math.Max(railInnerX, tx - gaugeTrackRect.Width * nearFrac);
+                    float nx1 = Math.Min(railInnerX + railInnerW, tx + gaugeTrackRect.Width * nearFrac);
+                    if (nx1 > nx0 + 1f)
+                    {
+                        using (Brush nb = new SolidBrush(CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.10f : 0.12f)))
+                            g.FillRectangle(nb, nx0, railInnerY, nx1 - nx0, railInnerH);
+                    }
+                }
+
+                if (hasTarget && gaugeValid && Math.Abs(tx - px) > 2.5f)
+                {
+                    float dx0 = Math.Min(px, tx), dx1 = Math.Max(px, tx);
+                    Color bandStart = CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.12f : 0.14f);
+                    Color bandEnd = CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.32f : 0.36f);
+                    Color cL = tx > px ? bandStart : bandEnd;
+                    Color cR = tx > px ? bandEnd : bandStart;
+                    using (LinearGradientBrush bandBrush = new LinearGradientBrush(
+                        new PointF(dx0 - 1f, railInnerY), new PointF(dx1 + 1f, railInnerY), cL, cR))
+                    {
+                        g.FillRectangle(bandBrush, dx0, railInnerY, dx1 - dx0, railInnerH);
+                    }
+                    float dir = tx > px ? 1f : -1f;
+                    using (Pen stripePen = new Pen(CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.36f : 0.42f), 1.1f)
+                        { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        float step = 9.5f;
+                        for (float sx = dx0 + 5f; sx < dx1 - 4f; sx += step)
+                        {
+                            g.DrawLines(stripePen, new PointF[]
+                            {
+                                new PointF(sx - 1.8f * dir, trackY - 2.6f),
+                                new PointF(sx + 1.4f * dir, trackY),
+                                new PointF(sx - 1.8f * dir, trackY + 2.6f)
+                            });
+                        }
+                    }
+                }
+
+                if (gaugeHasSpan && gaugeValid && pf > 0.002f)
+                {
+                    float fillW = Math.Max(railInnerH, px - railInnerX);
+                    RectangleF fillRect = new RectangleF(railInnerX, railInnerY, Math.Min(railInnerW, fillW), railInnerH);
+                    Color fillLeft = !gaugeInteractive
+                        ? CanvasTheme.Alpha(theme.Primary, 0.40f)
+                        : isTargetLocked
+                            ? (theme.IsLight ? Color.FromArgb(0x1E, 0x8E, 0x3E) : Color.FromArgb(0x46, 0x9B, 0x61))
+                            : (theme.IsLight ? Color.FromArgb(0x1A, 0x73, 0xE8) : Color.FromArgb(0x4E, 0x8D, 0xF5));
+                    Color fillRight = !gaugeInteractive
+                        ? CanvasTheme.Alpha(theme.Primary, 0.55f)
+                        : isTargetLocked
+                            ? theme.Success
+                            : theme.Primary;
+                    using (LinearGradientBrush fg = new LinearGradientBrush(
+                        new PointF(fillRect.X - 1f, fillRect.Y), new PointF(fillRect.Right + 1f, fillRect.Y), fillLeft, fillRight))
+                    {
+                        Dp.FillRound(g, fillRect, railInnerH / 2f, fillRight);
+                        g.FillRectangle(fg, fillRect);
+                    }
+                    using (Pen spec = new Pen(CanvasTheme.Alpha(Color.White, theme.IsLight ? 0.25f : 0.20f), 1f))
+                    {
+                        g.DrawLine(spec, fillRect.X + 3f, fillRect.Y + 1.2f, Math.Max(fillRect.X + 3f, fillRect.Right - 3f), fillRect.Y + 1.2f);
+                    }
+                }
+            }
+            g.Restore(railClip);
+
+            float tickTop = gaugeTrackRect.Bottom + 1.8f;
+            for (int i = 0; i <= 20; i++)
+            {
+                float frac = i / 20f;
+                float gx = gaugeTrackRect.X + 4f + (gaugeTrackRect.Width - 8f) * frac;
+                bool major = (i % 5) == 0;
+                float th = major ? 3.8f : 2.0f;
+                Color tc = major
+                    ? CanvasTheme.Alpha(theme.Muted, theme.IsLight ? 0.55f : 0.50f)
+                    : CanvasTheme.Alpha(theme.Muted, theme.IsLight ? 0.26f : 0.22f);
+                Dp.Line(g, tc, gx, tickTop, gx, tickTop + th, major ? 1.15f : 0.9f);
+            }
+            if (gaugeHasSpan && device != null && device.Span > 0 && points.Count > 0)
+            {
+                Color anchorColor = CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.72f : 0.78f);
+                using (Brush ab = new SolidBrush(anchorColor))
+                {
+                    for (int i = 0; i < points.Count; i++)
+                    {
+                        CalibrationPoint cp = points[i];
+                        if (calSoftDeleted.Contains(cp) || cp.Position < 0 || cp.Position > device.Span) continue;
+                        float cf = (float)cp.Position / device.Span;
+                        float ax = gaugeTrackRect.X + 4f + (gaugeTrackRect.Width - 8f) * cf;
+                        g.FillEllipse(ab, ax - 1.5f, gaugeTrackRect.Bottom - 1.2f, 3f, 3f);
+                    }
+                }
+            }
+
+            if (hasTarget)
+            {
+                Color targetColor = isTargetLocked ? theme.Success : (Math.Abs(tx - px) > 2f ? theme.Primary : theme.Muted);
+                Dp.Line(g, CanvasTheme.Alpha(targetColor, 0.85f), tx, gaugeTrackRect.Y - 1.5f, tx, gaugeTrackRect.Bottom + 1.5f, 1.4f);
+                using (Brush tb = new SolidBrush(targetColor))
+                {
+                    PointF[] topJaw =
+                    {
+                        new PointF(tx - 3.6f, gaugeTrackRect.Y - 3.6f),
+                        new PointF(tx + 3.6f, gaugeTrackRect.Y - 3.6f),
+                        new PointF(tx, gaugeTrackRect.Y + 0.8f)
+                    };
+                    PointF[] botJaw =
+                    {
+                        new PointF(tx - 3.6f, gaugeTrackRect.Bottom + 3.6f),
+                        new PointF(tx + 3.6f, gaugeTrackRect.Bottom + 3.6f),
+                        new PointF(tx, gaugeTrackRect.Bottom - 0.8f)
+                    };
+                    g.FillPolygon(tb, topJaw);
+                    g.FillPolygon(tb, botJaw);
+                }
+            }
+
             if (gaugeHasSpan && gaugeValid)
             {
-                float f = Math.Max(0f, Math.Min(1f, (float)(gaugePosition / span)));
-                if (f > 0.002f)
-                    Dp.FillRound(g, new RectangleF(gaugeTrackRect.X, gaugeTrackRect.Y, Math.Max(trackH, gaugeTrackRect.Width * f), gaugeTrackRect.Height), 3f,
-                        gaugeInteractive ? theme.Primary : CanvasTheme.Alpha(theme.Primary, 0.55f));
+                Color thumbAccent = !gaugeInteractive ? theme.Disabled : mainAccent;
+                float haloR = (gaugeHovered || isMoving) ? 10.5f : 8.8f;
+                using (Brush halo = new SolidBrush(CanvasTheme.Alpha(thumbAccent, (gaugeHovered || isMoving) ? 0.25f : 0.15f)))
+                    g.FillEllipse(halo, px - haloR, trackY - haloR, haloR * 2f, haloR * 2f);
+
+                float outerR = 7.2f;
+                using (Brush shadow = new SolidBrush(Color.FromArgb(theme.IsLight ? 38 : 70, 0, 0, 0)))
+                    g.FillEllipse(shadow, px - outerR, trackY - outerR + 1.2f, outerR * 2f, outerR * 2f);
+                using (Brush ringFill = new SolidBrush(theme.IsLight ? Color.White : theme.Panel))
+                    g.FillEllipse(ringFill, px - outerR, trackY - outerR, outerR * 2f, outerR * 2f);
+                using (Pen ringPen = new Pen(thumbAccent, 2.2f))
+                    g.DrawEllipse(ringPen, px - outerR + 0.6f, trackY - outerR + 0.6f, (outerR - 0.6f) * 2f, (outerR - 0.6f) * 2f);
+
+                float coreR = 2.7f;
+                using (Brush core = new SolidBrush(thumbAccent))
+                    g.FillEllipse(core, px - coreR, trackY - coreR, coreR * 2f, coreR * 2f);
             }
-            if (gaugeHasSpan && gaugeTarget >= 0m)
+
+            // Minimalist numeric endpoints only (0.00 mm and Span mm)
+            float labelY = trackY + 10.5f;
+            Dp.Text(g, "0.00 mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.X, labelY, 84f, 22f), Dp.LeftMid);
+            Dp.Text(g, gaugeHasSpan ? Mm(gaugeSpan) + " mm" : "— mm", UiFonts.GaugeLabel, theme.Muted,
+                new RectangleF(gaugeTrackRect.Right - 84f, labelY, 84f, 22f), Dp.RightMid);
+
+            // Pure numeric readout bubble on drag/hover ("38.00 mm", zero prose prefix!)
+            if (gaugeInteractive && gaugeHasSpan && gaugeValid && !confirmationActive && gaugeHovered && mouseLogical.X >= 0f)
             {
-                float tf = Math.Max(0f, Math.Min(1f, (float)(gaugeTarget / span)));
-                float tx = gaugeTrackRect.X + gaugeTrackRect.Width * tf;
-                Dp.Line(g, theme.Muted, tx, trackY - 8f, tx, trackY + 8f, 1.6f);
+                float cursorX;
+                decimal readoutMm;
+                if (dragKind == "gauge" && hasTarget)
+                {
+                    cursorX = tx;
+                    readoutMm = gaugeTarget;
+                }
+                else
+                {
+                    float hf = Math.Max(0f, Math.Min(1f, (mouseLogical.X - gaugeTrackRect.X) / Math.Max(1f, gaugeTrackRect.Width)));
+                    cursorX = gaugeTrackRect.X + gaugeTrackRect.Width * hf;
+                    readoutMm = Math.Round((decimal)hf * span, 2, MidpointRounding.AwayFromZero);
+                }
+                string tip = Mm(readoutMm) + " mm";
+                float tw = Dp.Measure(g, tip, UiFonts.SmallBold).Width + 16f;
+                float th = 22f;
+                float bx = Math.Max(r.X, Math.Min(r.Right - tw, cursorX - tw / 2f));
+                float by = gaugeTrackRect.Y - th - 5f;
+                RectangleF bubble = new RectangleF(bx, by, tw, th);
+                Color bFill = theme.IsLight ? Color.FromArgb(0x20, 0x21, 0x24) : Color.FromArgb(0x36, 0x39, 0x40);
+                Color bLine = CanvasTheme.Alpha(theme.Primary, 0.70f);
+                Dp.Round(g, bubble, 6f, bFill, bLine, 1f);
+                using (Brush ptr = new SolidBrush(bFill))
+                {
+                    float pxTip = Math.Max(bubble.X + 6f, Math.Min(bubble.Right - 6f, cursorX));
+                    g.FillPolygon(ptr, new PointF[]
+                    {
+                        new PointF(pxTip - 3.2f, bubble.Bottom - 0.5f),
+                        new PointF(pxTip + 3.2f, bubble.Bottom - 0.5f),
+                        new PointF(pxTip, bubble.Bottom + 3.2f)
+                    });
+                }
+                Dp.Text(g, tip, UiFonts.SmallBold, Color.FromArgb(0xF1, 0xF3, 0xF4), bubble, Dp.CenterMid);
             }
-            if (gaugeHasSpan && gaugeValid)
-            {
-                float pf = Math.Max(0f, Math.Min(1f, (float)(gaugePosition / span)));
-                float px = gaugeTrackRect.X + gaugeTrackRect.Width * pf;
-                using (Brush b = new SolidBrush(gaugeInteractive ? theme.Primary : theme.Disabled)) g.FillEllipse(b, px - 6f, trackY - 6f, 12f, 12f);
-                using (Brush b = new SolidBrush(theme.Panel)) g.FillEllipse(b, px - 2.2f, trackY - 2.2f, 4.4f, 4.4f);
-            }
-            Dp.Text(g, "0.00 mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.X, trackY + 10f, 70f, 16f), Dp.LeftMid);
-            Dp.Text(g, gaugeHasSpan ? Mm(gaugeSpan) + " mm" : "— mm", UiFonts.GaugeLabel, theme.Muted, new RectangleF(gaugeTrackRect.Right - 70f, trackY + 10f, 70f, 16f), Dp.RightMid);
+
             gaugeHitRect = new RectangleF(gaugeTrackRect.X - 8f, trackY - 14f, gaugeTrackRect.Width + 16f, 42f);
             if (gaugeInteractive && gaugeHasSpan && gaugeValid && !confirmationActive)
             {
@@ -730,18 +1524,38 @@ namespace StrokeController
         private void PaintFooter(Graphics g)
         {
             Dp.Line(g, CanvasTheme.Alpha(theme.Line, 0.75f), 0f, footerRect.Y, winW, footerRect.Y, 1f);
-            float cy = footerRect.Y + footerRect.Height / 2f;
-            float x = 22f;
-            Dp.Text(g, serialSummaryText, UiFonts.MonoSmall, theme.Muted, x, footerRect.Y, 158f, footerRect.Height, Dp.LeftMidEllipsis);
-            float trafficW = String.IsNullOrEmpty(trafficText) ? 0f : 122f;
-            RectangleF sessionPill = new RectangleF(winW - 20f - 121f, footerRect.Y + 5f, 121f, footerRect.Height - 10f);
+            float pillY = footerRect.Y + 5f;
+            float pillH = footerRect.Height - 10f;
+
+            // Left status capsule aligned flush with leftCardRect.X (replaces raw jarring monospace "串口未连接")
+            float leftEdge = leftCardRect.Width > 0f ? leftCardRect.X : 16f;
+            float rightEdge = rightCardRect.Width > 0f ? rightCardRect.Right : (winW - 16f);
+            bool isDisconnectedBadge = !demo && (!Connected || serialSummaryText == "未连接设备");
+            Color dotCol = demo ? theme.Warning : !isDisconnectedBadge ? theme.Success : theme.Disabled;
+            Color serialInk = !isDisconnectedBadge || demo ? theme.Text : theme.Muted;
+            float serialTextW = Dp.Measure(g, serialSummaryText, UiFonts.Small).Width;
+            float serialPillW = Math.Max(82f, 10f + 6f + 6f + serialTextW + 12f);
+            RectangleF serialPill = new RectangleF(leftEdge, pillY, serialPillW, pillH);
+            Dp.Round(g, serialPill, 999f, theme.Surface, Color.Transparent, 1f);
+            using (Brush dotB = new SolidBrush(dotCol))
+                g.FillEllipse(dotB, serialPill.X + 10f, serialPill.Y + (pillH - 5.6f) / 2f, 5.6f, 5.6f);
+            Dp.Text(g, serialSummaryText, UiFonts.Small, serialInk,
+                new RectangleF(serialPill.X + 21f, serialPill.Y, serialPill.Width - 28f, pillH), Dp.LeftMid);
+
+            // Right version/time capsule aligned flush with rightCardRect.Right
+            float sessionW = Math.Max(118f, Dp.Measure(g, sessionBadgeText, UiFonts.Small).Width + 22f);
+            RectangleF sessionPill = new RectangleF(rightEdge - sessionW, pillY, sessionW, pillH);
             Dp.Round(g, sessionPill, 999f, theme.Surface, Color.Transparent, 1f);
-            Dp.Text(g, sessionBadgeText, UiFonts.Small, theme.Muted, sessionPill, Dp.CenterMidEllipsis);
+            Dp.Text(g, sessionBadgeText, UiFonts.Small, theme.Muted, sessionPill, Dp.CenterMid);
+
+            float trafficW = String.IsNullOrEmpty(trafficText) ? 0f : 122f;
             if (trafficW > 0f)
                 Dp.Text(g, trafficText, UiFonts.MonoSmall, theme.Muted, sessionPill.X - 10f - trafficW, footerRect.Y, trafficW, footerRect.Height, Dp.RightMidEllipsis);
-            float fbX = x + 158f + 10f;
+
+            float fbX = serialPill.Right + 12f;
             float fbRight = (trafficW > 0f ? sessionPill.X - 10f - trafficW : sessionPill.X) - 10f;
-            Dp.Text(g, feedbackText, UiFonts.Small, feedbackColor, new RectangleF(fbX, footerRect.Y, Math.Max(20f, fbRight - fbX), footerRect.Height), Dp.LeftMidEllipsis);
+            if (fbRight > fbX + 20f && !String.IsNullOrEmpty(feedbackText))
+                Dp.Text(g, feedbackText, UiFonts.Small, feedbackColor, new RectangleF(fbX, footerRect.Y, fbRight - fbX, footerRect.Height), Dp.LeftMidEllipsis);
         }
 
         private void PaintToast(Graphics g)
