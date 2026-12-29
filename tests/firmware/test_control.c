@@ -308,8 +308,12 @@ static void test_protocol(void)
     Control_Task();
     drain_tx(); wire[0] = '\0';
     command("MOVE 120.000", "A,OK,MOVE_ACCEPTED\r\n");
+    /* Wait past 80 ms DIRECTION_PAUSE_MS after prior JOG RETRACT so PWM output turns on. */
     ticks += 10;
     Control_Task();
+    ticks += 90;
+    Control_Task();
+    assert(g_driveOutputActive);
     hadc.current = 4095;
     ticks += 10;
     Control_Task();
