@@ -311,54 +311,108 @@ static volatile uint8_t g_txTail;
 static uint8_t g_calListActive;
 static uint8_t g_calListIndex;
 
-/* Sub-LSB Q8/Q4 ADC filtering & spike immunity state */
-static uint32_t g_medianBufQ8[3];
-static uint32_t g_iirRawQ8;
-static uint32_t g_stableRawQ8;
-static uint8_t g_medianIndex;
-static uint8_t g_filterInitialized;
-static uint8_t g_subLsbActive;
-static uint8_t g_adcFailCount;
-static uint8_t g_sensorInvalidCount;
-static uint8_t g_spikeRejectCount;
+/* Sub-LSB Q8/Q4 ADC filtering & spike immunity state (grouped so Cortex-M0 uses 1 base ptr) */
+typedef struct
+{
+  uint8_t medianIndex;
+  uint8_t filterInitialized;
+  uint8_t subLsbActive;
+  uint8_t adcFailCount;
+  uint8_t sensorInvalidCount;
+  uint8_t spikeRejectCount;
+  uint32_t medianBufQ8[3];
+  uint32_t iirRawQ8;
+  uint32_t stableRawQ8;
+} FilterState;
+static FilterState g_flt;
+#define g_medianIndex        g_flt.medianIndex
+#define g_filterInitialized  g_flt.filterInitialized
+#define g_subLsbActive       g_flt.subLsbActive
+#define g_adcFailCount       g_flt.adcFailCount
+#define g_sensorInvalidCount g_flt.sensorInvalidCount
+#define g_spikeRejectCount   g_flt.spikeRejectCount
+#define g_medianBufQ8        g_flt.medianBufQ8
+#define g_iirRawQ8           g_flt.iirRawQ8
+#define g_stableRawQ8        g_flt.stableRawQ8
 
-/* 3-stage adaptive servo positioning, 1 ms predictive short-brake & backlash-aware micro-step state */
-static int32_t g_prevPositionUm;
-static int32_t g_velocityUmPerTick;
-static int32_t g_prePulsePosUm;
-static int32_t g_prePulseError;
-static int32_t g_brakeTrackPosUm;
-static int32_t g_brakeTrackVel;
-static int32_t g_backoffTargetUm;
-static uint32_t g_lastBurstQ8;
-static uint32_t g_preBreakawayBurstQ8;
-static uint32_t g_brakeUntilTick;
-static uint32_t g_predBrakeTick;
-static uint32_t g_pulseStartTick;
-static uint32_t g_pulseEndTick;
-static uint16_t g_predBrakeLeadUm;
-static uint8_t g_brakeLeadQ4[2];
-static uint8_t g_velocityValid;
-static uint8_t g_brakingActive;
-static uint8_t g_predBrakeArmed;
-static uint8_t g_brakeTrackActive;
-static uint8_t g_brakeTrackDir;
-static uint8_t g_pulseArmed;
-static uint8_t g_pulseActive;
-static uint8_t g_pulseBreakaway;
-static uint8_t g_pulseDurationMs;
-static uint8_t g_pulseDuty;
-static uint8_t g_lastPulseMs;
-static uint8_t g_umPerPulseMs;
-static int8_t g_pulseDutyTrim;
-static int8_t g_primaryMoveSign;
-static uint8_t g_backoffActive;
-static uint8_t g_backoffCount;
-static uint8_t g_settledInTol;
-static uint8_t g_stopConfirmCount;
-static uint8_t g_nearLogged;
-static uint8_t g_settleLogged;
-static uint8_t g_motionTraceEnabled;
+/* 3-stage adaptive servo positioning, 1 ms predictive short-brake & CNC anti-backlash state
+   (8-bit fields first [0..22 <= 31], 16-bit [24 <= 62], 32-bit [28..76 <= 124] for 16-bit Thumb-1 loads) */
+typedef struct
+{
+  uint8_t brakeLeadQ4[2];
+  uint8_t velocityValid;
+  uint8_t brakingActive;
+  uint8_t predBrakeArmed;
+  uint8_t brakeTrackActive;
+  uint8_t brakeTrackDir;
+  uint8_t pulseArmed;
+  uint8_t pulseActive;
+  uint8_t pulseBreakaway;
+  uint8_t pulseDurationMs;
+  uint8_t pulseDuty;
+  uint8_t lastPulseMs;
+  uint8_t umPerPulseMs;
+  int8_t pulseDutyTrim;
+  int8_t primaryMoveSign;
+  uint8_t backoffActive;
+  uint8_t backoffCount;
+  uint8_t settledInTol;
+  uint8_t stopConfirmCount;
+  uint8_t nearLogged;
+  uint8_t settleLogged;
+  uint8_t motionTraceEnabled;
+  uint16_t predBrakeLeadUm;
+  int32_t prevPositionUm;
+  int32_t velocityUmPerTick;
+  int32_t prePulsePosUm;
+  int32_t prePulseError;
+  int32_t brakeTrackPosUm;
+  int32_t brakeTrackVel;
+  int32_t backoffTargetUm;
+  uint32_t lastBurstQ8;
+  uint32_t preBreakawayBurstQ8;
+  uint32_t brakeUntilTick;
+  uint32_t predBrakeTick;
+  uint32_t pulseStartTick;
+  uint32_t pulseEndTick;
+} ServoState;
+static ServoState g_sv;
+#define g_brakeLeadQ4         g_sv.brakeLeadQ4
+#define g_velocityValid       g_sv.velocityValid
+#define g_brakingActive       g_sv.brakingActive
+#define g_predBrakeArmed      g_sv.predBrakeArmed
+#define g_brakeTrackActive    g_sv.brakeTrackActive
+#define g_brakeTrackDir       g_sv.brakeTrackDir
+#define g_pulseArmed          g_sv.pulseArmed
+#define g_pulseActive         g_sv.pulseActive
+#define g_pulseBreakaway      g_sv.pulseBreakaway
+#define g_pulseDurationMs     g_sv.pulseDurationMs
+#define g_pulseDuty           g_sv.pulseDuty
+#define g_lastPulseMs         g_sv.lastPulseMs
+#define g_umPerPulseMs        g_sv.umPerPulseMs
+#define g_pulseDutyTrim       g_sv.pulseDutyTrim
+#define g_primaryMoveSign     g_sv.primaryMoveSign
+#define g_backoffActive       g_sv.backoffActive
+#define g_backoffCount        g_sv.backoffCount
+#define g_settledInTol        g_sv.settledInTol
+#define g_stopConfirmCount    g_sv.stopConfirmCount
+#define g_nearLogged          g_sv.nearLogged
+#define g_settleLogged        g_sv.settleLogged
+#define g_motionTraceEnabled  g_sv.motionTraceEnabled
+#define g_predBrakeLeadUm     g_sv.predBrakeLeadUm
+#define g_prevPositionUm      g_sv.prevPositionUm
+#define g_velocityUmPerTick   g_sv.velocityUmPerTick
+#define g_prePulsePosUm       g_sv.prePulsePosUm
+#define g_prePulseError       g_sv.prePulseError
+#define g_brakeTrackPosUm     g_sv.brakeTrackPosUm
+#define g_brakeTrackVel       g_sv.brakeTrackVel
+#define g_backoffTargetUm     g_sv.backoffTargetUm
+#define g_lastBurstQ8         g_sv.lastBurstQ8
+#define g_preBreakawayBurstQ8 g_sv.preBreakawayBurstQ8
+#define g_brakeUntilTick      g_sv.brakeUntilTick
+#define g_predBrakeTick       g_sv.predBrakeTick
+#define g_pulseStartTick      g_sv.pulseStartTick
+#define g_pulseEndTick        g_sv.pulseEndTick
 
 static void WatchdogInit(void);
 static void WatchdogRefresh(void);
@@ -2778,31 +2832,11 @@ void Control_Init(void)
   g_measurePosition = 0U;
   g_directionPending = 0U;
   g_overcurrentCount = 0U;
-  g_filterInitialized = 0U;
-  g_subLsbActive = 0U;
-  g_adcFailCount = 0U;
-  g_sensorInvalidCount = 0U;
-  g_spikeRejectCount = 0U;
-  g_velocityValid = 0U;
-  g_velocityUmPerTick = 0;
-  g_brakingActive = 0U;
-  g_predBrakeArmed = 0U;
-  g_brakeTrackActive = 0U;
+  memset(&g_flt, 0, sizeof(g_flt));
+  memset(&g_sv, 0, sizeof(g_sv));
   g_brakeLeadQ4[0] = 42U;
   g_brakeLeadQ4[1] = 38U;
-  g_pulseArmed = 0U;
-  g_pulseActive = 0U;
-  g_pulseBreakaway = 0U;
-  g_backoffActive = 0U;
-  g_backoffCount = 0U;
-  g_settledInTol = 0U;
-  g_primaryMoveSign = 0;
-  g_lastPulseMs = 0U;
   g_umPerPulseMs = 3U;
-  g_pulseDutyTrim = 0;
-  g_stopConfirmCount = 0U;
-  g_nearLogged = 0U;
-  g_settleLogged = 0U;
   g_motionTraceEnabled = 1U;
   g_rxLength = 0U;
   g_rxHead = 0U;
