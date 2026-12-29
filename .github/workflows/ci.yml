@@ -49,13 +49,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build StrokeLink.exe
+      - name: Build StrokeLink.exe (/warn:4 /warnaserror gate)
         shell: powershell
-        run: .\build.ps1
+        run: |
+          .\build.ps1
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /warn:4 /warnaserror /optimize+ /out:bin\lint_check.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            Program.cs Protocol.cs CanvasTheme.cs CanvasHost.cs CanvasUi.cs CanvasLogic.cs CanvasPaint.cs CanvasDrawers.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force bin\lint_check.exe
 
-      - name: Run CanvasTests suite
+      - name: Run CanvasTests suite & CLI snapshot smoke check
         shell: powershell
-        run: .\tests\run-tests.ps1
+        run: |
+          .\tests\run-tests.ps1
+          $snap = Join-Path $env:TEMP "strokelink_ci_smoke.png"
+          Start-Process -FilePath .\bin\StrokeLink.exe -ArgumentList "--demo","--monitor","--export-popup-demo","--snapshot",$snap -Wait
+          Add-Type -AssemblyName System.Drawing
+          $img = [System.Drawing.Image]::FromFile($snap)
+          try {
+            if ($img.Width -ne 1136 -or $img.Height -ne 696) { throw "Unexpected snapshot size: $($img.Width)x$($img.Height)" }
+          } finally {
+            $img.Dispose()
+            Remove-Item -Force -ErrorAction SilentlyContinue $snap
+          }
 
       - name: Upload desktop executable
         uses: actions/upload-artifact@v4
@@ -94,10 +112,16 @@ jobs:
           python3 - "$VER" << 'PY'
           import pathlib, re, sys
           ver = sys.argv[1]
+          prog = pathlib.Path("Program.cs").read_text(encoding="utf-8")
+          ctrl = pathlib.Path("AP_Control_3Terminal/Core/Inc/control.h").read_text(encoding="utf-8")
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          assert f'Version = "{ver}"' in prog, f"Program.cs AppInfo.Version mismatch for {ver}"
+          assert f'AssemblyVersion("{ver}.0")' in prog, f"Program.cs AssemblyVersion mismatch for {ver}"
+          assert f'FIRMWARE_VERSION      "{ver}"' in ctrl, f"control.h FIRMWARE_VERSION mismatch for {ver}"
           pattern = rf"^##\s+{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)"
           m = re.search(pattern, text, flags=re.M | re.S)
-          notes = m.group(1).strip() if m else f"StrokeLink {ver} 双端同步发布。"
+          assert m is not None, f"CHANGELOG.md missing section ## {ver}"
+          notes = m.group(1).strip()
           pathlib.Path("release-notes.md").write_text(f"# StrokeLink {ver}\n\n{notes}\n", encoding="utf-8")
           PY
 

@@ -63,6 +63,7 @@ namespace StrokeController
         private float scrollDragOffset;
         private int monitorScrollBack, monitorVisibleLines = 1, monitorMaxBack;
         private RectangleF monitorFrameRect;
+        internal RectangleF exportSplitRect, exportMainRect, exportMenuRect, exportPathBarRect;
         private RectangleF feedbackQualityPillRect = RectangleF.Empty;
         internal RectangleF faultStatusPillRect = RectangleF.Empty;
         internal RectangleF faultGaugeBannerRect = RectangleF.Empty;
@@ -220,10 +221,13 @@ namespace StrokeController
             if (dragKind == "gauge") { UpdateGaugeFromLogical(p.X); return; }
             if (dragKind == "tableScroll") { UpdateTableScrollDrag(p.Y); return; }
             HitZone hit = HitRegion(p);
+            bool popupHit = hit != null && hit.Id.StartsWith("popup", StringComparison.Ordinal);
             string next = hit != null ? hit.Id : "";
-            if (popupOpen && (hit == null || !hit.Id.StartsWith("popup", StringComparison.Ordinal))) next = "";
-            bool hand = hit != null && (hit.OnClick != null || hit.OnDown != null);
-            if (!hand && gaugeInteractive && gaugeHitRect.Contains(p) && gaugeValid && gaugeHasSpan) hand = true;
+            if (popupOpen && (!popupHit || (hit.OnClick == null && hit.OnDown == null))) next = "";
+            bool hand = popupOpen
+                ? (popupHit && (hit.OnClick != null || hit.OnDown != null))
+                : ((hit != null && (hit.OnClick != null || hit.OnDown != null))
+                    || (gaugeInteractive && gaugeHitRect.Contains(p) && gaugeValid && gaugeHasSpan));
             Cursor = hand ? Cursors.Hand : Cursors.Default;
             SetHover(next);
         }
@@ -234,8 +238,14 @@ namespace StrokeController
             HitZone hit = HitRegion(p);
             if (popupOpen)
             {
-                if (hit != null && hit.Id.StartsWith("popup", StringComparison.Ordinal) && hit.OnClick != null) hit.OnClick();
-                else ClosePopup();
+                if (hit != null && hit.Id.StartsWith("popup", StringComparison.Ordinal))
+                {
+                    if (hit.OnClick != null) SetPressed(hit.Id);
+                }
+                else
+                {
+                    ClosePopup();
+                }
                 RequestFrame();
                 return;
             }
@@ -307,7 +317,8 @@ namespace StrokeController
             int notches = e.Delta / 120; if (notches == 0) notches = e.Delta > 0 ? 1 : -1;
             if (drawerIndex == 2)
             {
-                ScrollMonitor(-notches * 3);
+                PointF p = ToLogical(e.Location);
+                if (monitorFrameRect.Contains(p)) ScrollMonitor(notches * 3);
                 return;
             }
             if (drawerIndex == 0)
@@ -364,7 +375,8 @@ namespace StrokeController
             if (e.KeyCode == Keys.Escape)
             {
                 if (confirmationActive && IsModalConfirmation) { CancelCurrentDialog(); e.Handled = true; e.SuppressKeyPress = true; return; }
-                if (popupOpen && popupKind == "calRole") { ClosePopup(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
+                bool activeMotion = jogHeld || jogLocked || jogCommand != null || moveAckPending || (Connected && device != null && device.State != "IDLE");
+                if (popupOpen && (popupKind == "calRole" || (popupKind == "exportLog" && !activeMotion))) { ClosePopup(); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 if (activeField == "tableCell") { CancelTableEdit(); Feedback("已取消单元格编辑。", false); e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
                 EmergencyStop(); e.Handled = true; e.SuppressKeyPress = true; return;
             }
@@ -446,7 +458,7 @@ namespace StrokeController
             if (e.Control && e.KeyCode == Keys.A) { selectAll = true; caretPos = current.Text.Length; lastEditTick = DateTime.UtcNow; e.Handled = true; e.SuppressKeyPress = true; RequestFrame(); return; }
             if (e.Control && e.KeyCode == Keys.C)
             {
-                if (selectAll && current.Text.Length > 0) { try { Clipboard.SetText(current.Text); } catch { } }
+                if (current.Text.Length > 0) { try { Clipboard.SetText(current.Text); } catch { } }
                 e.Handled = true; e.SuppressKeyPress = true; return;
             }
             if (e.Control && e.KeyCode == Keys.V)
@@ -580,9 +592,10 @@ namespace StrokeController
             }
             return bmp;
         }
-        private bool previewFaultDemo, previewSettingsDirty;
+        private bool previewFaultDemo, previewSettingsDirty, previewExportPopupDemo;
         internal void ApplyFaultPreviewState() { previewFaultDemo = true; }
         internal void ApplySettingsDirtyPreviewState() { previewSettingsDirty = true; }
+        internal void ApplyExportPopupPreviewState() { previewExportPopupDemo = true; }
         internal void SavePreview(string path, int width, int height, int drawer, bool light)
         {
             SetTheme(light);
@@ -607,6 +620,29 @@ namespace StrokeController
                 toleranceBox.Text = "0.02";
                 invertChecked = true;
                 UpdateControls();
+            }
+            if (previewExportPopupDemo)
+            {
+                TestConnected = true;
+                string[] previewFrames =
+                {
+                    "M,START,0,10000,19070,9070,1910",
+                    "T,2010,14500,19070,MOVE,OK,NONE,312,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80",
+                    "M,NEAR,280,16120,2950,72,18500",
+                    "M,BRAKE,510,0,19025,45,32",
+                    "M,SETTLE,670,0,19068,2,2138",
+                    "M,DONE,760,19069,1,0,REACHED",
+                    "T,2139,19069,19070,IDLE,TARGET_REACHED,NONE,0,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80"
+                };
+                for (int i = 0; i < previewFrames.Length; i++)
+                {
+                    RecordWire(true, previewFrames[i]);
+                    HandleLine(previewFrames[i]);
+                }
+                CustomMotionLogExportDir = @"D:\StrokeLink\BenchLogs\2026_Test";
+                UpdateControls();
+                popupKind = "exportLog";
+                popupOpen = true;
             }
             if (drawerIndex == 2) RefreshWireView(true);
             using (Bitmap bmp = RenderSceneBitmap(width, height, SnapshotMaximized))

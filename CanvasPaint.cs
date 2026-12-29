@@ -46,13 +46,20 @@ namespace StrokeController
             }
             if (!maximized)
             {
-                for (int i = 7; i >= 1; i--)
+                // 排除内缩 1.5px 的窗口内部不透明区：零像素差异下将 7 层阴影软件填充耗时从 ~12.6ms 降至 ~2.8ms。
+                GraphicsState shState = g.Save();
+                using (GraphicsPath inset = Dp.Shape(new RectangleF(2f, 2f, winW - 4f, winH - 4f), Math.Max(0f, radius - 1.5f)))
                 {
-                    float grow = i * 0.9f;
-                    int alpha = Math.Max(0, 30 - i * 3);
-                    using (GraphicsPath sp = Dp.Shape(new RectangleF(-grow, -grow + 3.2f, winW + grow * 2f, winH + grow * 2f), radius + grow))
-                    using (Brush sb = new SolidBrush(Color.FromArgb(alpha, 0, 0, 0))) g.FillPath(sb, sp);
+                    g.SetClip(inset, CombineMode.Exclude);
+                    for (int i = 7; i >= 1; i--)
+                    {
+                        float grow = i * 0.9f;
+                        int alpha = Math.Max(0, 30 - i * 3);
+                        using (GraphicsPath sp = Dp.Shape(new RectangleF(-grow, -grow + 3.2f, winW + grow * 2f, winH + grow * 2f), radius + grow))
+                        using (Brush sb = new SolidBrush(Color.FromArgb(alpha, 0, 0, 0))) g.FillPath(sb, sp);
+                    }
                 }
+                g.Restore(shState);
             }
             Dp.Round(g, new RectangleF(0.5f, 0.5f, winW - 1f, winH - 1f), radius, theme.Window,
                 theme.IsLight ? theme.Line : Color.FromArgb(0x3c, 0x40, 0x43), 1f);
@@ -468,15 +475,21 @@ namespace StrokeController
                 delegate
                 {
                     if (jogLocked) { UnlockJog(); return; }
-                    jogHeld = true; jogDraggingId = "jogRetract"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
                     BeginJog("JOG RETRACT");
+                    if (jogCommand != null)
+                    {
+                        jogHeld = true; jogDraggingId = "jogRetract"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
+                    }
                 });
             PaintJogPaddle(g, "jogExtend", jogR, true, jogExtendEnabled,
                 delegate
                 {
                     if (jogLocked) { UnlockJog(); return; }
-                    jogHeld = true; jogDraggingId = "jogExtend"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
                     BeginJog("JOG EXTEND");
+                    if (jogCommand != null)
+                    {
+                        jogHeld = true; jogDraggingId = "jogExtend"; jogDragStartX = mouseLogical.X; jogSlideProgress = 0f;
+                    }
                 });
             rowY += 48f + gap6;
 
@@ -748,13 +761,20 @@ namespace StrokeController
             {
                 title = "电流";
                 ParseStatValue(currentStatText, out valText, out unitText, out hasVal);
+                isFaultChannel = device != null && device.Fault == "OVERCURRENT";
                 if (current >= 0 && limit > 0)
                 {
                     normRatio = Math.Max(0f, Math.Min(1f, (float)current / limit));
-                    isOver = current >= limit || (device != null && device.Fault == "OVERCURRENT");
-                    isFaultChannel = device != null && device.Fault == "OVERCURRENT";
+                    isOver = current >= limit || isFaultChannel;
                     accent = isOver ? theme.Danger : normRatio > 0.75f ? theme.Warning : theme.Success;
                     badgePct = Math.Min(999, (int)Math.Round((float)current / limit * 100f)).ToString(CultureInfo.InvariantCulture) + "%";
+                }
+                else if (isFaultChannel)
+                {
+                    isOver = true;
+                    normRatio = 1f;
+                    accent = theme.Danger;
+                    badgePct = "故障";
                 }
                 else
                 {
@@ -1653,6 +1673,7 @@ namespace StrokeController
             popupRect = new RectangleF(x, y, w, h);
             Dp.Round(g, new RectangleF(x, y + 4f, w, h), 13f, Color.FromArgb(52, 0, 0, 0), Color.Transparent, 1f);
             Dp.Round(g, popupRect, 13f, theme.Surface, theme.Line, 1f);
+            AddRegion("popupSurface", popupRect, null);
             int targetRow = rolePopupRow;
             for (int i = 0; i < labels.Length; i++)
             {
@@ -1668,9 +1689,100 @@ namespace StrokeController
             }
         }
 
+        private void PaintExportPathPopup(Graphics g)
+        {
+            if (drawerIndex != 2 || confirmationActive)
+            {
+                ClosePopup();
+                return;
+            }
+            bool isCustom = HasCustomMotionLogExportDir;
+            float maxRight = rightCardRect.Width > 0f ? (rightCardRect.Right - 16f) : (winW - 14f);
+            float minLeft = rightCardRect.Width > 0f ? Math.Max(10f, rightCardRect.X + 12f) : 10f;
+            float availPopupW = Math.Max(180f, Math.Min(winW - 24f, maxRight - minLeft));
+            float w = Math.Min(280f, availPopupW);
+            float cardH = 54f;
+            float itemH = 32f;
+            float h = 8f + cardH + 9f + itemH * 3f + 6f;
+
+            RectangleF anchor = exportSplitRect.Width > 0f ? exportSplitRect : new RectangleF(rightCardRect.Right - 150f, bodyRect.Y + 1f, 130f, 28f);
+            float x = Math.Max(minLeft, Math.Min(anchor.X, maxRight - w));
+            float y = anchor.Bottom + 6f;
+            if (y + h > winH - 10f) y = Math.Max(10f, anchor.Y - h - 6f);
+            popupRect = new RectangleF(x, y, w, h);
+
+            int shadowMax = theme.IsLight ? 14 : 24;
+            int shadowStep = theme.IsLight ? 4 : 6;
+            GraphicsState popSh = g.Save();
+            using (GraphicsPath inset = Dp.Shape(new RectangleF(x + 2f, y + 2f, Math.Max(4f, w - 4f), Math.Max(4f, h - 4f)), 12.5f))
+            {
+                g.SetClip(inset, CombineMode.Exclude);
+                for (int i = 1; i <= 3; i++)
+                {
+                    float spread = i * 1.8f;
+                    int alpha = Math.Max(2, shadowMax - i * shadowStep);
+                    Dp.FillRound(g, new RectangleF(x - spread, y - spread + 2.5f + i * 0.8f, w + spread * 2f, h + spread * 2f),
+                        14f + spread, Color.FromArgb(alpha, 0, 0, 0));
+                }
+            }
+            g.Restore(popSh);
+            Dp.Round(g, popupRect, 14f, theme.Surface, theme.Line, 1f);
+            AddRegion("popupExportSurface", popupRect, null);
+
+            // Top recessed path card
+            RectangleF infoR = new RectangleF(x + 8f, y + 8f, w - 16f, cardH);
+            Dp.Round(g, infoR, 10f, theme.Field, CanvasTheme.Alpha(theme.Line, theme.IsLight ? 0.85f : 0.65f), 1f);
+            Dp.Icon(g, "folder", infoR.X + 9f, infoR.Y + 8.5f, 13f, isCustom ? theme.Primary : theme.Muted);
+
+            string badgeText = isCustom ? "自定义" : "默认";
+            float badgeW = Math.Max(32f, Dp.Measure(g, badgeText, UiFonts.ParamBadge).Width + 14f);
+            float badgeH = 17f;
+            RectangleF badgeR = new RectangleF(infoR.Right - 9f - badgeW, infoR.Y + 6.5f, badgeW, badgeH);
+            Color badgeFill = isCustom
+                ? theme.AccentSoft
+                : (theme.IsLight ? Color.FromArgb(0xEB, 0xEE, 0xF2) : Color.FromArgb(0x31, 0x34, 0x3A));
+            Color badgeLine = isCustom ? CanvasTheme.Alpha(theme.Primary, 0.28f) : Color.Transparent;
+            Dp.Round(g, badgeR, badgeH / 2f, badgeFill, badgeLine, 1f);
+            Dp.Text(g, badgeText, UiFonts.ParamBadge, isCustom ? theme.Primary : theme.Muted, badgeR, Dp.CenterMid);
+
+            Dp.Text(g, "当前默认导出路径", UiFonts.SmallBold, theme.Text,
+                new RectangleF(infoR.X + 27f, infoR.Y + 5f, Math.Max(40f, badgeR.X - infoR.X - 33f), 20f), Dp.LeftMidEllipsis);
+
+            RectangleF pathTextR = new RectangleF(infoR.X + 9f, infoR.Y + 28f, infoR.Width - 18f, 19f);
+            string shownPath = Dp.FormatPathMiddle(g, EffectiveMotionLogExportDir, UiFonts.GaugeLabel, pathTextR.Width);
+            Dp.Text(g, shownPath, UiFonts.GaugeLabel, isCustom ? theme.Text : theme.Muted, pathTextR, Dp.LeftMidEllipsis);
+
+            float divY = infoR.Bottom + 4.5f;
+            Dp.Line(g, theme.Line, x + 8f, divY, x + w - 8f, divY, 1f);
+
+            float rowY = infoR.Bottom + 9f;
+            PaintExportPopupItem(g, "popupExportSetDir", new RectangleF(x + 4f, rowY, w - 8f, itemH),
+                "folder", "设置默认导出路径…", true, true, ChooseDefaultMotionLogExportDir);
+            rowY += itemH;
+            PaintExportPopupItem(g, "popupExportOpenDir", new RectangleF(x + 4f, rowY, w - 8f, itemH),
+                "folderOpen", "打开导出目录", true, false, OpenDefaultMotionLogExportDir);
+            rowY += itemH;
+            PaintExportPopupItem(g, "popupExportResetDir", new RectangleF(x + 4f, rowY, w - 8f, itemH),
+                "undo", "恢复默认路径 (logs)", isCustom, false, isCustom ? (Action)ResetDefaultMotionLogExportDir : null);
+        }
+
+        private void PaintExportPopupItem(Graphics g, string id, RectangleF ir, string icon, string label, bool enabled, bool primaryIcon, Action onClick)
+        {
+            bool hovered = enabled && hoverId == id;
+            bool pressed = enabled && pressedId == id;
+            if (pressed) Dp.FillRound(g, ir, 9f, CanvasTheme.Blend(theme.ControlHover, Color.Black, 0.10f));
+            else if (hovered) Dp.FillRound(g, ir, 9f, theme.ControlHover);
+            Color iconInk = !enabled ? theme.Disabled : (primaryIcon ? theme.Primary : (hovered || pressed ? theme.Text : theme.Muted));
+            Color textInk = !enabled ? theme.Disabled : theme.Text;
+            Dp.Icon(g, icon, ir.X + 10f, ir.Y + (ir.Height - 14f) / 2f, 14f, iconInk);
+            Dp.Text(g, label, UiFonts.Body, textInk, new RectangleF(ir.X + 31f, ir.Y, ir.Width - 40f, ir.Height), Dp.LeftMidEllipsis);
+            if (enabled && onClick != null) AddRegion(id, ir, onClick);
+        }
+
         private void PaintPopup(Graphics g)
         {
             if (popupKind == "calRole") { PaintCalibrationRolePopup(g); return; }
+            if (popupKind == "exportLog") { PaintExportPathPopup(g); return; }
             List<KeyValuePair<string, int>> items = new List<KeyValuePair<string, int>>();
             BuildPopupItems(items);
             float w = Math.Max(portPickerRect.Width, 226f);
@@ -1682,6 +1794,7 @@ namespace StrokeController
             popupRect = new RectangleF(x, y, w, h);
             Dp.Round(g, new RectangleF(x, y + 4f, w, h), 14f, Color.FromArgb(50, 0, 0, 0), Color.Transparent, 1f);
             Dp.Round(g, popupRect, 14f, theme.Surface, theme.Line, 1f);
+            AddRegion("popupSurface", popupRect, null);
             float rowY = y + 6f;
             for (int i = 0; i < items.Count; i++)
             {

@@ -251,9 +251,39 @@ namespace StrokeController
                     case "close": Path(g, p, 6, 6, 18, 18); Path(g, p, 18, 6, 6, 18); break;
                     case "check": Path(g, p, 5, 12, 10, 17, 19, 7); break;
                     case "chevron": Path(g, p, 7, 10, 12, 15, 17, 10); break;
+                    case "folder":
+                        Path(g, p, 3, 6.5f, 3, 18.5f, 21, 18.5f, 21, 8.5f, 12, 8.5f, 10, 6f, 3.5f, 6f, 3, 6.5f); break;
+                    case "folderOpen":
+                        Path(g, p, 3, 18, 3, 6.5f, 9.5f, 6.5f, 11.5f, 8.5f, 19.5f, 8.5f, 19.5f, 11f);
+                        Path(g, p, 3, 18.5f, 5.8f, 11.5f, 21.5f, 11.5f, 18.8f, 18.5f, 3, 18.5f); break;
+                    case "undo":
+                        DrawUndoIcon(g, color, 12f, 12f, 19f, 1.75f); break;
                 }
             }
             g.Restore(state);
+        }
+
+        internal static string FormatPathMiddle(Graphics g, string path, Font font, float maxWidth)
+        {
+            if (String.IsNullOrEmpty(path)) return "";
+            if (maxWidth <= 0f || Measure(g, path, font).Width <= maxWidth) return path;
+            string root = "";
+            try { root = System.IO.Path.GetPathRoot(path) ?? ""; } catch { root = ""; }
+            string rest = root.Length > 0 && path.Length >= root.Length ? path.Substring(root.Length) : path;
+            string[] segments = rest.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0) return path;
+            if (segments.Length == 1)
+                return root.Length > 4 ? ("...\\" + segments[0]) : path;
+            string prefix = root.Length > 0
+                ? (root.EndsWith("\\", StringComparison.Ordinal) || root.EndsWith("/", StringComparison.Ordinal) ? root : root + "\\")
+                : "";
+            for (int keep = segments.Length - 1; keep >= 1; keep--)
+            {
+                string tail = String.Join("\\", segments, segments.Length - keep, keep);
+                string candidate = prefix + "...\\" + tail;
+                if (Measure(g, candidate, font).Width <= maxWidth) return candidate;
+            }
+            return "...\\" + segments[segments.Length - 1];
         }
 
         internal static void DrawCrescentMoon(Graphics g, Color color, float cx, float cy, float R, float strokeWidth)

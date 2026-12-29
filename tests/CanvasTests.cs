@@ -378,9 +378,11 @@ internal static class CanvasTests
             ParamMatrixAndScaleBleedTests();
             RollbackAndPiecewiseTests();
             MotionLogExportTests();
+            ExportDefaultPathTests();
             CalibrationRedesignTests();
             HudAndJogRedesignTests();
             FaultRetentionAndSettingsCapsuleTests();
+            AuditFixes109Tests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -1490,12 +1492,12 @@ internal static class CanvasTests
             f.TestConnected = true; List<string> log = new List<string>(); f.TestWrite = delegate(string cmd) { log.Add(cmd); };
             Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Set(f, "motionEnabled", true); Render(f); Click(f, "clearFault");
+            // In-flight fault telemetry arriving BEFORE A,OK,FAULT_CLEARED must NOT cause a false "still faulted" error.
             Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 238, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
             Feed(f, "A,OK,FAULT_CLEARED");
             Render(f);
-            Check(!(bool)Get(f, "clearFaultFadeActive") && !(bool)Get(f, "clearFaultHidden") && (bool)Get(f, "feedbackError")
-                && Str(f, "feedbackText").Contains("仍未解除") && HasZone(f, "clearFault"),
-                "clear-fault button stays visible and footer warns when post-request telemetry still reports a hardware fault");
+            Check((bool)Get(f, "clearFaultFadeActive") && !(bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("故障已清除"),
+                "pre-ACK in-flight fault telemetry does not falsely fail CLEAR_FAULT when A,OK,FAULT_CLEARED arrives");
         }
         using (MainForm f = new MainForm(false, true))
         {
@@ -1581,14 +1583,18 @@ internal static class CanvasTests
             Call(f, "PollSerial", f, EventArgs.Empty);
             Check(log.Count == 1 && log[0] == "CAL_LIST" && (bool)Get(f, "calListAwaitingList") && (int)Get(f, "calListRetryCount") == 0,
                 "first CAL_LIST request starts the retry state machine at retry index 0");
+            Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-400));
+            Call(f, "PollSerial", f, EventArgs.Empty);
+            Check(log.Count == 1 && (int)Get(f, "calListRetryCount") == 0,
+                "400 ms elapsed does not prematurely retransmit a 249-point CAL_LIST before the 750 ms retry interval");
             for (int i = 1; i <= 4; i++)
             {
-                Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-400));
+                Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-800));
                 Call(f, "PollSerial", f, EventArgs.Empty);
                 Check(log.Count == i + 1 && log[i] == "CAL_LIST" && (int)Get(f, "calListRetryCount") == i && (bool)Get(f, "calListAwaitingList"),
-                    "missing complete CAL_LIST reply retries automatically after 350 ms (" + i + "/4)");
+                    "missing complete CAL_LIST reply retries automatically after 750 ms (" + i + "/4)");
             }
-            Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-400));
+            Set(f, "calListSentAt", DateTime.UtcNow.AddMilliseconds(-800));
             Call(f, "PollSerial", f, EventArgs.Empty);
             Check(log.Count == 5 && !(bool)Get(f, "calListAwaitingList") && (bool)Get(f, "feedbackError")
                 && Str(f, "feedbackText").Contains("超时") && Str(f, "feedbackText").Contains("4")
@@ -2364,6 +2370,444 @@ internal static class CanvasTests
             SetText(f, "tolerance", "0.02"); SetText(f, "speed", "80"); f.ToggleInvert(); Refresh(f); Render(f);
             Check((int)Call(f, "SettingsGroupDirtyCount", 0) == 1 && (int)Call(f, "SettingsGroupDirtyCount", 1) == 2 && (int)Call(f, "SettingsGroupDirtyCount", 2) == 0,
                 "settings group header dirty capsules accurately count modified parameters per group");
+        }
+    }
+
+    private static void ExportDefaultPathTests()
+    {
+        Section("motion log default export path setting, persistence & COM folder picker");
+
+        // 1) Path normalization & rejection of malformed / relative / wildcard / drive-relative inputs
+        string norm;
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"D:\StrokeLink\Logs\", out norm) && norm == @"D:\StrokeLink\Logs",
+            "normalizes trailing backslash on non-root directory");
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"D:/StrokeLink/a/../Logs/", out norm) && norm == @"D:\StrokeLink\Logs",
+            "normalizes forward slashes and parent dot-segments");
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"C:\", out norm) && norm == @"C:\",
+            "preserves trailing backslash on drive root");
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"C:\Users\测试 用户\运动日志 2026\", out norm) && norm == @"C:\Users\测试 用户\运动日志 2026",
+            "accepts Unicode Chinese characters and spaces");
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"\\fileserver\share\logs\", out norm) && norm == @"\\fileserver\share\logs",
+            "accepts valid UNC network folder paths");
+        Check(MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\CONSOLE\COM10\foo..bar\", out norm) && norm == @"C:\Logs\CONSOLE\COM10\foo..bar",
+            "accepts legitimate directory names that merely start with reserved prefixes or contain internal dots");
+        Check(!MainForm.TryNormalizeExportDirectoryPath(null, out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("   ", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("logs", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"..\logs", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\logs", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("C:relative", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("C:", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\onlyserver", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\\server\share", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\.\PhysicalDrive0", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\.\pipe\test", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"\\.\C", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\*", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\a?b", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\a:b", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath("C:\\Logs\r\nevil", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\CON", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\NUL.txt", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\COM1", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\LPT9.log", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\aux\sub", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\   \sub", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\Logs\...\sub", out norm)
+            && !MainForm.TryNormalizeExportDirectoryPath(@"C:\" + new string('a', 220), out norm),
+            "rejects malformed, relative, device-namespace, triple-slash UNC, reserved DOS device, blank/dot-only segment, and over-length paths");
+
+        // 2) Middle-path ellipsis preserves root and leaf folder name
+        using (Bitmap measureBmp = new Bitmap(16, 16))
+        using (Graphics g = Graphics.FromImage(measureBmp))
+        {
+            string longPath = @"C:\Users\Administrator\Desktop\Projects\StrokeLink\BenchLogs\2026_Test";
+            string shortFitted = Dp.FormatPathMiddle(g, longPath, UiFonts.GaugeLabel, 175f);
+            Check(shortFitted.StartsWith(@"C:\...\", StringComparison.Ordinal) && shortFitted.EndsWith("2026_Test", StringComparison.Ordinal),
+                "middle-path truncation preserves drive root and leaf folder (" + shortFitted + ")");
+            string uncSingle = @"\\very-long-fileserver-hostname\shared-bench-archive\BenchLogs";
+            string uncFitted = Dp.FormatPathMiddle(g, uncSingle, UiFonts.GaugeLabel, 160f);
+            Check(uncFitted == @"...\BenchLogs", "long UNC single-segment path preserves leaf folder name (" + uncFitted + ")");
+            string fitsAlready = Dp.FormatPathMiddle(g, @"D:\Logs", UiFonts.GaugeLabel, 200f);
+            Check(fitsAlready == @"D:\Logs", "short path fitting maxWidth is returned verbatim");
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), "strokelink_export_dir_test_" + Guid.NewGuid().ToString("N"));
+        string customDirA = Path.Combine(tempRoot, "实测日志 2026");
+        string customDirB = Path.Combine(tempRoot, "SubBench", "LogsB");
+        string configFile = Path.Combine(tempRoot, "cfg", "settings.ini");
+        string dummyFile = Path.Combine(tempRoot, "not_a_folder.txt");
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+            File.WriteAllText(dummyFile, "file", Encoding.UTF8);
+
+            // 3) Real Windows COM IFileDialog (FOS_PICKFOLDERS) binding check on Win32NT
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                string roundTrip, comErr;
+                bool comOk = MainForm.VerifyNativeFolderDialogBinding(tempRoot, out roundTrip, out comErr);
+                Check(comOk && String.Equals(roundTrip, tempRoot, StringComparison.OrdinalIgnoreCase),
+                    "COM IFileDialog (FOS_PICKFOLDERS) + IShellItem binds and round-trips folder (" + (comErr ?? roundTrip) + ")");
+            }
+
+            // 4) Ancestor resolution for non-existent nested folder
+            string nestedMissing = Path.Combine(tempRoot, "missingA", "missingB");
+            Check(String.Equals(MainForm.ResolveExistingAncestorDirectory(nestedMissing), tempRoot, StringComparison.OrdinalIgnoreCase),
+                "ResolveExistingAncestorDirectory walks up to nearest existing parent folder");
+
+            // 5) Full UI flow: split-button, dropdown popup, path bar, export, open folder, Esc safety, persistence
+            List<string> writes;
+            using (MainForm f = NewConnected(out writes))
+            {
+                f.UserConfigFilePath = configFile;
+                Directory.CreateDirectory(Path.GetDirectoryName(configFile));
+                File.WriteAllText(configFile, "# keep comment\nother_pref=keep_value\n", new UTF8Encoding(false));
+
+                f.SwitchDrawer(2);
+                Render(f);
+                Check(HasZone(f, "exportMotionLog") && HasZone(f, "exportMotionLogMenu") && HasZone(f, "exportPathBar"),
+                    "monitor drawer exposes split export button (main + menu chevron) and bottom export path bar");
+                RectangleF exportMain = f.exportMainRect, exportMenu = f.exportMenuRect, exportSplit = f.exportSplitRect;
+                Check(Near(exportMain.Right, exportMenu.X, 0.01f)
+                    && Near(exportMain.Width + exportMenu.Width, exportSplit.Width, 0.01f)
+                    && !f.HasCustomMotionLogExportDir
+                    && String.Equals(f.EffectiveMotionLogExportDir, MainForm.DefaultMotionLogExportDir, StringComparison.OrdinalIgnoreCase),
+                    "split button segments tile cleanly and start on default logs path");
+
+                // Open dropdown popup in default mode: reset item must be disabled; popup stays inside rightCardRect
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                RectangleF popupR = (RectangleF)Get(f, "popupRect");
+                RectangleF rightCard = (RectangleF)Get(f, "rightCardRect");
+                Check((bool)Get(f, "popupOpen") && Str(f, "popupKind") == "exportLog"
+                    && HasZone(f, "popupExportSetDir") && HasZone(f, "popupExportOpenDir") && !HasZone(f, "popupExportResetDir"),
+                    "export popup opens with set/open items enabled and reset disabled when on default path");
+                Check(popupR.X >= rightCard.X && popupR.Right <= rightCard.Right,
+                    "export path popup stays cleanly aligned within rightCardRect");
+
+                // Narrow 600x420 layout: popup must stay inside rightCardRect and monitorFrame must not overlap exportPathBar
+                Render(f, 600, 420);
+                RectangleF narrowPopupR = (RectangleF)Get(f, "popupRect");
+                RectangleF narrowRightCard = (RectangleF)Get(f, "rightCardRect");
+                RectangleF narrowFrame = (RectangleF)Get(f, "monitorFrameRect");
+                RectangleF narrowPathBar = f.exportPathBarRect;
+                Check(narrowPopupR.X >= narrowRightCard.X && narrowPopupR.Right <= narrowRightCard.Right
+                    && narrowFrame.Bottom <= narrowPathBar.Y,
+                    "600x420 narrow layout clamps export popup inside rightCardRect without overlapping monitor frame and path bar");
+                Render(f);
+                popupR = (RectangleF)Get(f, "popupRect");
+
+                // Surface isolation: hovering or clicking the info card / disabled reset row or hovering behind popup must not leak hand cursor or close popup
+                int infoCardX = (int)Math.Round(popupR.X + popupR.Width * 0.5f + 8f);
+                int infoCardY = (int)Math.Round(popupR.Y + 26f + 8f);
+                int disabledResetY = (int)Math.Round(popupR.Bottom - 20f + 8f);
+                MouseMove(f, infoCardX, infoCardY);
+                Check(f.Cursor == Cursors.Default && Str(f, "hoverId") == "",
+                    "hovering export popup info card keeps default cursor and does not bleed through");
+                MouseDown(f, infoCardX, infoCardY); MouseUp(f, infoCardX, infoCardY);
+                Check((bool)Get(f, "popupOpen"), "clicking non-interactive popup info card keeps export popup open");
+                MouseMove(f, infoCardX, disabledResetY);
+                Check(f.Cursor == Cursors.Default && Str(f, "hoverId") == "",
+                    "hovering disabled 恢复默认路径 row keeps default cursor");
+                MouseDown(f, infoCardX, disabledResetY); MouseUp(f, infoCardX, disabledResetY);
+                Check((bool)Get(f, "popupOpen"), "clicking disabled 恢复默认路径 row keeps export popup open");
+                RectangleF clearBtn = Zone(f, "wireClear");
+                MouseMove(f, Px(clearBtn, false), Px(clearBtn, true));
+                Check(f.Cursor == Cursors.Default, "hovering background button while popup is open does not show hand cursor");
+
+                // Mouse-up semantics: pressing down on popupExportSetDir must NOT launch picker inside WM_LBUTTONDOWN; dragging off cancels cleanly
+                int pickCalls = 0;
+                string seenInitial = null;
+                f.TestPickExportFolder = delegate(string init) { pickCalls++; seenInitial = init; return null; };
+                RectangleF setDirZone = Zone(f, "popupExportSetDir");
+                MouseDown(f, Px(setDirZone, false), Px(setDirZone, true));
+                Check(pickCalls == 0 && (bool)Get(f, "popupOpen") && Str(f, "pressedId") == "popupExportSetDir",
+                    "MouseDown on popupExportSetDir only marks pressed state and never launches modal dialog before MouseUp");
+                MouseUp(f, infoCardX, infoCardY);
+                Check(pickCalls == 0 && (bool)Get(f, "popupOpen"),
+                    "dragging off popupExportSetDir before MouseUp safely cancels without opening folder picker");
+
+                // Cancel folder picker on normal click (MouseDown + MouseUp) leaves default unchanged
+                Click(f, "popupExportSetDir");
+                Render(f);
+                Check(pickCalls == 1 && !(bool)Get(f, "popupOpen") && !f.HasCustomMotionLogExportDir && !String.IsNullOrEmpty(seenInitial) && Directory.Exists(seenInitial),
+                    "canceling folder picker closes popup and keeps default export path intact");
+
+                // Pick custom folder with Chinese chars & spaces via dropdown menu
+                f.TestPickExportFolder = delegate(string init) { return customDirA + @"\"; };
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                Click(f, "popupExportSetDir");
+                Render(f);
+                Check(f.HasCustomMotionLogExportDir && f.EffectiveMotionLogExportDir == customDirA && !(bool)Get(f, "feedbackError"),
+                    "picking custom folder via dropdown updates default export path and normalizes trailing slash");
+
+                // Verify persistence file written and preserves unrelated keys
+                string cfgText = File.ReadAllText(configFile, Encoding.UTF8);
+                Check(cfgText.Contains("other_pref=keep_value") && cfgText.Contains("motion_log_export_dir=" + customDirA),
+                    "settings.ini persists custom export dir while preserving unrelated preferences");
+
+                // Record one motion run and click main export button -> writes files into customDirA
+                Feed(f, "M,START,0,10000,19070,9070,1910");
+                Feed(f, "M,DONE,620,19069,1,0,REACHED");
+                Feed(f, "T,2139,19069,19070,IDLE,TARGET_REACHED,NONE,0,3,50000,90,15,660,0,8,6,0,249,3000,75,0,80");
+                Render(f);
+                Click(f, "exportMotionLog");
+                Check(!String.IsNullOrEmpty(f.LastExportedMotionLogMdPath)
+                    && String.Equals(Path.GetDirectoryName(f.LastExportedMotionLogMdPath), customDirA, StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(f.LastExportedMotionLogMdPath)
+                    && File.Exists(f.LastExportedMotionLogCsvPath),
+                    "clicking exportMotionLog writes .md and .csv into the configured custom default directory");
+
+                // Open export directory action creates missing directory before launching explorer hook
+                string newOpenDir = Path.Combine(tempRoot, "CreatedOnOpen", "Nested");
+                Check(f.SetDefaultMotionLogExportDir(newOpenDir) && !Directory.Exists(newOpenDir),
+                    "setting a not-yet-created valid custom path succeeds without prematurely creating it");
+                string openedDir = null;
+                f.TestOpenFolder = delegate(string dir) { openedDir = dir; };
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                Check(HasZone(f, "popupExportResetDir"), "reset menu item becomes enabled when custom default path is active");
+                Click(f, "popupExportOpenDir");
+                Check(openedDir == newOpenDir && Directory.Exists(newOpenDir) && !(bool)Get(f, "popupOpen"),
+                    "clicking 打开导出目录 creates missing directory and invokes explorer hook with active custom dir");
+
+                // Opening an export path that was later replaced by a regular file fails gracefully without invoking explorer hook
+                openedDir = null;
+                f.CustomMotionLogExportDir = dummyFile;
+                f.OpenDefaultMotionLogExportDir();
+                Check(openedDir == null && (bool)Get(f, "feedbackError"),
+                    "OpenDefaultMotionLogExportDir fails gracefully when target path is a file instead of a folder");
+                f.CustomMotionLogExportDir = newOpenDir;
+
+                // Clicking bottom exportPathBar switches directly to customDirB
+                f.TestPickExportFolder = delegate(string init) { return customDirB; };
+                Render(f);
+                Click(f, "exportPathBar");
+                Check(f.EffectiveMotionLogExportDir == customDirB, "clicking bottom exportPathBar updates default export directory");
+
+                // Ctrl+L closes open export popup and respects updated customDirB
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                KeyDown(f, Keys.Control | Keys.L);
+                Check(!(bool)Get(f, "popupOpen")
+                    && String.Equals(Path.GetDirectoryName(f.LastExportedMotionLogMdPath), customDirB, StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(f.LastExportedMotionLogMdPath),
+                    "Ctrl+L shortcut dismisses open export popup and exports into updated custom default directory");
+
+                // Reject file path or invalid path without clobbering existing customDirB
+                Check(!f.SetDefaultMotionLogExportDir(dummyFile) && (bool)Get(f, "feedbackError") && f.EffectiveMotionLogExportDir == customDirB,
+                    "selecting an existing file path is rejected and preserves previous valid export directory");
+                Check(!f.SetDefaultMotionLogExportDir(@"C:\Bad\*Path") && (bool)Get(f, "feedbackError") && f.EffectiveMotionLogExportDir == customDirB,
+                    "invalid wildcard path is rejected and preserves previous valid export directory");
+                Check(!f.SetDefaultMotionLogExportDir(@"C:\Logs\CON") && (bool)Get(f, "feedbackError") && f.EffectiveMotionLogExportDir == customDirB,
+                    "Windows reserved DOS device path is rejected and preserves previous valid export directory");
+
+                // Escape safety: closes popup when IDLE without STOP, sends STOP when moveAckPending or actively moving
+                writes.Clear();
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                KeyDown(f, Keys.Escape);
+                Check(!(bool)Get(f, "popupOpen") && writes.Count == 0,
+                    "Escape dismisses export path popup without sending STOP while idle");
+
+                Set(f, "moveAckPending", true);
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                KeyDown(f, Keys.Escape);
+                Check(!(bool)Get(f, "popupOpen") && writes.Contains("STOP"),
+                    "Escape during pending MOVE ack immediately triggers EmergencyStop even while export popup is open");
+
+                writes.Clear();
+                Set(f, "jogHeld", true);
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                KeyDown(f, Keys.Escape);
+                Set(f, "jogHeld", false);
+                Check(!(bool)Get(f, "popupOpen") && writes.Contains("STOP"),
+                    "Escape while jog is held immediately triggers EmergencyStop even while export popup is open");
+
+                writes.Clear();
+                Feed(f, Frame(2010, 14500, 19070, "MOVE", "OK", "NONE", 312, 3, 50000, 90, 15, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+                Render(f);
+                Click(f, "exportMotionLogMenu");
+                Render(f);
+                KeyDown(f, Keys.Escape);
+                Check(!(bool)Get(f, "popupOpen") && writes.Contains("STOP"),
+                    "Escape during active MOVE immediately triggers EmergencyStop even while export popup is open");
+            }
+
+            // 6) Fresh MainForm instance reloads persisted customDirB from settings.ini, then resets cleanly
+            using (MainForm f2 = new MainForm(false, true))
+            {
+                f2.UserConfigFilePath = configFile;
+                f2.LoadUserPreferences();
+                Check(f2.HasCustomMotionLogExportDir && f2.EffectiveMotionLogExportDir == customDirB,
+                    "fresh MainForm reloads persisted default export path from settings.ini");
+
+                // Reset via popup menu item
+                f2.SwitchDrawer(2);
+                Render(f2);
+                Click(f2, "exportMotionLogMenu");
+                Render(f2);
+                Click(f2, "popupExportResetDir");
+                Check(!f2.HasCustomMotionLogExportDir
+                    && String.Equals(f2.EffectiveMotionLogExportDir, MainForm.DefaultMotionLogExportDir, StringComparison.OrdinalIgnoreCase),
+                    "clicking 恢复默认路径 clears custom path back to default logs folder");
+
+                // Selecting default logs directory explicitly (different case + trailing slash) normalizes to default mode
+                Check(f2.SetDefaultMotionLogExportDir(MainForm.DefaultMotionLogExportDir.ToUpperInvariant() + @"\")
+                    && !f2.HasCustomMotionLogExportDir,
+                    "explicitly picking default logs directory normalizes to default (non-custom) state");
+            }
+
+            // 7) Reloading after reset stays default and still preserves unrelated keys; corrupted config handled safely
+            using (MainForm f3 = new MainForm(false, true))
+            {
+                f3.UserConfigFilePath = configFile;
+                f3.LoadUserPreferences();
+                string cfgAfterReset = File.ReadAllText(configFile, Encoding.UTF8);
+                Check(!f3.HasCustomMotionLogExportDir && cfgAfterReset.Contains("other_pref=keep_value"),
+                    "reloading after reset stays on default logs dir and keeps unrelated keys intact");
+
+                // Reloading a corrupted config resets an active in-memory custom path back to safe default
+                f3.CustomMotionLogExportDir = customDirA;
+                File.WriteAllText(configFile, "motion_log_export_dir=" + dummyFile + "\n", Encoding.UTF8);
+                f3.LoadUserPreferences();
+                Check(!f3.HasCustomMotionLogExportDir,
+                    "corrupted config pointing to a file resets active custom path back to default cleanly on load");
+
+                f3.CustomMotionLogExportDir = customDirA;
+                File.WriteAllText(configFile, "motion_log_export_dir=C:\\Logs\\CON\n", Encoding.UTF8);
+                f3.LoadUserPreferences();
+                Check(!f3.HasCustomMotionLogExportDir,
+                    "corrupted config containing reserved DOS device name resets back to default cleanly on load");
+
+                // Non-snapshot MainForm resolves config under %LocalAppData%\StrokeLink\settings.ini
+                using (MainForm fLive = new MainForm(true, false))
+                {
+                    string resolved = (string)Call(fLive, "ResolveUserConfigPath");
+                    Check(!String.IsNullOrEmpty(resolved) && resolved.EndsWith(@"StrokeLink\settings.ini", StringComparison.OrdinalIgnoreCase),
+                        "non-snapshot MainForm resolves user config path to %LocalAppData%\\StrokeLink\\settings.ini");
+                }
+
+                // Unwritable config path (pointing to an existing directory) warns without crashing
+                f3.UserConfigFilePath = tempRoot;
+                Check(f3.SetDefaultMotionLogExportDir(customDirA) && f3.EffectiveMotionLogExportDir == customDirA && (bool)Get(f3, "feedbackError"),
+                    "unwritable settings.ini warns gracefully while still updating current session export dir");
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    private static void AuditFixes109Tests()
+    {
+        Section("1.0.9 audit fixes: moveAck safety / monitor wheel / jogLock fault & limit / stale M-trace / limit=0 HUD / ring overflow");
+
+        // 1) [HOST-10] Stale IDLE + TARGET_REACHED telemetry must NOT disarm moveAckPending; MOVE/SETTLE or MOVE_ACCEPTED does.
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, Frame(2000, 28400, 28400, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 50000, 90, 20, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            SetText(f, "target", "35.00");
+            Render(f);
+            Click(f, "move");
+            Check((bool)Get(f, "moveAckPending"), "sending MOVE arms moveAckPending");
+            Feed(f, Frame(2000, 28400, 28400, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 50000, 90, 20, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Check((bool)Get(f, "moveAckPending"), "in-flight stale IDLE+TARGET_REACHED frame does NOT disarm moveAckPending");
+            // [HOST-4] Stale M,DONE during moveAckPending before M,START must NOT close the new run.
+            Feed(f, "M,DONE,950,28400,0,0,REACHED");
+            object activeRun = Get(f, "activeMotionRun");
+            Check(activeRun != null && !(bool)Get(activeRun, "Completed"), "stale M,DONE arriving before M,START during moveAckPending does not close the new run");
+            Feed(f, "A,OK,MOVE_ACCEPTED");
+            Check(!(bool)Get(f, "moveAckPending"), "A,OK,MOVE_ACCEPTED disarms moveAckPending");
+        }
+
+        // 2) [HOST-1] Monitor wheel direction (+120 scrolls up into history, -120 returns toward live bottom) & hit-area gating.
+        using (MainForm f = new MainForm(true, true))
+        {
+            f.drawerIndex = 2;
+            StringBuilder many = new StringBuilder();
+            for (int i = 0; i < 60; i++) many.AppendLine("12:00:00.000  RX  FRAME_" + i);
+            Set(f, "wireSnapshot", many.ToString());
+            Render(f);
+            Check((int)Get(f, "monitorMaxBack") > 10 && (int)Get(f, "monitorScrollBack") == 0, "monitor starts at live bottom with positive scrollback capacity");
+            RectangleF leftCard = (RectangleF)Get(f, "leftCardRect");
+            Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, Px(leftCard, false), Px(leftCard, true), 120));
+            Check((int)Get(f, "monitorScrollBack") == 0 && !f.MonitorPaused, "mouse wheel on left card does not scroll or pause the serial monitor");
+            RectangleF monRect = (RectangleF)Get(f, "monitorFrameRect");
+            Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, Px(monRect, false), Px(monRect, true), 120));
+            int backUp = (int)Get(f, "monitorScrollBack");
+            Check(backUp == 3 && f.MonitorPaused, "scrolling UP (+120) inside monitorFrameRect scrolls back into history and pauses live follow");
+            Call(f, "OnCanvasMouseWheel", f, new MouseEventArgs(MouseButtons.None, 0, Px(monRect, false), Px(monRect, true), -120));
+            Check((int)Get(f, "monitorScrollBack") == 0, "scrolling DOWN (-120) returns toward latest frames");
+        }
+
+        // 3) [HOST-2] jogLocked unlocks automatically on fault (preserving fault message, no extra STOP) and on hitting endpoint limit.
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, IdleFrame());
+            Call(f, "BeginJog", "JOG EXTEND");
+            f.EngageJogLock("jogExtend");
+            int writesBefore = log.Count;
+            Feed(f, Frame(2000, 28400, -1, "IDLE", "OK", "OVERCURRENT", 700, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Check(!f.jogLocked && Get(f, "jogCommand") == null && log.Count == writesBefore && Str(f, "feedbackText").Contains("过流"),
+                "fault during jogLocked immediately unlocks without sending extra STOP or clobbering fault message");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, IdleFrame());
+            Call(f, "BeginJog", "JOG EXTEND");
+            f.EngageJogLock("jogExtend");
+            Feed(f, Frame(3300, 49500, -1, "JOG_EXT", "OK", "NONE", 40, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Check(f.jogLocked, "jogLocked remains active while board reports JOG_EXT");
+            Feed(f, Frame(3345, 49820, -1, "IDLE", "OK", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Check(!f.jogLocked && Get(f, "jogCommand") == null && Str(f, "feedbackText").Contains("限位"),
+                "jogLocked automatically unlocks when board stops at endpoint limit and returns to IDLE");
+        }
+
+        // 4) [HOST-8] limit == 0 with OVERCURRENT renders danger accent on Current HUD card, not green.
+        using (MainForm f = new MainForm(false, true))
+        {
+            f.TestConnected = true;
+            Feed(f, Frame(2000, 28400, 35000, "IDLE", "OK", "OVERCURRENT", 0, 3, 50000, 90, 500, 0, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            CanvasTheme th = (CanvasTheme)Get(f, "theme");
+            MethodInfo hudMethod = typeof(MainForm).GetMethod("GetChannelHudState", Flags);
+            object[] args = new object[] { 3, null, null, null, null, null, null, null, null, null, null };
+            hudMethod.Invoke(f, args);
+            Check((Color)args[2] == th.Danger && (bool)args[10] && (string)args[3] == "故障",
+                "OVERCURRENT with currentLimitMa == 0 highlights Current HUD card in danger red with fault cap tag");
+        }
+
+        // 5) [HOST-11] SerialRingBuffer drops whole oldest line on newline overflow; LIMIT > 825 emits ADC saturation warning.
+        {
+            SerialRingBuffer rb = new SerialRingBuffer(6000);
+            byte[] lineBytes = Encoding.ASCII.GetBytes(new string('A', 99) + "\n");
+            for (int i = 0; i < 65; i++) rb.Append(lineBytes, 0, lineBytes.Length);
+            string first;
+            Check(rb.TryReadLine(out first) && first != null && first.Length == 99,
+                "SerialRingBuffer overflow drops complete oldest line cleanly without shearing its header");
+        }
+        using (MainForm f = new MainForm(false, true))
+        {
+            List<string> log = new List<string>();
+            f.TestConnected = true; f.TestWrite = delegate(string cmd) { log.Add(cmd); };
+            Feed(f, IdleFrame());
+            SetText(f, "limit", "1000");
+            Call(f, "ApplySettings", false);
+            Check(Str(f, "toastText").Contains("825 mA"), "setting LIMIT > 825 mA notifies user about the ~825 mA ADC ceiling backstop");
         }
     }
 

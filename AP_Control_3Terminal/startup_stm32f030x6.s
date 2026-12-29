@@ -85,8 +85,7 @@ LoopFillZerobss:
   cmp r2, r4
   bcc FillZerobss
 
-/* Call static constructors */
-  bl __libc_init_array
+/* Pure C project without static constructors; skip __libc_init_array to save Flash. */
 /* Call the application's entry point.*/
   bl main
 

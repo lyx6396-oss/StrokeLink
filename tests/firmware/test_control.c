@@ -698,6 +698,79 @@ static void test_backlash_and_fluctuation_immunity(void)
     puts("PASS 1 ms predictive brake, direction-adaptive coast, backlash breakaway and <10 mm glitch immunity");
 }
 
+static void test_safety_hardening_1_0_9(void)
+{
+    memset(flash_page, 0xff, sizeof(flash_page));
+    memset(&hadc, 0, sizeof(hadc));
+    ticks = 50000U;
+    hadc.position = 2000U;
+    hadc.current = 0U;
+    mock_rcc.CSR = 0U;
+    Control_Init();
+    expect_wire("A,OK,BOOT\r\n");
+    command("SET TRACE 0", "A,OK,TRACE_SET\r\n");
+    command("CAL_SET 0 1000", "A,OK,CAL_SET\r\n");
+    command("CAL_SET 50 3000", "A,OK,CAL_SET\r\n");
+    ticks += 10U;
+    Control_Task();
+    drain_tx(); wire[0] = '\0';
+
+    /* [FW-1] Idle UART noise error must NOT swallow the next STOP or PING command. */
+    Control_UartRxErrorFromIsr();
+    ProcessUart();
+    expect_wire("A,ERR,UART_RX_OVERFLOW\r\n");
+    command("STOP", "A,OK,STOPPED\r\n");
+    command("PING", "A,OK,READY_3PIN_V8\r\n");
+
+    /* [FW-7] LIMIT > 825 mA (e.g. 1000 mA) still trips FAULT_OVERCURRENT on ADC rail saturation (>=4090). */
+    command("SET LIMIT 1000", "A,OK,LIMIT_SET\r\n");
+    command("SET OVERCURRENT_CONFIRM 0", "A,OK,OVERCURRENT_CONFIRM_SET\r\n");
+    command("JOG EXTEND", "A,OK,JOG_EXTEND\r\n");
+    ticks += 10U; Control_Task();
+    ticks += 90U; Control_Task();
+    assert(g_driveOutputActive);
+    hadc.current = 4095U;
+    ticks += 10U; Control_Task();
+    assert(g_fault == FAULT_OVERCURRENT && !g_driveOutputActive);
+    drain_tx(); wire[0] = '\0';
+    command("CLEAR_FAULT", "A,OK,FAULT_CLEARED\r\n");
+
+    /* [FW-4] Low-current board (LIMIT 116 mA -> stall threshold 87 mA) trips FAULT_STALL at ~90 mA after 600 ms. */
+    hadc.current = 0U;
+    command("SET LIMIT 116", "A,OK,LIMIT_SET\r\n");
+    command("SET OVERCURRENT_CONFIRM 80", "A,OK,OVERCURRENT_CONFIRM_SET\r\n");
+    ticks += 10U; Control_Task();
+    drain_tx(); wire[0] = '\0';
+    command("MOVE 40.000", "A,OK,MOVE_ACCEPTED\r\n");
+    /* 450 raw -> (450 * 3300 + 8190) / 16380 = 91 mA (>= 87 mA stall, < 116 mA limit). */
+    hadc.current = 450U;
+    for (int i = 0; i < 75; ++i) {
+        ticks += 10U;
+        Control_Task();
+        drain_tx(); wire[0] = '\0';
+        if (g_fault != FAULT_NONE) break;
+    }
+    assert(g_fault == FAULT_STALL && g_targetUm == 40000);
+    command("CLEAR_FAULT", "A,OK,FAULT_CLEARED\r\n");
+
+    /* [FW-8] CAL_MEASURE succeeds even when new sensor raw sits outside stale calibration +/-180 margin. */
+    hadc.current = 0U;
+    hadc.position = 500U; /* < 1000 - 180 = 820 -> !g_sensorValid under stale cal */
+    for (int i = 0; i < 12; ++i) {
+        ticks += 10U; Control_Task();
+        drain_tx(); wire[0] = '\0';
+    }
+    assert(!g_sensorValid && g_adcValid);
+    g_nextTelemetryTick = ticks + 2000U;
+    command("CAL_MEASURE 0", "");
+    for (int i = 0; i < 50; ++i) {
+        ticks += 10U; Control_Task();
+        if (i < 49) expect_wire("");
+    }
+    expect_wire("A,OK,CAL_MEASURED,0,500,500,500\r\n");
+    puts("PASS 1.0.9 safety hardening: idle UART error STOP safety, ADC saturation overcurrent, adaptive stall & stale-cal measure");
+}
+
 int main(void)
 {
     test_mm();
@@ -708,5 +781,6 @@ int main(void)
     test_adc_filter_and_sub_lsb();
     test_servo_positioning_and_trace();
     test_backlash_and_fluctuation_immunity();
+    test_safety_hardening_1_0_9();
     return 0;
 }

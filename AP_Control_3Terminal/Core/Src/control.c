@@ -47,8 +47,10 @@
 
 #ifdef __GNUC__
 #define CONTROL_NOINLINE __attribute__((noinline))
+#define CONTROL_BARRIER() __asm__ __volatile__("" ::: "memory")
 #else
 #define CONTROL_NOINLINE
+#define CONTROL_BARRIER() ((void)0)
 #endif
 
 #ifdef TEST_STM32F0XX_HAL_H
@@ -261,6 +263,7 @@ static uint8_t g_rxBuffer[UART_RX_BUFFER_SIZE];
 static volatile uint8_t g_rxHead;
 static volatile uint8_t g_rxTail;
 static volatile uint8_t g_rxOverflow;
+static uint8_t g_rxOverflowReportPending;
 static uint8_t g_rxLastWasCr;
 static uint8_t g_discardRxLine;
 static uint16_t g_positionRaw;
@@ -578,7 +581,7 @@ CONTROL_NOINLINE static uint8_t LoadLegacyParameters(void)
         v3->nearTargetDutyPercent > 100U)
     { return 0U; }
     g_parameters.nearTargetUm = (uint16_t)(v3->nearTargetTenth * UM_PER_LEGACY_TENTH);
-    g_parameters.nearTargetDutyPercent = (uint8_t)v3->nearTargetDutyPercent;
+    g_parameters.nearTargetDutyPercent = (uint8_t)(v3->nearTargetDutyPercent < 25U ? 25U : v3->nearTargetDutyPercent);
     g_parameters.startupProtectDelay10Ms = v3->startupProtectDelay10Ms;
     g_parameters.invertDirection = v3->invertDirection;
     mask = v3->calibrationMask;
@@ -749,7 +752,13 @@ CONTROL_NOINLINE static HAL_StatusTypeDef SaveParameters(void)
     FLASH->KEYR = FLASH_KEY1;
     FLASH->KEYR = FLASH_KEY2;
   }
-  if ((FLASH->CR & FLASH_CR_LOCK) != 0U || !FlashWaitReady())
+  if ((FLASH->CR & FLASH_CR_LOCK) != 0U)
+  {
+    return HAL_ERROR;
+  }
+  /* Wait until any prior operation finishes, then clear sticky PGERR/WRPRTERR before erasing. */
+  (void)FlashWaitReady();
+  if ((FLASH->SR & FLASH_SR_BSY) != 0U)
   {
     FLASH->CR |= FLASH_CR_LOCK;
     return HAL_ERROR;
@@ -882,6 +891,7 @@ void Control_UartTxFromIsr(void)
   }
   USART1->TDR = g_txBuffer[tail];
   tail = (uint8_t)(tail + 1U);
+  CONTROL_BARRIER();
   g_txTail = tail;
   if (tail == g_txHead)
   {
@@ -917,6 +927,7 @@ static void SendText(const char *text)
       }
     }
     g_txBuffer[head] = (uint8_t)*text++;
+    CONTROL_BARRIER();
     g_txHead = next;
     wrote = 1U;
   }
@@ -1192,12 +1203,12 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
   if (!burstPlausible)
   {
     g_predBrakeArmed = 0U;
+    g_brakeTrackActive = 0U;
     if (!g_filterInitialized || ++g_sensorInvalidCount >= SENSOR_INVALID_CONFIRM_TICKS)
     {
       g_sensorValid = 0U;
       g_positionUm = -1;
       g_targetReached = 0U;
-      g_captureCount = 0U;
     }
     return;
   }
@@ -1236,6 +1247,7 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
       {
         g_spikeRejectCount++;
         g_predBrakeArmed = 0U;
+        g_brakeTrackActive = 0U;
         medianQ8 = g_iirRawQ8;
       }
       else
@@ -1447,7 +1459,7 @@ static void StartMeasureCalibrationPoint(int32_t position)
     SendError("CAL_POINT_RANGE");
     return;
   }
-  if (g_mode != MODE_IDLE || g_fault != FAULT_NONE || !g_sensorValid ||
+  if (g_mode != MODE_IDLE || g_fault != FAULT_NONE ||
       g_positionRaw > SENSOR_RAW_MAX)
   {
     SendError("SENSOR_OR_MOTION");
@@ -1975,6 +1987,11 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
     g_targetUm = -1;
     g_fault = FAULT_NONE;
     g_overcurrentCount = 0U;
+    if (g_feedbackFaultLatched)
+    {
+      g_feedbackFaultLatched = 0U;
+      RefreshPosition();
+    }
     SendOk("FAULT_CLEARED");
   }
   else
@@ -2049,13 +2066,11 @@ static void ProcessUart(void)
 
   if (overflow)
   {
+    /* Only discard remainder of an already-started partial line; never swallow the next idle command (e.g. STOP). */
+    g_discardRxLine = (uint8_t)(g_rxLength > 0U ? 1U : 0U);
     g_rxLength = 0U;
     g_rxLastWasCr = 0U;
-    g_discardRxLine = 1U;
-    if (g_calListActive == 0U)
-    {
-      SendError("UART_RX_OVERFLOW");
-    }
+    g_rxOverflowReportPending = 1U;
   }
 
   if (g_calListActive != 0U)
@@ -2063,10 +2078,17 @@ static void ProcessUart(void)
     return;
   }
 
+  if (g_rxOverflowReportPending)
+  {
+    g_rxOverflowReportPending = 0U;
+    SendError("UART_RX_OVERFLOW");
+  }
+
   /* Bound parser/ACK work so continuous RX cannot starve ADC and protection. */
   while (g_rxTail != g_rxHead && budget-- != 0U)
   {
     uint8_t received = g_rxBuffer[g_rxTail];
+    CONTROL_BARRIER();
     g_rxTail = (uint8_t)((g_rxTail + 1U) & UART_RX_BUFFER_MASK);
     ProcessReceivedByte(received);
     if (received == '\r' || received == '\n') { break; }
@@ -2083,6 +2105,7 @@ void Control_UartRxByteFromIsr(uint8_t received)
   else
   {
     g_rxBuffer[g_rxHead] = received;
+    CONTROL_BARRIER();
     g_rxHead = next;
   }
 }
@@ -2187,12 +2210,14 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
     return;
   }
 
-  /* Ignore startup inrush only after PWM actually turns on. */
+  /* Ignore startup inrush only after PWM actually turns on.
+     Treat ADC current-sense saturation (>=4090) as overcurrent even if LIMIT exceeds the ~825 mA ADC ceiling. */
   if (g_driveOutputActive &&
       (uint32_t)(now - g_driveOutputStartTick) >=
         (uint32_t)g_parameters.startupProtectDelay10Ms * 10U)
   {
-    if (g_currentEstimateMa >= g_parameters.currentLimitMa)
+    if (g_currentEstimateMa >= g_parameters.currentLimitMa ||
+        (g_parameters.currentLimitMa > 0U && g_currentRaw >= 4090U))
     {
       if (++g_overcurrentCount >=
           (g_parameters.overCurrentConfirm10Ms == 0U ? 1U : g_parameters.overCurrentConfirm10Ms))
@@ -2390,7 +2415,11 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         int32_t approachVel = g_velocityUmPerTick * dirSign;
         uint32_t coastVel = (uint32_t)(approachVel > 10 ? approachVel : 10);
         uint32_t microCoastUm = (coastVel * g_brakeLeadQ4[dirIdx] + 8U) >> 4;
+        uint32_t waitMs = (uint32_t)(now - g_pulseStartTick);
+        uint16_t ramped = (uint16_t)g_pulseDuty + (uint16_t)((waitMs >> 6) * 4U);
         int32_t moved = (g_positionUm - g_prePulsePosUm) * dirSign;
+        if (ramped > 58U) { ramped = 58U; }
+        duty = ramped;
         if (moved < 0)
         {
           /* Track mechanical relaxation backwards so real gear engagement triggers immediately. */
@@ -2398,7 +2427,10 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         }
         else if (moved >= MICRO_BREAKAWAY_UM)
         {
+          /* Preserve ramped duty through the remaining follow-through ms and avoid biasing timed-pulse gain. */
           g_pulseBreakaway = 0U;
+          g_pulseDuty = (uint8_t)ramped;
+          g_lastPulseMs = 0U;
           if (rem <= (int32_t)microCoastUm)
           {
             EnterSettleMode(now, microCoastUm, error);
@@ -2409,13 +2441,6 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
             uint32_t stepVel = (uint32_t)(approachVel > 15 ? approachVel : 15);
             g_pulseEndTick = now + DivRoundClamp(extraUm * CONTROL_TICK_MS, stepVel, 2U, 45U);
           }
-        }
-        else
-        {
-          uint32_t waitMs = (uint32_t)(now - g_pulseStartTick);
-          uint16_t ramped = (uint16_t)g_pulseDuty + (uint16_t)((waitMs >> 6) * 4U);
-          if (ramped > 58U) { ramped = 58U; }
-          duty = ramped;
         }
       }
     }
@@ -2445,6 +2470,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
       if (inBrakeLead || (inTolerance && (!g_driveOutputActive || (approachVel < 6 && g_spikeRejectCount == 0U))))
       {
         g_predBrakeArmed = 0U;
+        g_brakeTrackActive = 0U;
         if (g_driveOutputActive && g_correctionCount == 0U && approachVel >= 8)
         {
           g_brakeTrackActive = 1U;
@@ -2462,6 +2488,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         if (++g_stopConfirmCount >= confirmNeeded)
         {
           g_predBrakeArmed = 0U;
+          g_brakeTrackActive = 0U;
           EnterSettleMode(now, brakeLeadUm, error);
           return;
         }
@@ -2481,6 +2508,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
           g_predBrakeArmed = 1U;
           g_predBrakeTick = now + delayMs;
           g_predBrakeLeadUm = (uint16_t)(brakeLeadUm > 65535U ? 65535U : brakeLeadUm);
+          g_brakeTrackActive = 0U;
           if (g_correctionCount == 0U && approachVel >= 8)
           {
             g_brakeTrackActive = 1U;
@@ -2492,6 +2520,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         else
         {
           g_predBrakeArmed = 0U;
+          g_brakeTrackActive = 0U;
         }
       }
 
@@ -2528,12 +2557,15 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
   }
   if (g_sensorValid)
   {
+    uint16_t stallCurrentMa = (uint16_t)((g_parameters.currentLimitMa * 3U) / 4U);
+    if (stallCurrentMa < 60U) { stallCurrentMa = 60U; }
+    if (stallCurrentMa > 400U) { stallCurrentMa = 400U; }
     if (PositionRawChanged(g_positionRaw, g_lastProgressRaw))
     {
       g_lastProgressRaw = g_positionRaw;
       g_lastProgressTick = now;
     }
-    else if (g_currentEstimateMa >= 400U && (uint32_t)(now - g_lastProgressTick) >= 600U)
+    else if (g_currentEstimateMa >= stallCurrentMa && (uint32_t)(now - g_lastProgressTick) >= 600U)
     {
       LatchFault(FAULT_STALL);
     }
@@ -2690,6 +2722,7 @@ void Control_Init(void)
   g_rxHead = 0U;
   g_rxTail = 0U;
   g_rxOverflow = 0U;
+  g_rxOverflowReportPending = 0U;
   g_rxLastWasCr = 0U;
   g_discardRxLine = 0U;
   g_txHead = 0U;
@@ -2766,7 +2799,7 @@ void Control_Task(void)
       g_adcValid = 1U;
       g_currentEstimateMa = (uint16_t)(((uint32_t)g_currentRaw * 3300U + 8190U) / 16380U);
       UpdateFilteredPosition(burstQ8, burstPlausible, burstChatter, now);
-      if (burstPlausible && g_mode == MODE_IDLE && burstRaw <= SENSOR_RAW_MAX)
+      if (g_mode == MODE_IDLE && burstRaw <= SENSOR_RAW_MAX)
       {
         g_captureSamples[g_captureIndex++] = burstRaw;
         if (g_captureIndex >= CAPTURE_SAMPLE_COUNT) { g_captureIndex = 0U; }

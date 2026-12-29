@@ -1,19 +1,20 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("StrokeLink")]
 [assembly: System.Reflection.AssemblyProduct("StrokeLink")]
 [assembly: System.Reflection.AssemblyDescription("StrokeLink 三端行程控制上位机")]
-[assembly: System.Reflection.AssemblyVersion("1.0.8.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.8.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.8")]
+[assembly: System.Reflection.AssemblyVersion("1.0.9.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.9.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.9")]
 
 namespace StrokeController
 {
     internal static class AppInfo
     {
-        internal const string Version = "1.0.8";
+        internal const string Version = "1.0.9";
     }
 
     internal static class Program
@@ -32,8 +33,13 @@ namespace StrokeController
                 int width = 1136, height = 696;
                 if (args.Length > snap + 3)
                 {
-                    Int32.TryParse(args[snap + 2], out width);
-                    Int32.TryParse(args[snap + 3], out height);
+                    int pw, ph;
+                    if (Int32.TryParse(args[snap + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out pw) &&
+                        Int32.TryParse(args[snap + 3], NumberStyles.Integer, CultureInfo.InvariantCulture, out ph) &&
+                        pw > 0 && ph > 0)
+                    {
+                        width = pw; height = ph;
+                    }
                 }
                 int drawer = Array.IndexOf(args, "--monitor") >= 0 ? 2 : Array.IndexOf(args, "--settings") >= 0 ? 1 : 0;
                 using (MainForm form = new MainForm(demo, true))
@@ -43,6 +49,7 @@ namespace StrokeController
                     if (Array.IndexOf(args, "--current") >= 0) form.SetSettingsGroup(2);
                     if (Array.IndexOf(args, "--fault-demo") >= 0) form.ApplyFaultPreviewState();
                     if (Array.IndexOf(args, "--dirty-demo") >= 0) form.ApplySettingsDirtyPreviewState();
+                    if (Array.IndexOf(args, "--export-popup-demo") >= 0) form.ApplyExportPopupPreviewState();
                     form.SavePreview(Path.GetFullPath(args[snap + 1]), Math.Max(600, width), Math.Max(420, height), drawer, light);
                 }
                 return;

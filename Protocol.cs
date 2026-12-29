@@ -62,11 +62,11 @@ namespace StrokeController
         {
             points = new List<CalibrationPoint>();
             string[] p = line.Split(','); int count, sign = 0;
-            if (p.Length < 2 || p[0] != "C" || !Int32.TryParse(p[1], out count) || count < 0 || count > capacity || p.Length != 2 + count * 2) return false;
+            if (p.Length < 2 || p[0] != "C" || !Int32.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out count) || count < 0 || count > capacity || p.Length != 2 + count * 2) return false;
             for (int i = 0; i < count; i++)
             {
                 int pos, raw;
-                if (!Int32.TryParse(p[2 + i * 2], out pos) || !Int32.TryParse(p[3 + i * 2], out raw) || pos < 0 || pos > span || raw < 0 || raw > 4095) return false;
+                if (!Int32.TryParse(p[2 + i * 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out pos) || !Int32.TryParse(p[3 + i * 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out raw) || pos < 0 || pos > span || raw < 0 || raw > 4095) return false;
                 if (i > 0)
                 {
                     int delta = raw - points[i - 1].Raw;

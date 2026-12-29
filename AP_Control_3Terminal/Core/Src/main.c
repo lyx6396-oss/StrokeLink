@@ -223,11 +223,27 @@ void SystemClock_Config(void)
   * @brief  This function is executed in case of error occurrence.
   * @retval None
   */
+void SafeDisableMotorOutputs(void)
+{
+  if ((RCC->APB1ENR & RCC_APB1ENR_TIM3EN) != 0U)
+  {
+    TIM3->CCR1 = 0U;
+    TIM3->CCR2 = 0U;
+    TIM3->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E);
+  }
+  if ((RCC->AHBENR & RCC_AHBENR_GPIOAEN) != 0U)
+  {
+    GPIOA->BSRR = (GPIO_PIN_6 | GPIO_PIN_7) << 16U;
+    GPIOA->MODER = (GPIOA->MODER & ~0x0000F000UL) | 0x00005000UL;
+  }
+}
+
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  SafeDisableMotorOutputs();
   while (1)
   {
   }

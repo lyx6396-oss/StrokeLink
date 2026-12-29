@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -39,9 +40,22 @@ namespace StrokeController
                 {
                     if (count >= buffer.Length)
                     {
-                        // 环形缓冲满：丢弃最旧字节并继续保留换行，交由 TryReadLine 处理超长行。
-                        head = (head + 1) % buffer.Length;
-                        count--;
+                        // 环形缓冲满：按整行丢弃最旧帧（推进至首个换行后），避免截断旧帧头部。
+                        int drop = -1;
+                        for (int k = 0; k < count; k++)
+                        {
+                            if (buffer[(head + k) % buffer.Length] == 10) { drop = k + 1; break; }
+                        }
+                        if (drop > 0)
+                        {
+                            head = (head + drop) % buffer.Length;
+                            count -= drop;
+                        }
+                        else
+                        {
+                            head = tail; count = 0;
+                            continue;
+                        }
                     }
                     buffer[tail] = b; tail = (tail + 1) % buffer.Length; count++;
                     continue;
@@ -228,9 +242,9 @@ namespace StrokeController
         private int lastKnownTargetUm = -1;
         private string lastFaultCode = "NONE";
         private bool protocolMismatch, syncedSettings, needList, listReceived, staleStopSent, demo, building = true, moveAckPending, clearFaultPending, serialError;
-        // 读取标定表状态机：连接后延迟 100ms 首读；350ms 未收完整回复自动重试最多 4 次；遥测自愈补读。
+        // 读取标定表状态机：连接后延迟 100ms 首读；750ms 未收完整回复自动重试最多 4 次（留足 249 点 261ms 传输余量）；遥测自愈补读。
         private const double CalListInitialDelayMs = 100.0;
-        private const double CalListRetryIntervalMs = 350.0;
+        private const double CalListRetryIntervalMs = 750.0;
         private const int CalListMaxRetries = 4;
         private const double CalListSelfHealCooldownMs = 1000.0;
         internal const float CalTableRowHeight = 29f;
@@ -261,11 +275,17 @@ namespace StrokeController
         private int rxFrames, txFrames, wireChars, wireVersion, shownWireVersion;
         private DateTime lastMonitorPaint = DateTime.MinValue;
         internal string wireSnapshot = "";
+        private string cachedWireSnapshotText = null;
+        private string[] cachedWireLines = new string[] { "没有真实串口帧。" };
+        private int cachedWireLineCount = 1;
         internal string monitorStatusText = "自动跟随最新收发。清空只移除画面上的日志。";
         private readonly List<MotionRunRecord> motionRuns = new List<MotionRunRecord>();
         private MotionRunRecord activeMotionRun;
         private int nextMotionRunId = 1;
         internal string CustomMotionLogExportDir = null;
+        internal string UserConfigFilePath = null;
+        internal Func<string, string> TestPickExportFolder = null;
+        internal Action<string> TestOpenFolder = null;
         internal string LastExportedMotionLogMdPath, LastExportedMotionLogCsvPath;
 
         // Derived presentation strings / colors refreshed in UpdateControls.
@@ -304,6 +324,7 @@ namespace StrokeController
         internal string confirmationClearRangeText = "";
         internal RectangleF clearCalModalRect = RectangleF.Empty;
         internal bool jogLocked;
+        private bool jogSawActiveState;
         internal string jogDraggingId = "";
         internal float jogDragStartX;
         internal float jogSlideProgress;
@@ -328,6 +349,7 @@ namespace StrokeController
             jogTimer.Interval = 100;
             jogTimer.Tick += delegate { if (Fresh && jogCommand != null) WriteCommand(jogCommand, false); else StopJog(); };
             building = false;
+            if (!snapshotMode) LoadUserPreferences();
             RefreshPorts();
             if (demoMode) SetDemo(true); else UpdateControls();
         }
@@ -475,7 +497,7 @@ namespace StrokeController
             CancelCommands(); device = null; lastKnownTargetUm = -1; lastFaultCode = "NONE"; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
             StopCalibrationListAutoRead();
             calListCooldownUntil = DateTime.MinValue;
-            jogLocked = false; jogDraggingId = ""; jogSlideProgress = 0f; jogLockAnimKind = ""; jogLockAnimId = "";
+            jogLocked = false; jogSawActiveState = false; jogDraggingId = ""; jogSlideProgress = 0f; jogLockAnimKind = ""; jogLockAnimId = "";
             moveAckPending = false; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false; clearFaultSawFaultTelemetryAfterRequest = false;
             clearFaultAlpha = 1f; clearFaultOffsetX = 0f; clearFaultRect = RectangleF.Empty;
             lock (serialRxLock) { serialSession++; serialRing.Clear(); }
@@ -492,13 +514,14 @@ namespace StrokeController
         }
         private void Disconnect(bool stop)
         {
-            jogTimer.Stop(); jogCommand = null; CancelCommands(); if (stop && Connected) WriteCommand("STOP", false);
-            if (serial != null)
+            jogTimer.Stop(); jogCommand = null; jogSawActiveState = false; CancelCommands(); if (stop && Connected) WriteCommand("STOP", false);
+            SerialPort sp;
+            lock (serialRxLock) { sp = serial; serial = null; }
+            if (sp != null)
             {
-                try { serial.DataReceived -= OnSerialDataReceived; } catch { }
-                try { serial.Close(); } catch { }
-                try { serial.Dispose(); } catch { }
-                serial = null;
+                try { sp.DataReceived -= OnSerialDataReceived; } catch { }
+                try { sp.Close(); } catch { }
+                try { sp.Dispose(); } catch { }
             }
             demo = false; TestConnected = false; serialError = false; ResetSession(); UpdateControls();
         }
@@ -1624,6 +1647,11 @@ namespace StrokeController
                 if (zeroWarnings.Length > 0) zeroWarnings.Append(" ");
                 zeroWarnings.Append("阈值为 0 mA 时，任何有效电流采样都会触发过流停机。");
             }
+            else if (limit > 825m)
+            {
+                if (zeroWarnings.Length > 0) zeroWarnings.Append(" ");
+                zeroWarnings.Append("当前电流 ADC 满量程估算约 825 mA，超过 825 mA 将在采样饱和时强制触发过流保护。");
+            }
             if (zeroWarnings.Length > 0) Notify(zeroWarnings.ToString(), true);
             if (!HasDraft)
             {
@@ -1740,12 +1768,14 @@ namespace StrokeController
             if (jogLocked) { UnlockJog(); return; }
             if (!Idle || Busy || device.Fault != "NONE" || device.Status == "ADC_ERROR" || jogCommand != null || confirmationActive) return;
             lastKnownTargetUm = -1;
+            jogSawActiveState = false;
             jogCommand = command; WriteCommand(command, true);
             if (jogCommand != null) jogTimer.Start(); UpdateControls();
         }
         private void StopJog()
         {
             jogTimer.Stop();
+            jogSawActiveState = false;
             if (jogLocked)
             {
                 string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
@@ -1761,6 +1791,7 @@ namespace StrokeController
         }
         internal void EmergencyStop()
         {
+            jogSawActiveState = false;
             if (jogLocked)
             {
                 string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
@@ -2032,6 +2063,14 @@ namespace StrokeController
                     lastKnownTargetUm = -1;
                 if (next.Fault != "NONE")
                 {
+                    if (jogLocked || jogCommand != null || jogHeld)
+                    {
+                        string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
+                        bool wasLocked = jogLocked;
+                        jogTimer.Stop(); jogCommand = null; jogHeld = false; jogLocked = false; jogSawActiveState = false;
+                        jogDraggingId = ""; jogSlideProgress = 0f;
+                        if (wasLocked) StartJogLockAnimation(lid, "unlock");
+                    }
                     if (lastFaultCode != next.Fault)
                     {
                         moveAckPending = false;
@@ -2043,11 +2082,28 @@ namespace StrokeController
                         clearFaultFadeActive = false; clearFaultHidden = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f;
                         Feedback("下位机反馈硬件故障仍未解除，请检查原因后重试。", true);
                     }
-                    if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = true;
                 }
-                else if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = false;
+                else
+                {
+                    if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = false;
+                    if (jogLocked)
+                    {
+                        if (next.State == "JOG_EXT" || next.State == "JOG_RET")
+                        {
+                            jogSawActiveState = true;
+                        }
+                        else if (jogSawActiveState && next.State == "IDLE")
+                        {
+                            string lid = jogCommand == "JOG EXTEND" ? "jogExtend" : "jogRetract";
+                            jogTimer.Stop(); jogCommand = null; jogHeld = false; jogLocked = false; jogSawActiveState = false;
+                            jogDraggingId = ""; jogSlideProgress = 0f;
+                            StartJogLockAnimation(lid, "unlock");
+                            Feedback("已到达点动限位，连续点动已自动解除。", false);
+                        }
+                    }
+                }
                 lastFaultCode = next.Fault;
-                if (moveAckPending && (next.State == "MOVE" || next.State == "SETTLE" || next.Status == "TARGET_REACHED"))
+                if (moveAckPending && (next.State == "MOVE" || next.State == "SETTLE"))
                 { moveAckPending = false; Feedback("控制板已进入目标运动流程，正在根据位置反馈闭环控制。", false); }
                 if (!syncedSettings)
                 {
@@ -2625,6 +2681,7 @@ namespace StrokeController
         private void AskInDrawer(string title, string text, string verb, bool danger, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            ClosePopup();
             confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false; confirmationClearModalActive = false;
             confirmationTitle = title; confirmationText = text; confirmationVerb = verb; confirmationDanger = danger;
             confirmationAnswer = answer; confirmationMeasureAnswer = null;
@@ -2635,6 +2692,7 @@ namespace StrokeController
         private void AskClearCalibrationModal(int effectiveCount, string rangeText, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            ClosePopup();
             confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = false; confirmationClearModalActive = true;
             confirmationClearPointCount = effectiveCount;
             confirmationClearRangeText = rangeText ?? "";
@@ -2650,6 +2708,7 @@ namespace StrokeController
         private void AskOverwriteConfirmation(int position, int oldAdc, int newAdc, string text, Action<DialogResult> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            ClosePopup();
             confirmationActive = true; confirmationMeasureActive = false; confirmationOverwriteActive = true; confirmationClearModalActive = false;
             confirmationPositionUm = position; confirmationOldAdc = oldAdc; confirmationNewAdc = newAdc;
             confirmationTitle = "覆盖已有标定点？"; confirmationText = text; confirmationVerb = "确认覆盖"; confirmationDanger = false;
@@ -2660,6 +2719,7 @@ namespace StrokeController
         private void AskMeasurementConfirmation(int measuredUm, int raw, int low, int high, Action<DialogResult, decimal> answer)
         {
             if (confirmationActive) FinishConfirmation(DialogResult.Cancel);
+            ClosePopup();
             confirmationActive = true;
             confirmationOverwriteActive = false;
             confirmationClearModalActive = false;
@@ -2814,7 +2874,7 @@ namespace StrokeController
             };
             if (startRaw >= 0) { run.MinRaw = startRaw; run.MaxRaw = startRaw; }
             motionRuns.Add(run);
-            while (motionRuns.Count > 100) motionRuns.RemoveAt(0);
+            while (motionRuns.Count > 500) motionRuns.RemoveAt(0);
             activeMotionRun = run;
             return run;
         }
@@ -2925,6 +2985,7 @@ namespace StrokeController
 
             MotionRunRecord cur = activeMotionRun;
             if (cur == null || cur.Completed) return;
+            if (!cur.SawFirmwareTrace && moveAckPending) return;
             cur.SawFirmwareTrace = true;
 
             if (tag == "NEAR" && p.Length >= 7)
@@ -3201,8 +3262,426 @@ namespace StrokeController
             return value;
         }
 
+        private const string PrefKeyMotionLogExportDir = "motion_log_export_dir";
+
+        internal static string DefaultMotionLogExportDir
+        {
+            get
+            {
+                string raw = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs");
+                string normalized;
+                return TryNormalizeExportDirectoryPath(raw, out normalized) ? normalized : raw;
+            }
+        }
+
+        internal bool HasCustomMotionLogExportDir
+        {
+            get { return !String.IsNullOrWhiteSpace(CustomMotionLogExportDir); }
+        }
+
+        internal string EffectiveMotionLogExportDir
+        {
+            get
+            {
+                if (!String.IsNullOrWhiteSpace(CustomMotionLogExportDir))
+                {
+                    string normalized;
+                    if (TryNormalizeExportDirectoryPath(CustomMotionLogExportDir, out normalized))
+                        return normalized;
+                    return CustomMotionLogExportDir.Trim();
+                }
+                return DefaultMotionLogExportDir;
+            }
+        }
+
+        private const int MaxExportDirLength = 215;
+
+        private static bool IsReservedWindowsDeviceName(string segment)
+        {
+            if (String.IsNullOrEmpty(segment)) return false;
+            string s = segment.TrimEnd(' ', '.');
+            int dot = s.IndexOf('.');
+            if (dot >= 0) s = s.Substring(0, dot);
+            if (s.Length < 3 || s.Length > 4) return false;
+            string upper = s.ToUpperInvariant();
+            if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL") return true;
+            if (upper.Length == 4 && (upper.StartsWith("COM", StringComparison.Ordinal) || upper.StartsWith("LPT", StringComparison.Ordinal)))
+            {
+                char d = upper[3];
+                if (d >= '1' && d <= '9') return true;
+            }
+            return false;
+        }
+
+        private static bool IsValidDirectorySegment(string segment, char[] invalidFileChars)
+        {
+            if (String.IsNullOrWhiteSpace(segment)) return false;
+            if (segment.Trim('.').Length == 0) return false;
+            if (segment.IndexOfAny(invalidFileChars) >= 0) return false;
+            if (IsReservedWindowsDeviceName(segment)) return false;
+            return true;
+        }
+
+        internal static bool TryNormalizeExportDirectoryPath(string raw, out string normalized)
+        {
+            normalized = null;
+            if (String.IsNullOrWhiteSpace(raw)) return false;
+            string trimmed = raw.Trim();
+            if (trimmed.IndexOf('\r') >= 0 || trimmed.IndexOf('\n') >= 0 || trimmed.IndexOf('\0') >= 0) return false;
+            if (trimmed.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return false;
+            if (trimmed.IndexOf('*') >= 0 || trimmed.IndexOf('?') >= 0) return false;
+
+            bool isDrive = trimmed.Length >= 3
+                && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z'))
+                && trimmed[1] == ':'
+                && (trimmed[2] == '\\' || trimmed[2] == '/');
+            bool isUnc = trimmed.StartsWith("\\\\", StringComparison.Ordinal) && !trimmed.StartsWith("\\\\\\", StringComparison.Ordinal);
+            if (!isDrive && !isUnc) return false;
+            if (isDrive && trimmed.IndexOf(':', 2) >= 0) return false;
+            char[] invalidFileChars = Path.GetInvalidFileNameChars();
+            string rawBody = isDrive ? trimmed.Substring(3) : trimmed.Substring(2);
+            string[] rawSegs = rawBody.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < rawSegs.Length; i++)
+            {
+                string rs = rawSegs[i];
+                if (String.IsNullOrWhiteSpace(rs)) return false;
+                if (rs == "." || rs == "..") continue;
+                if (!IsValidDirectorySegment(rs, invalidFileChars)) return false;
+            }
+            if (isUnc)
+            {
+                if (trimmed.IndexOf(':') >= 0) return false;
+                if (trimmed.Length >= 4 && (trimmed[2] == '.' || trimmed[2] == '?') && (trimmed[3] == '\\' || trimmed[3] == '/'))
+                    return false;
+                if (rawSegs.Length < 2) return false;
+                if (!IsValidDirectorySegment(rawSegs[0], invalidFileChars) || !IsValidDirectorySegment(rawSegs[1], invalidFileChars))
+                    return false;
+            }
+
+            try
+            {
+                string full = Path.GetFullPath(trimmed);
+                if (full.StartsWith("\\\\\\", StringComparison.Ordinal)
+                    || full.StartsWith("\\\\.\\", StringComparison.Ordinal)
+                    || full.StartsWith("\\\\?\\", StringComparison.Ordinal))
+                    return false;
+                string root = Path.GetPathRoot(full) ?? "";
+                while (full.Length > root.Length && (full.EndsWith("\\", StringComparison.Ordinal) || full.EndsWith("/", StringComparison.Ordinal)))
+                    full = full.Substring(0, full.Length - 1);
+                if (String.IsNullOrWhiteSpace(full) || full.Length > MaxExportDirLength) return false;
+                if (isUnc)
+                {
+                    if (!root.StartsWith("\\\\", StringComparison.Ordinal) || root.StartsWith("\\\\\\", StringComparison.Ordinal)) return false;
+                    string[] rootParts = root.Substring(2).Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (rootParts.Length < 2
+                        || !IsValidDirectorySegment(rootParts[0], invalidFileChars)
+                        || !IsValidDirectorySegment(rootParts[1], invalidFileChars))
+                        return false;
+                }
+                string rest = full.Length > root.Length ? full.Substring(root.Length) : "";
+                if (rest.Length > 0)
+                {
+                    string[] segs = rest.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < segs.Length; i++)
+                    {
+                        if (!IsValidDirectorySegment(segs[i], invalidFileChars)) return false;
+                    }
+                }
+                normalized = full;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static string ResolveExistingAncestorDirectory(string path)
+        {
+            if (!String.IsNullOrWhiteSpace(path))
+            {
+                string current = path.Trim();
+                try
+                {
+                    for (int depth = 0; depth < 32 && !String.IsNullOrEmpty(current); depth++)
+                    {
+                        if (Directory.Exists(current)) return current;
+                        string parent = Path.GetDirectoryName(current);
+                        if (String.IsNullOrEmpty(parent) || String.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                            break;
+                        current = parent;
+                    }
+                }
+                catch { }
+            }
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            if (!String.IsNullOrEmpty(baseDir) && Directory.Exists(baseDir)) return baseDir;
+            try
+            {
+                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (!String.IsNullOrEmpty(docs) && Directory.Exists(docs)) return docs;
+            }
+            catch { }
+            return "";
+        }
+
+        private string ResolveUserConfigPath()
+        {
+            if (!String.IsNullOrWhiteSpace(UserConfigFilePath)) return UserConfigFilePath.Trim();
+            if (snapshotMode) return null;
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!String.IsNullOrWhiteSpace(localAppData))
+                    return Path.Combine(Path.Combine(localAppData, "StrokeLink"), "settings.ini");
+            }
+            catch { }
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "StrokeLink.settings.ini");
+        }
+
+        internal void LoadUserPreferences()
+        {
+            string cfgPath = ResolveUserConfigPath();
+            if (String.IsNullOrEmpty(cfgPath)) return;
+            try
+            {
+                if (!File.Exists(cfgPath)) return;
+                string[] lines = File.ReadAllLines(cfgPath, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    if (String.IsNullOrWhiteSpace(line)) continue;
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("#", StringComparison.Ordinal) || trimmed.StartsWith(";", StringComparison.Ordinal)) continue;
+                    int eq = trimmed.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = trimmed.Substring(0, eq).Trim();
+                    string val = trimmed.Substring(eq + 1).Trim();
+                    if (String.Equals(key, PrefKeyMotionLogExportDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string normalized;
+                        if (String.IsNullOrEmpty(val))
+                        {
+                            CustomMotionLogExportDir = null;
+                        }
+                        else if (TryNormalizeExportDirectoryPath(val, out normalized) && !File.Exists(normalized))
+                        {
+                            CustomMotionLogExportDir = String.Equals(normalized, DefaultMotionLogExportDir, StringComparison.OrdinalIgnoreCase)
+                                ? null
+                                : normalized;
+                        }
+                        else
+                        {
+                            CustomMotionLogExportDir = null;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore corrupted/unreadable config files and keep safe defaults.
+            }
+        }
+
+        internal bool SaveUserPreferences(out string error)
+        {
+            error = null;
+            string cfgPath = ResolveUserConfigPath();
+            if (String.IsNullOrEmpty(cfgPath)) return true;
+            string tmpPath = null;
+            try
+            {
+                string cfgDir = Path.GetDirectoryName(cfgPath);
+                if (!String.IsNullOrEmpty(cfgDir)) Directory.CreateDirectory(cfgDir);
+
+                List<string> lines = new List<string>();
+                bool updated = false;
+                string storedVal = HasCustomMotionLogExportDir ? EffectiveMotionLogExportDir : "";
+                if (File.Exists(cfgPath))
+                {
+                    string[] existing = File.ReadAllLines(cfgPath, Encoding.UTF8);
+                    for (int i = 0; i < existing.Length; i++)
+                    {
+                        string line = existing[i];
+                        string trimmed = line.Trim();
+                        int eq = trimmed.IndexOf('=');
+                        if (eq > 0 && !trimmed.StartsWith("#", StringComparison.Ordinal) && !trimmed.StartsWith(";", StringComparison.Ordinal))
+                        {
+                            string key = trimmed.Substring(0, eq).Trim();
+                            if (String.Equals(key, PrefKeyMotionLogExportDir, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (!updated)
+                                {
+                                    lines.Add(PrefKeyMotionLogExportDir + "=" + storedVal);
+                                    updated = true;
+                                }
+                                continue;
+                            }
+                        }
+                        lines.Add(line);
+                    }
+                }
+                if (lines.Count == 0) lines.Add("# StrokeLink user preferences");
+                if (!updated) lines.Add(PrefKeyMotionLogExportDir + "=" + storedVal);
+
+                tmpPath = cfgPath + ".tmp." + Guid.NewGuid().ToString("N");
+                File.WriteAllLines(tmpPath, lines.ToArray(), new UTF8Encoding(false));
+                if (!MoveFileEx(tmpPath, cfgPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                {
+                    File.Copy(tmpPath, cfgPath, true);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (!String.IsNullOrEmpty(tmpPath))
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+            }
+        }
+
+        internal void ToggleExportPathPopup()
+        {
+            if (confirmationActive) return;
+            if (popupOpen && popupKind == "exportLog") ClosePopup();
+            else { popupKind = "exportLog"; rolePopupRow = -1; popupOpen = true; }
+            RequestFrame();
+        }
+
+        internal bool SetDefaultMotionLogExportDir(string directory)
+        {
+            string normalized;
+            if (!TryNormalizeExportDirectoryPath(directory, out normalized))
+            {
+                Feedback("默认导出路径无效，请选择有效的本地或网络文件夹。", true);
+                Notify("导出路径无效", true);
+                RequestFrame();
+                return false;
+            }
+            if (File.Exists(normalized))
+            {
+                Feedback("所选路径是文件而非文件夹，请重新选择目录。", true);
+                Notify("所选路径不是文件夹", true);
+                RequestFrame();
+                return false;
+            }
+            bool isDefault = String.Equals(normalized, DefaultMotionLogExportDir, StringComparison.OrdinalIgnoreCase);
+            CustomMotionLogExportDir = isDefault ? null : normalized;
+            string saveErr;
+            if (!SaveUserPreferences(out saveErr))
+            {
+                Feedback("已更新本次会话的默认导出路径，但写入配置失败：" + saveErr, true);
+                Notify("路径已生效（配置保存失败）", true);
+            }
+            else if (isDefault)
+            {
+                Feedback("已恢复默认日志导出路径：" + DefaultMotionLogExportDir, false);
+                Notify("已使用默认导出路径 (logs)", false);
+            }
+            else
+            {
+                Feedback("已设置默认日志导出路径：" + CustomMotionLogExportDir, false);
+                Notify("默认导出路径已保存", false);
+            }
+            RequestFrame();
+            return true;
+        }
+
+        internal void ResetDefaultMotionLogExportDir()
+        {
+            if (confirmationActive) return;
+            ClosePopup();
+            if (!HasCustomMotionLogExportDir)
+            {
+                Feedback("当前已是默认日志导出路径：" + DefaultMotionLogExportDir, false);
+                RequestFrame();
+                return;
+            }
+            CustomMotionLogExportDir = null;
+            string saveErr;
+            if (!SaveUserPreferences(out saveErr))
+            {
+                Feedback("已恢复本次会话的默认导出路径，但写入配置失败：" + saveErr, true);
+                Notify("已恢复默认路径（配置保存失败）", true);
+            }
+            else
+            {
+                Feedback("已恢复默认日志导出路径：" + DefaultMotionLogExportDir, false);
+                Notify("已恢复默认导出路径 (logs)", false);
+            }
+            RequestFrame();
+        }
+
+        internal void ChooseDefaultMotionLogExportDir()
+        {
+            if (confirmationActive) return;
+            ClosePopup();
+            FlushWindowFrameImmediately();
+            string initialDir = ResolveExistingAncestorDirectory(EffectiveMotionLogExportDir);
+            string picked;
+            bool cancelled = false;
+            string pickError = null;
+            if (TestPickExportFolder != null)
+            {
+                picked = TestPickExportFolder(initialDir);
+                cancelled = picked == null;
+            }
+            else
+            {
+                picked = PickFolderNative(initialDir, "选择运动日志默认导出路径", out cancelled, out pickError);
+            }
+            if (picked == null)
+            {
+                if (!cancelled && !String.IsNullOrEmpty(pickError))
+                {
+                    Feedback(pickError, true);
+                    Notify("导出路径无效", true);
+                }
+                RequestFrame();
+                return;
+            }
+            SetDefaultMotionLogExportDir(picked);
+        }
+
+        internal void OpenDefaultMotionLogExportDir()
+        {
+            if (confirmationActive) return;
+            ClosePopup();
+            FlushWindowFrameImmediately();
+            string dir = EffectiveMotionLogExportDir;
+            try
+            {
+                if (File.Exists(dir)) throw new IOException("目标路径是文件而非文件夹。");
+                Directory.CreateDirectory(dir);
+                if (TestOpenFolder != null)
+                {
+                    TestOpenFolder(dir);
+                }
+                else
+                {
+                    string target = dir.EndsWith("\\", StringComparison.Ordinal) ? dir : (dir + "\\");
+                    using (Process proc = Process.Start(new ProcessStartInfo { FileName = target, Verb = "open", UseShellExecute = true })) { }
+                }
+                Feedback("已打开日志导出目录：" + dir, false);
+            }
+            catch (Exception ex)
+            {
+                Feedback("无法打开日志导出目录：" + ex.Message, true);
+                Notify("打开导出目录失败", true);
+            }
+            RequestFrame();
+        }
+
         internal void ExportMotionLog()
         {
+            if (confirmationActive) return;
+            if (popupOpen && popupKind == "exportLog") ClosePopup();
             ExportMotionLogToDirectory(CustomMotionLogExportDir);
         }
 
@@ -3216,9 +3695,8 @@ namespace StrokeController
             }
             try
             {
-                string dir = String.IsNullOrEmpty(directory)
-                    ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs")
-                    : directory;
+                bool useDefault = String.IsNullOrWhiteSpace(directory);
+                string dir = useDefault ? DefaultMotionLogExportDir : directory.Trim();
                 Directory.CreateDirectory(dir);
                 string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
                 string stem = "StrokeLink_MotionLog_" + stamp;
@@ -3238,7 +3716,7 @@ namespace StrokeController
                 LastExportedMotionLogMdPath = mdPath;
                 LastExportedMotionLogCsvPath = csvPath;
 
-                string dirLabel = String.IsNullOrEmpty(directory) ? "logs" : dir;
+                string dirLabel = useDefault ? "logs" : dir;
                 string msg = "已导出 " + motionRuns.Count + " 次推杆运行日志：" + Path.Combine(dirLabel, Path.GetFileName(mdPath)) + "（含配套 CSV 轨迹表）";
                 Feedback(msg, false);
                 Notify("已导出运行日志：" + Path.GetFileName(mdPath), false);
@@ -3255,7 +3733,7 @@ namespace StrokeController
         private string BuildMotionLogMarkdown(string companionCsvName)
         {
             StringBuilder sb = new StringBuilder(8192);
-            int completed = 0, firstHit = 0, totalCorr = 0, maxAbsFinalErr = 0;
+            int completed = 0, failed = 0, firstHit = 0, totalCorr = 0, maxAbsFinalErr = 0;
             for (int i = 0; i < motionRuns.Count; i++)
             {
                 MotionRunRecord r = motionRuns[i];
@@ -3267,6 +3745,10 @@ namespace StrokeController
                     int absErr = Math.Abs(r.FinalErrUm);
                     if (absErr > maxAbsFinalErr) maxAbsFinalErr = absErr;
                 }
+                else if (r.Completed && r.Outcome != "SUPERSEDED" && r.Outcome != "STOPPED")
+                {
+                    failed++;
+                }
             }
 
             sb.AppendLine("# StrokeLink 推杆行程闭环控制运行诊断日志");
@@ -3274,8 +3756,8 @@ namespace StrokeController
             sb.AppendLine("- **导出时间**：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
             sb.AppendLine("- **上位机版本**：StrokeLink " + AppInfo.Version + "（Protocol Rev 8 · 1 µm 精度）");
             sb.AppendLine("- **配套轨迹数据表**：`" + companionCsvName + "`（可直接用 Excel / Python / VOFA+ 打开绘制位移-误差-电流曲线）");
-            sb.AppendLine("- **累计记录行程数**：" + motionRuns.Count + " 次（成功到位 " + completed + " 次，一次制动即入容差 " + firstHit +
-                " 次，平均纠偏 " + (completed > 0 ? ((double)totalCorr / completed).ToString("0.00", CultureInfo.InvariantCulture) : "0.00") +
+            sb.AppendLine("- **累计记录行程数**：" + motionRuns.Count + " 次（成功到位 " + completed + " 次，失败/未稳 " + failed + " 次，一次制动即入容差 " + firstHit +
+                " 次，成功均纠偏 " + (completed > 0 ? ((double)totalCorr / completed).ToString("0.00", CultureInfo.InvariantCulture) : "0.00") +
                 " 次，到位最大剩余偏差 " + FmtMm3(maxAbsFinalErr) + " mm）");
             sb.AppendLine();
 

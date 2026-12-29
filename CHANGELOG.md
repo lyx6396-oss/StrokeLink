@@ -2,7 +2,32 @@
 
 本文件是 StrokeLink 仓库（Windows 上位机与 `AP_Control_3Terminal` STM32F030 固件）的唯一版本变更台账。完整使用说明见 [README.md](README.md)，硬件与固件构建细节见 [`AP_Control_3Terminal/README.md`](AP_Control_3Terminal/README.md)。
 
-> **版本与技术代号约定**：对外产品语义化版本号（如 `1.0.8`）由上位机与固件同步共用；串口通信协议代号记作 **`Protocol Rev 8`**（握手标识 `READY_3PIN_V8`，微米量纲）；STM32 Flash 参数页存储结构记作 **`Layout Rev 5`**（`0x08003C00` 起始 `1 KiB` 页，兼容 RAM 迁移旧 `Rev 1–4`）。界面状态栏仅显示产品语义化版本号。
+> **版本与技术代号约定**：对外产品语义化版本号（如 `1.0.9`）由上位机与固件同步共用；串口通信协议代号记作 **`Protocol Rev 8`**（握手标识 `READY_3PIN_V8`，微米量纲）；STM32 Flash 参数页存储结构记作 **`Layout Rev 5`**（`0x08003C00` 起始 `1 KiB` 页，兼容 RAM 迁移旧 `Rev 1–4`）。界面状态栏仅显示产品语义化版本号。
+
+## 1.0.9 (2026-12-29)
+
+### 版本同步
+
+- **双端统一升级至 `1.0.9`**：上位机 `Program.cs`（`AppInfo.Version = "1.0.9"` / 程序集版本 `1.0.9.0`）与固件 `AP_Control_3Terminal/Core/Inc/control.h`（`FIRMWARE_VERSION "1.0.9"`）同步递增版本号，`VERSION` 查询应答更新为 `A,OK,VERSION,1.0.9,PROTOCOL_V8,FLASH_V5`（保持 `Protocol Rev 8` 与 `Layout Rev 5` 完全兼容）。
+
+### 导出日志按钮支持设置默认导出路径
+
+- **分裂胶囊导出按钮与默认路径浮层**：串口监视页“导出运动日志”升级为分裂胶囊按钮（左区一键导出 / 同步响应 `Ctrl+L`，右区 `▾` 展开“当前默认导出路径”浮层，支持设置默认导出路径、打开导出目录与一键恢复默认 `logs` 目录），并在原始帧框下方新增单行可点击导出路径速览条（盘符与末级目录中间省略显示 + `默认`/`自定义` 胶囊）。
+- **现代目录选择器与原子配置持久化**：接入 Windows COM `IFileDialog (FOS_PICKFOLDERS)`（失败自动回退 `FolderBrowserDialog`，区分用户取消与虚拟节点选择），使用 `MoveFileEx` 原子写入 `%LocalAppData%\StrokeLink\settings.ini`；严格拦截相对路径、Win32 设备命名空间（`\\.\` / `\\?\`）、Windows DOS 保留设备名、纯空白/纯点段及超长路径；浮层在 `MouseUp` 触发、表层阻断光标穿透，且运动/待确认/点动期间按 `Esc` 仍最高优先级触发急停。
+
+### 全仓安全审查 P0/P1 缺陷修复（固件 & 上位机）
+
+- **固件急停、保护与 Flash 可靠性加固（`AP_Control_3Terminal`）**：
+  - 修复空闲期串口噪声错误（`ORE/FE/NE/PE`）无条件置 `g_discardRxLine = 1` 导致静默吞噬下一条完整指令（含 `STOP` 急停）的隐患，并在 `CAL_LIST` 流式输出结束后补报挂起的溢出错误。
+  - 修复 CMSIS `SaveParameters()` 在清除粘滞 `PGERR/WRPRTERR` 前即校验报错导致单次异常永久锁死 `SAVE` 的缺陷。
+  - `MX_GPIO_Init()` 上电早期主动拉低 `PA6`/`PA7` 防止启动与串口诊断固件 H 桥浮空；`Error_Handler` / `HardFault_Handler` / `NMI_Handler` 入口立即切断 `TIM3` PWM 并拉低输出脚。
+  - 新增电流 ADC 满量程饱和兜底（`raw >= 4090` 强制判过流，杜绝 `LIMIT` 设为 `826–1200 mA` 时静默失效）；堵转电流门限由硬编码 `400 mA` 改为与限流联动（`clamp(LIMIT × 3/4, 60, 400) mA`）并允许 `CLEAR_FAULT` 解除 `g_feedbackFaultLatched`。
+  - 修复闭环回差破除成功当拍 PWM 骤降回初始占空比及脉冲增益污染问题；补齐全部 5 处预测制动取消路径对 `g_brakeTrackActive` 的清零；允许 `CAL_MEASURE` 在旧标定偏移时按有效 ADC 正常采点重标定；为无锁 SPSC UART 环形缓冲补充编译器内存屏障并补齐旧 V3 `nearTargetDutyPercent` 迁移钳位；移除纯 C 工程未用的 `__libc_init_array` 调用释放 Flash 余量。
+- **上位机状态机、交互与渲染性能优化**：
+  - 修复旧行程在途 `IDLE + TARGET_REACHED` 遥测帧提前清零 `moveAckPending` 击穿 `1.8 s` 移动超时保护的竞态，以及运动中改目标时旧 `M,*` 轨迹串帧与 `CLEAR_FAULT` 应答前旧帧误报“仍未解除”的竞态。
+  - 修复串口监视器滚轮方向与滚动条滑块方向双重倒置，并限定仅在帧视口内响应滚轮；修复 `jogLocked` 到达限位持续发 `JOG` 及故障时误覆盖故障说明的问题；修复 `currentLimitMa == 0` 过流卡片错显绿色、`--snapshot` 省略宽高被钳为 `600×420`、微米参数（如 `0.015 mm`）聚焦/展示截断、`SerialRingBuffer` 满环撕裂旧帧头部及 `MainForm.Dispose` 定时器回收遗漏；`CalListRetryIntervalMs` 放宽至 `750 ms` 留足 249 点传输余量，参数卡片新增超界红框即时提示，`motionRuns` 容量扩至 `500` 条并在汇总行展示失败/未稳次数。
+  - **渲染提速 ~53%（零像素差异）**：窗口 7 层阴影与弹窗阴影排除内缩 `1.5 px` 不透明区并缓存监视器分行数组，软件 GDI+ 全场景绘制均值由 `~17.5 ms` 降至 **`~8.2 ms/帧`**。
+- **工程、CI 与测试增强**：新增 `.gitattributes` 统一行尾，增强 `AP_Control_3Terminal/build.ps1` 工具链探测与日志目录创建，CI 增加 `/warn:4 /warnaserror`、CLI 截图冒烟与发版四处版本号一致性强校验；上位机回归测试扩充至 **466 项**，固件宿主机 UBSan 单元测试扩充至 **9 组**。
 
 ## 1.0.8 (2026-12-29)
 

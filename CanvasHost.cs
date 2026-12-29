@@ -52,6 +52,10 @@ namespace StrokeController
         [DllImport("user32.dll")] internal static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] private static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
 
         private sealed class LayeredSurface : IDisposable
         {
@@ -190,8 +194,23 @@ namespace StrokeController
         {
             try { if (frameTimer != null) frameTimer.Stop(); } catch { }
             try { if (restoreGuardTimer != null) restoreGuardTimer.Stop(); } catch { }
+            try { if (pollTimer != null) pollTimer.Stop(); } catch { }
+            try { if (jogTimer != null) jogTimer.Stop(); } catch { }
             try { Disconnect(true); } catch { }
             surface.Dispose();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Shutdown();
+                try { if (frameTimer != null) frameTimer.Dispose(); } catch { }
+                try { if (restoreGuardTimer != null) restoreGuardTimer.Dispose(); } catch { }
+                try { if (pollTimer != null) pollTimer.Dispose(); } catch { }
+                try { if (jogTimer != null) jogTimer.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
         }
 
         private void UpdateMotionPreference()
@@ -356,6 +375,188 @@ namespace StrokeController
         {
             if (!IsHandleCreated) return;
             try { int pref = 1; DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int)); } catch { }
+        }
+
+        internal void FlushWindowFrameImmediately()
+        {
+            if (snapshotMode || !IsHandleCreated || !Visible || WindowState == FormWindowState.Minimized) return;
+            frameDirty = false;
+            RenderFrame();
+        }
+
+        // ---------------- Modern Windows folder picker (IFileDialog + FOS_PICKFOLDERS) ----------------
+        private const uint FOS_NOCHANGEDIR = 0x00000008;
+        private const uint FOS_PICKFOLDERS = 0x00000020;
+        private const uint FOS_FORCEFILESYSTEM = 0x00000040;
+        private const uint FOS_PATHMUSTEXIST = 0x00000800;
+        private const uint SIGDN_FILESYSPATH = 0x80058000;
+        private const int HRESULT_CANCELLED = unchecked((int)0x800704C7);
+
+        [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+        private class NativeFileOpenDialog { }
+
+        [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellItem
+        {
+            [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetParent(out IShellItem ppsi);
+            [PreserveSig] int GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+            [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            [PreserveSig] int Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IFileDialog
+        {
+            [PreserveSig] int Show(IntPtr parent);
+            [PreserveSig] int SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+            [PreserveSig] int SetFileTypeIndex(uint iFileType);
+            [PreserveSig] int GetFileTypeIndex(out uint piFileType);
+            [PreserveSig] int Advise(IntPtr pfde, out uint pdwCookie);
+            [PreserveSig] int Unadvise(uint dwCookie);
+            [PreserveSig] int SetOptions(uint fos);
+            [PreserveSig] int GetOptions(out uint pfos);
+            [PreserveSig] int SetDefaultFolder(IShellItem psi);
+            [PreserveSig] int SetFolder(IShellItem psi);
+            [PreserveSig] int GetFolder(out IShellItem ppsi);
+            [PreserveSig] int GetCurrentSelection(out IShellItem ppsi);
+            [PreserveSig] int SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            [PreserveSig] int GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+            [PreserveSig] int SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+            [PreserveSig] int SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+            [PreserveSig] int SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+            [PreserveSig] int GetResult(out IShellItem ppsi);
+            [PreserveSig] int AddPlace(IShellItem psi, int fdap);
+            [PreserveSig] int SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+            [PreserveSig] int Close(int hr);
+            [PreserveSig] int SetClientGuid(ref Guid guid);
+            [PreserveSig] int ClearClientData();
+            [PreserveSig] int SetFilter(IntPtr pFilter);
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+        internal static bool VerifyNativeFolderDialogBinding(string existingDir, out string roundTripPath, out string error)
+        {
+            roundTripPath = null;
+            error = null;
+            IFileDialog dialog = null;
+            IShellItem initialItem = null;
+            IShellItem readBack = null;
+            try
+            {
+                dialog = (IFileDialog)new NativeFileOpenDialog();
+                uint opts;
+                int hr = dialog.GetOptions(out opts);
+                if (hr != 0) { error = "GetOptions hr=0x" + hr.ToString("X8"); return false; }
+                hr = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST);
+                if (hr != 0) { error = "SetOptions hr=0x" + hr.ToString("X8"); return false; }
+                dialog.SetTitle("StrokeLink COM Verification");
+                dialog.SetOkButtonLabel("选择此文件夹");
+                if (!String.IsNullOrEmpty(existingDir) && System.IO.Directory.Exists(existingDir))
+                {
+                    Guid shellItemGuid = typeof(IShellItem).GUID;
+                    hr = SHCreateItemFromParsingName(existingDir, IntPtr.Zero, ref shellItemGuid, out initialItem);
+                    if (hr != 0 || initialItem == null) { error = "SHCreateItemFromParsingName hr=0x" + hr.ToString("X8"); return false; }
+                    hr = dialog.SetFolder(initialItem);
+                    if (hr != 0) { error = "SetFolder hr=0x" + hr.ToString("X8"); return false; }
+                    hr = dialog.GetFolder(out readBack);
+                    if (hr != 0 || readBack == null) { error = "GetFolder hr=0x" + hr.ToString("X8"); return false; }
+                    hr = readBack.GetDisplayName(SIGDN_FILESYSPATH, out roundTripPath);
+                    if (hr != 0) { error = "GetDisplayName hr=0x" + hr.ToString("X8"); return false; }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (readBack != null) try { Marshal.ReleaseComObject(readBack); } catch { }
+                if (initialItem != null) try { Marshal.ReleaseComObject(initialItem); } catch { }
+                if (dialog != null) try { Marshal.ReleaseComObject(dialog); } catch { }
+            }
+        }
+
+        private string PickFolderNative(string initialDir, string title, out bool cancelled, out string pickError)
+        {
+            cancelled = false;
+            pickError = null;
+            IFileDialog dialog = null;
+            IShellItem initialItem = null;
+            IShellItem resultItem = null;
+            try
+            {
+                dialog = (IFileDialog)new NativeFileOpenDialog();
+                uint opts;
+                if (dialog.GetOptions(out opts) == 0
+                    && dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST) == 0)
+                {
+                    if (!String.IsNullOrEmpty(title)) dialog.SetTitle(title);
+                    dialog.SetOkButtonLabel("选择此文件夹");
+                    if (!String.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir))
+                    {
+                        Guid shellItemGuid = typeof(IShellItem).GUID;
+                        if (SHCreateItemFromParsingName(initialDir, IntPtr.Zero, ref shellItemGuid, out initialItem) == 0 && initialItem != null)
+                            dialog.SetFolder(initialItem);
+                    }
+                    IntPtr owner = IsHandleCreated ? Handle : IntPtr.Zero;
+                    int hr = dialog.Show(owner);
+                    if (hr == HRESULT_CANCELLED)
+                    {
+                        cancelled = true;
+                        return null;
+                    }
+                    if (hr == 0)
+                    {
+                        string selectedPath;
+                        if (dialog.GetResult(out resultItem) == 0 && resultItem != null
+                            && resultItem.GetDisplayName(SIGDN_FILESYSPATH, out selectedPath) == 0
+                            && !String.IsNullOrWhiteSpace(selectedPath))
+                        {
+                            return selectedPath;
+                        }
+                        pickError = "所选位置不是有效的文件系统文件夹，请重新选择本地或网络目录。";
+                        return null;
+                    }
+                }
+            }
+            catch
+            {
+                // Fall back to WinForms FolderBrowserDialog if COM IFileDialog is unavailable.
+            }
+            finally
+            {
+                if (resultItem != null) try { Marshal.ReleaseComObject(resultItem); } catch { }
+                if (initialItem != null) try { Marshal.ReleaseComObject(initialItem); } catch { }
+                if (dialog != null) try { Marshal.ReleaseComObject(dialog); } catch { }
+            }
+
+            using (FolderBrowserDialog fallback = new FolderBrowserDialog())
+            {
+                fallback.Description = String.IsNullOrEmpty(title) ? "选择运动日志默认导出路径" : title;
+                fallback.ShowNewFolderButton = true;
+                if (!String.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir))
+                {
+                    try { fallback.SelectedPath = initialDir; } catch { }
+                }
+                DialogResult dr = IsHandleCreated ? fallback.ShowDialog(this) : fallback.ShowDialog();
+                if (dr == DialogResult.OK)
+                {
+                    if (!String.IsNullOrWhiteSpace(fallback.SelectedPath)) return fallback.SelectedPath;
+                    pickError = "所选位置不是有效的文件系统文件夹，请重新选择本地或网络目录。";
+                    return null;
+                }
+                cancelled = true;
+                return null;
+            }
         }
     }
 }

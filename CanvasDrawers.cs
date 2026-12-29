@@ -717,6 +717,19 @@ namespace StrokeController
             }
         }
 
+        private bool SettingTileInvalid(string id, InputField field)
+        {
+            if (field == null || String.IsNullOrEmpty(field.Text)) return true;
+            decimal v;
+            if (id == "span") return !TryNumber(field, 1m, 500m, 3, out v);
+            if (id == "nearDistance") return !TryNumber(field, 0.001m, 10m, 3, out v);
+            if (id == "tolerance") return !TryNumber(field, 0m, 5m, 3, out v);
+            if (id == "speed" || id == "nearPwm") return !TryNumber(field, 25m, 100m, 0, out v);
+            if (id == "limit") return !TryNumber(field, 0m, 1200m, 0, out v);
+            if (id == "startupDelay" || id == "overCurrentConfirm") return !TryStartupDelay(field, out v);
+            return false;
+        }
+
         private void PaintParamTile(Graphics g, RectangleF r, string id, string label, InputField field, string unit,
             bool isToggle, Color groupAccent, decimal rangeMin, decimal rangeMax)
         {
@@ -724,6 +737,7 @@ namespace StrokeController
             bool enabled = isToggle ? settingsFieldsEnabled : FieldEditable(id);
             bool active = isToggle ? activeField == "invert" : activeField == id;
             bool dirty = SettingTileDirty(isToggle ? "invert" : id);
+            bool invalid = enabled && !isToggle && SettingTileInvalid(id, field);
             float mix = enabled ? HoverMix(id) : 0f;
             Color fill = theme.IsLight ? Color.White : Color.FromArgb(0x2B, 0x2D, 0x31);
             Color hoverFill = theme.IsLight ? Color.FromArgb(0xF8, 0xFA, 0xFE) : Color.FromArgb(0x34, 0x37, 0x3D);
@@ -739,14 +753,15 @@ namespace StrokeController
                 line = CanvasTheme.Blend(line, CanvasTheme.Blend(line, groupAccent, 0.45f), mix);
             }
             float borderW = 1f;
-            if (active && enabled) { line = theme.Primary; borderW = 1.8f; }
+            if (invalid) { line = theme.Danger; borderW = active ? 1.8f : 1.5f; }
+            else if (active && enabled) { line = theme.Primary; borderW = 1.8f; }
             else if (dirty) { line = enabled ? theme.Warning : CanvasTheme.Blend(theme.Panel, theme.Warning, 0.45f); borderW = 1.5f; }
 
             GraphicsState anim = BeginButtonTransform(g, id, r, enabled, settingsTileHoverScale);
             Dp.Round(g, r, 13f, fill, line, borderW);
 
             float padX = 11f;
-            Color activeAccent = dirty ? theme.Warning : (active ? theme.Primary : groupAccent);
+            Color activeAccent = invalid ? theme.Danger : (dirty ? theme.Warning : (active ? theme.Primary : groupAccent));
 
             // 右上角微胶囊（数值卡显示单位胶囊 mm/%/mA/ms，布尔卡显示 正向/反向 状态胶囊；脏态联动琥珀高亮）
             string pillLabel = isToggle ? (invertChecked ? "反向" : "正向") : unit;
@@ -812,12 +827,15 @@ namespace StrokeController
             else
             {
                 bool hasText = field != null && !String.IsNullOrEmpty(field.Text);
-                string text = hasText ? field.Text : "--";
+                string text = hasText ? field.Text : (active ? "" : "--");
                 decimal parsedNum = 0m;
                 bool validNum = hasText && TryNumber(field, 0m, 10000m, 3, out parsedNum);
                 decimal mm;
-                if (hasText && unit == "mm" && (!active || selectAll) && TryNumber(field, 0m, 500m, 3, out mm))
-                    text = Mm(mm);
+                if (hasText && unit == "mm" && TryNumber(field, 0m, 500m, 3, out mm))
+                {
+                    if (active && selectAll) text = Distance.Exact(mm);
+                    else if (!active) text = (Decimal.Round(mm * 1000m) % 10m != 0m) ? Distance.Exact(mm) : Mm(mm);
+                }
                 Font vf = UiFonts.ParamValue;
                 float tx = r.X + padX;
                 float baselineY = r.Bottom - 17.5f;
@@ -875,32 +893,191 @@ namespace StrokeController
         }
 
         // ---------------- Serial monitor page ----------------
+        private void DrawExportSplitButton(Graphics g, RectangleF totalR, float menuW, string label, BtnTone tone)
+        {
+            exportSplitRect = totalR;
+            exportMainRect = new RectangleF(totalR.X, totalR.Y, Math.Max(40f, totalR.Width - menuW), totalR.Height);
+            exportMenuRect = new RectangleF(exportMainRect.Right, totalR.Y, Math.Max(20f, totalR.Right - exportMainRect.Right), totalR.Height);
+
+            Color fill, ink, line;
+            StyleButton(tone, false, true, theme.Panel, out fill, out ink, out line);
+            Color hoverFill = tone == BtnTone.SoftPrimary
+                ? (theme.IsLight ? Color.FromArgb(0xD2, 0xE3, 0xFC) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.24f))
+                : theme.ControlHover;
+            Color hoverLine = line.A > 0 ? HoverLineColor(line) : line;
+
+            bool menuOpen = popupOpen && popupKind == "exportLog";
+            float mainHover = HoverMix("exportMotionLog");
+            float menuHover = HoverMix("exportMotionLogMenu");
+            float mainPress = PressAmount("exportMotionLog");
+            float menuPress = PressAmount("exportMotionLogMenu");
+            float outerHover = Math.Min(1f, mainHover + menuHover);
+            float outerPress = Math.Max(mainPress, menuPress);
+            float scale = (1f + 0.024f * outerHover) * (1f - 0.018f * outerPress);
+
+            float radius = totalR.Height / 2f;
+            GraphicsState st = ApplyButtonScale(g, totalR, scale);
+            Dp.FillRound(g, totalR, radius, fill);
+
+            GraphicsState clipSt = g.Save();
+            using (GraphicsPath pillPath = Dp.Shape(totalR, radius))
+            {
+                g.SetClip(pillPath, CombineMode.Intersect);
+                if (mainHover > 0f || mainPress > 0f)
+                {
+                    Color mf = CanvasTheme.Blend(fill, hoverFill, mainHover);
+                    if (mainPress > 0f) mf = CanvasTheme.Blend(mf, Color.Black, 0.12f * mainPress);
+                    using (Brush mb = new SolidBrush(mf)) g.FillRectangle(mb, exportMainRect);
+                }
+                if (menuOpen || menuHover > 0f || menuPress > 0f)
+                {
+                    Color activeMenuFill = menuOpen
+                        ? (tone == BtnTone.SoftPrimary
+                            ? (theme.IsLight ? Color.FromArgb(0xC2, 0xDA, 0xFB) : CanvasTheme.Blend(theme.Panel, theme.Primary, 0.30f))
+                            : theme.AccentSoft)
+                        : CanvasTheme.Blend(fill, hoverFill, menuHover);
+                    if (menuPress > 0f) activeMenuFill = CanvasTheme.Blend(activeMenuFill, Color.Black, 0.12f * menuPress);
+                    using (Brush kb = new SolidBrush(activeMenuFill)) g.FillRectangle(kb, exportMenuRect);
+                }
+                Color divColor = tone == BtnTone.SoftPrimary
+                    ? CanvasTheme.Alpha(ink, theme.IsLight ? 0.26f : 0.32f)
+                    : CanvasTheme.Alpha(theme.ControlLine, theme.IsLight ? 0.85f : 0.65f);
+                Dp.Line(g, divColor, exportMenuRect.X, totalR.Y + 6f, exportMenuRect.X, totalR.Bottom - 6f, 1f);
+            }
+            g.Restore(clipSt);
+
+            Color effectiveLine = menuOpen
+                ? theme.Primary
+                : (outerHover > 0f && (line.A > 0 || hoverLine.A > 0) ? CanvasTheme.Blend(line, hoverLine, outerHover) : line);
+            if (effectiveLine.A > 0) Dp.StrokeRound(g, totalR, radius, effectiveLine, menuOpen ? 1.2f : 1f);
+
+            Dp.Text(g, label, UiFonts.Small, ink,
+                new RectangleF(exportMainRect.X + 5f, exportMainRect.Y, Math.Max(10f, exportMainRect.Width - 7f), exportMainRect.Height),
+                Dp.CenterMidEllipsis);
+
+            Color chevronInk = menuOpen
+                ? theme.Primary
+                : (HasCustomMotionLogExportDir && tone != BtnTone.SoftPrimary ? theme.Primary : ink);
+            float cx = exportMenuRect.X + exportMenuRect.Width * 0.45f;
+            float cy = exportMenuRect.Y + exportMenuRect.Height / 2f;
+            using (Pen cp = new Pen(chevronInk, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                if (menuOpen)
+                {
+                    g.DrawLines(cp, new PointF[]
+                    {
+                        new PointF(cx - 3.3f, cy + 1.5f),
+                        new PointF(cx, cy - 1.9f),
+                        new PointF(cx + 3.3f, cy + 1.5f)
+                    });
+                }
+                else
+                {
+                    g.DrawLines(cp, new PointF[]
+                    {
+                        new PointF(cx - 3.3f, cy - 1.6f),
+                        new PointF(cx, cy + 1.8f),
+                        new PointF(cx + 3.3f, cy - 1.6f)
+                    });
+                }
+            }
+            if (st != null) g.Restore(st);
+
+            AddRegion("exportMotionLog", exportMainRect, ExportMotionLog);
+            AddRegion("exportMotionLogMenu", exportMenuRect, ToggleExportPathPopup);
+        }
+
+        private void PaintExportPathBar(Graphics g, RectangleF r)
+        {
+            exportPathBarRect = r;
+            bool isCustom = HasCustomMotionLogExportDir;
+            float mix = HoverMix("exportPathBar");
+            float press = PressAmount("exportPathBar");
+
+            Color baseFill = theme.IsLight ? Color.FromArgb(0xF6, 0xF8, 0xFB) : Color.FromArgb(0x23, 0x25, 0x29);
+            Color hoverFill = theme.IsLight ? Color.FromArgb(0xEE, 0xF3, 0xFA) : Color.FromArgb(0x2B, 0x2E, 0x34);
+            Color fill = CanvasTheme.Blend(baseFill, hoverFill, mix);
+            if (press > 0f) fill = CanvasTheme.Blend(fill, Color.Black, 0.08f * press);
+
+            Color baseLine = isCustom
+                ? CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.34f : 0.38f)
+                : CanvasTheme.Alpha(theme.Line, theme.IsLight ? 0.95f : 0.72f);
+            Color line = CanvasTheme.Blend(baseLine, theme.Primary, mix * 0.75f);
+            Dp.Round(g, r, 10f, fill, line, 1f);
+
+            Color iconColor = CanvasTheme.Blend(isCustom ? theme.Primary : theme.Muted, theme.Primary, mix);
+            Dp.Icon(g, "folder", r.X + 9f, r.Y + (r.Height - 13f) / 2f, 13f, iconColor);
+
+            float labelX = r.X + 27f;
+            float labelW = Dp.Measure(g, "导出路径", UiFonts.Small).Width + 2f;
+            Dp.Text(g, "导出路径", UiFonts.Small, theme.Muted, new RectangleF(labelX, r.Y, labelW, r.Height), Dp.LeftMid);
+
+            string actionLabel = "更改";
+            float actionW = Dp.Measure(g, actionLabel, UiFonts.SmallBold).Width + 4f;
+            RectangleF actionR = new RectangleF(r.Right - 9f - actionW, r.Y, actionW, r.Height);
+            Color actionInk = CanvasTheme.Blend(CanvasTheme.Alpha(theme.Primary, 0.85f), theme.PrimaryHover, mix);
+            Dp.Text(g, actionLabel, UiFonts.SmallBold, actionInk, actionR, Dp.RightMid);
+
+            string badgeText = isCustom ? "自定义" : "默认";
+            float badgeW = Math.Max(30f, Dp.Measure(g, badgeText, UiFonts.ParamBadge).Width + 12f);
+            float badgeH = 17f;
+            RectangleF badgeR = new RectangleF(actionR.X - 7f - badgeW, r.Y + (r.Height - badgeH) / 2f, badgeW, badgeH);
+            Color badgeFill = isCustom
+                ? theme.AccentSoft
+                : (theme.IsLight ? Color.FromArgb(0xEB, 0xEE, 0xF2) : Color.FromArgb(0x31, 0x34, 0x3A));
+            Color badgeLine = isCustom ? CanvasTheme.Alpha(theme.Primary, 0.28f) : Color.Transparent;
+            Color badgeInk = isCustom ? theme.Primary : theme.Muted;
+            Dp.Round(g, badgeR, badgeH / 2f, badgeFill, badgeLine, 1f);
+            Dp.Text(g, badgeText, UiFonts.ParamBadge, badgeInk, badgeR, Dp.CenterMid);
+
+            float pathX = labelX + labelW + 7f;
+            float pathW = Math.Max(20f, badgeR.X - 7f - pathX);
+            string displayPath = Dp.FormatPathMiddle(g, EffectiveMotionLogExportDir, UiFonts.GaugeLabel, pathW);
+            Color pathInk = CanvasTheme.Blend(isCustom ? theme.Text : theme.Muted, theme.Text, mix * 0.65f);
+            Dp.Text(g, displayPath, UiFonts.GaugeLabel, pathInk, new RectangleF(pathX, r.Y, pathW, r.Height), Dp.LeftMidEllipsis);
+
+            AddRegion("exportPathBar", r, ChooseDefaultMotionLogExportDir);
+        }
+
         private void PaintMonitor(Graphics g, RectangleF body)
         {
             float x = body.X, y = body.Y, W = body.Width;
             bool narrowDrawer = W < 368f;
-            float exportW = narrowDrawer ? 92f : 110f;
-            float pauseW = narrowDrawer ? 72f : 88f;
-            float clearW = narrowDrawer ? 52f : 62f;
+            float exportMenuW = narrowDrawer ? 24f : 26f;
+            float exportMainW = narrowDrawer ? 90f : 104f;
+            float exportTotalW = exportMainW + exportMenuW;
+            float pauseW = narrowDrawer ? 68f : 84f;
+            float clearW = narrowDrawer ? 46f : 54f;
             float gap = 6f;
             RectangleF pauseR = new RectangleF(x + W - pauseW, y + 1f, pauseW, 28f);
             RectangleF clearR = new RectangleF(pauseR.X - gap - clearW, y + 1f, clearW, 28f);
-            RectangleF exportR = new RectangleF(clearR.X - gap - exportW, y + 1f, exportW, 28f);
+            RectangleF exportR = new RectangleF(clearR.X - gap - exportTotalW, y + 1f, exportTotalW, 28f);
             float titleW = exportR.X - x - gap;
             if (titleW >= 48f)
                 Dp.Text(g, narrowDrawer ? "原始帧" : "串口原始帧", UiFonts.Strong, theme.Text, x, y, titleW, 30f, Dp.LeftMidEllipsis);
             string exportLabel = MotionRunCount > 0 ? ("导出日志 (" + MotionRunCount + ")") : "导出运动日志";
             BtnTone exportTone = MotionRunCount > 0 ? BtnTone.SoftPrimary : BtnTone.Neutral;
-            DrawButton(g, "exportMotionLog", exportR, exportLabel, null, exportTone, true, ExportMotionLog, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
+            DrawExportSplitButton(g, exportR, exportMenuW, exportLabel, exportTone);
             DrawButton(g, "wireClear", clearR, "清空", null, BtnTone.Neutral, true, ClearWire, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             DrawButton(g, "wirePause", pauseR, monitorPaused ? "恢复跟随" : "暂停滚动", null, BtnTone.Neutral, true, ToggleMonitorPause, 999f, UiFonts.Small, false, null, false, null, theme.Panel);
             float frameTop = y + 38f;
-            monitorFrameRect = new RectangleF(x, frameTop, W, Math.Max(80f, body.Bottom - 26f - frameTop));
+            float statusH = 18f;
+            float pathBarH = 26f;
+            float pathBarY = body.Bottom - statusH - 4f - pathBarH;
+            monitorFrameRect = new RectangleF(x, frameTop, W, Math.Max(40f, pathBarY - 6f - frameTop));
             Dp.Round(g, monitorFrameRect, 12f, theme.Field, Color.FromArgb(theme.IsLight ? 255 : 150, theme.Line), 1f);
             RectangleF inner = new RectangleF(monitorFrameRect.X + 12f, monitorFrameRect.Y + 9f, monitorFrameRect.Width - 24f, monitorFrameRect.Height - 18f);
             string text = wireSnapshot.Length > 0 ? wireSnapshot : "没有真实串口帧。";
-            string[] raw = text.Replace("\r", "").Split('\n');
-            int n = raw.Length; while (n > 1 && raw[n - 1].Length == 0) n--;
+            if (!String.Equals(text, cachedWireSnapshotText, StringComparison.Ordinal))
+            {
+                cachedWireSnapshotText = text;
+                cachedWireLines = text.Replace("\r", "").Split('\n');
+                int cnt = cachedWireLines.Length;
+                while (cnt > 1 && cachedWireLines[cnt - 1].Length == 0) cnt--;
+                cachedWireLineCount = cnt;
+            }
+            string[] raw = cachedWireLines;
+            int n = cachedWireLineCount;
             float lineH = 18f;
             int vis = Math.Max(1, (int)(inner.Height / lineH));
             monitorVisibleLines = vis;
@@ -921,10 +1098,11 @@ namespace StrokeController
             {
                 float trackX = monitorFrameRect.Right - 8f, trackY = monitorFrameRect.Y + 8f, trackH = monitorFrameRect.Height - 16f;
                 float thumbH = Math.Max(24f, trackH * Math.Min(1f, (float)vis / n));
-                float thumbY = trackY + (trackH - thumbH) * (monitorMaxBack <= 0 ? 0f : (float)monitorScrollBack / monitorMaxBack);
+                float thumbY = trackY + (trackH - thumbH) * (1f - (float)monitorScrollBack / monitorMaxBack);
                 Dp.FillRound(g, new RectangleF(trackX, thumbY, 5f, thumbH), 2.5f, CanvasTheme.Alpha(theme.Text, 0.20f));
             }
-            Dp.Text(g, MonitorStatusText, UiFonts.Small, theme.Muted, x, body.Bottom - 19f, W, 19f, Dp.LeftMidEllipsis);
+            PaintExportPathBar(g, new RectangleF(x, pathBarY, W, pathBarH));
+            Dp.Text(g, MonitorStatusText, UiFonts.Small, theme.Muted, x, body.Bottom - statusH, W, statusH, Dp.LeftMidEllipsis);
         }
 
         // ---------------- Inline confirmation panel ----------------
@@ -989,13 +1167,19 @@ namespace StrokeController
             // 柔和阴影：多层低透明度圆角底影，不引入额外位图；浅色模式最大 Alpha 严格控制在 26 以内。
             int shadowMax = theme.IsLight ? 16 : 24;
             int shadowStep = theme.IsLight ? 3 : 5;
-            for (int i = 1; i <= 4; i++)
+            GraphicsState msh1 = g.Save();
+            using (GraphicsPath inset = Dp.Shape(new RectangleF(card.X + 2f, card.Y + 2f, card.Width - 4f, card.Height - 4f), 16.5f))
             {
-                float spread = i * 2.2f;
-                int alpha = shadowMax - i * shadowStep;
-                RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
-                Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+                g.SetClip(inset, CombineMode.Exclude);
+                for (int i = 1; i <= 4; i++)
+                {
+                    float spread = i * 2.2f;
+                    int alpha = shadowMax - i * shadowStep;
+                    RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
+                    Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+                }
             }
+            g.Restore(msh1);
             Color cardBorder = theme.IsLight ? theme.Line : Color.FromArgb(95, 99, 104);
             Dp.Round(g, card, 18f, theme.Panel, cardBorder, 1f);
 
@@ -1084,13 +1268,19 @@ namespace StrokeController
 
             int shadowMax = theme.IsLight ? 16 : 24;
             int shadowStep = theme.IsLight ? 3 : 5;
-            for (int i = 1; i <= 4; i++)
+            GraphicsState msh2 = g.Save();
+            using (GraphicsPath inset = Dp.Shape(new RectangleF(card.X + 2f, card.Y + 2f, card.Width - 4f, card.Height - 4f), 16.5f))
             {
-                float spread = i * 2.2f;
-                int alpha = shadowMax - i * shadowStep;
-                RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
-                Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+                g.SetClip(inset, CombineMode.Exclude);
+                for (int i = 1; i <= 4; i++)
+                {
+                    float spread = i * 2.2f;
+                    int alpha = shadowMax - i * shadowStep;
+                    RectangleF shadow = new RectangleF(card.X - spread, card.Y - spread + 3f + i * 0.8f, card.Width + spread * 2f, card.Height + spread * 2f);
+                    Dp.FillRound(g, shadow, 18f + spread, Color.FromArgb(alpha, 0, 0, 0));
+                }
             }
+            g.Restore(msh2);
             Color cardBorder = theme.IsLight ? theme.Line : Color.FromArgb(95, 99, 104);
             Dp.Round(g, card, 18f, theme.Panel, cardBorder, 1f);
 
