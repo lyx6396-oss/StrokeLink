@@ -35,8 +35,7 @@ void MX_ADC_Init(void)
   /* USER CODE BEGIN ADC_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
   __HAL_RCC_ADC1_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  /* PA0, PA1 -> Analog, No-Pull (register-level init drops HAL_GPIO_Init from 15 KiB Flash). */
+  /* PA0, PA1 -> Analog, No-Pull (GPIOA clock already enabled by MX_GPIO_Init). */
   GPIOA->MODER |= 0x0000000FUL;
   GPIOA->PUPDR &= ~0x0000000FUL;
   if ((ADC1->CR & ADC_CR_ADEN) != 0U)

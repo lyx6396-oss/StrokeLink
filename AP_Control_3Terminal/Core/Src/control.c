@@ -311,108 +311,54 @@ static volatile uint8_t g_txTail;
 static uint8_t g_calListActive;
 static uint8_t g_calListIndex;
 
-/* Sub-LSB Q8/Q4 ADC filtering & spike immunity state (grouped so Cortex-M0 uses 1 base ptr) */
-typedef struct
-{
-  uint8_t medianIndex;
-  uint8_t filterInitialized;
-  uint8_t subLsbActive;
-  uint8_t adcFailCount;
-  uint8_t sensorInvalidCount;
-  uint8_t spikeRejectCount;
-  uint32_t medianBufQ8[3];
-  uint32_t iirRawQ8;
-  uint32_t stableRawQ8;
-} FilterState;
-static FilterState g_flt;
-#define g_medianIndex        g_flt.medianIndex
-#define g_filterInitialized  g_flt.filterInitialized
-#define g_subLsbActive       g_flt.subLsbActive
-#define g_adcFailCount       g_flt.adcFailCount
-#define g_sensorInvalidCount g_flt.sensorInvalidCount
-#define g_spikeRejectCount   g_flt.spikeRejectCount
-#define g_medianBufQ8        g_flt.medianBufQ8
-#define g_iirRawQ8           g_flt.iirRawQ8
-#define g_stableRawQ8        g_flt.stableRawQ8
+/* Sub-LSB Q8/Q4 ADC filtering & spike immunity state */
+static uint32_t g_medianBufQ8[3];
+static uint32_t g_iirRawQ8;
+static uint32_t g_stableRawQ8;
+static uint8_t g_medianIndex;
+static uint8_t g_filterInitialized;
+static uint8_t g_subLsbActive;
+static uint8_t g_adcFailCount;
+static uint8_t g_sensorInvalidCount;
+static uint8_t g_spikeRejectCount;
 
-/* 3-stage adaptive servo positioning, 1 ms predictive short-brake & CNC anti-backlash state
-   (8-bit fields first [0..22 <= 31], 16-bit [24 <= 62], 32-bit [28..76 <= 124] for 16-bit Thumb-1 loads) */
-typedef struct
-{
-  uint8_t brakeLeadQ4[2];
-  uint8_t velocityValid;
-  uint8_t brakingActive;
-  uint8_t predBrakeArmed;
-  uint8_t brakeTrackActive;
-  uint8_t brakeTrackDir;
-  uint8_t pulseArmed;
-  uint8_t pulseActive;
-  uint8_t pulseBreakaway;
-  uint8_t pulseDurationMs;
-  uint8_t pulseDuty;
-  uint8_t lastPulseMs;
-  uint8_t umPerPulseMs;
-  int8_t pulseDutyTrim;
-  int8_t primaryMoveSign;
-  uint8_t backoffActive;
-  uint8_t backoffCount;
-  uint8_t settledInTol;
-  uint8_t stopConfirmCount;
-  uint8_t nearLogged;
-  uint8_t settleLogged;
-  uint8_t motionTraceEnabled;
-  uint16_t predBrakeLeadUm;
-  int32_t prevPositionUm;
-  int32_t velocityUmPerTick;
-  int32_t prePulsePosUm;
-  int32_t prePulseError;
-  int32_t brakeTrackPosUm;
-  int32_t brakeTrackVel;
-  int32_t backoffTargetUm;
-  uint32_t lastBurstQ8;
-  uint32_t preBreakawayBurstQ8;
-  uint32_t brakeUntilTick;
-  uint32_t predBrakeTick;
-  uint32_t pulseStartTick;
-  uint32_t pulseEndTick;
-} ServoState;
-static ServoState g_sv;
-#define g_brakeLeadQ4         g_sv.brakeLeadQ4
-#define g_velocityValid       g_sv.velocityValid
-#define g_brakingActive       g_sv.brakingActive
-#define g_predBrakeArmed      g_sv.predBrakeArmed
-#define g_brakeTrackActive    g_sv.brakeTrackActive
-#define g_brakeTrackDir       g_sv.brakeTrackDir
-#define g_pulseArmed          g_sv.pulseArmed
-#define g_pulseActive         g_sv.pulseActive
-#define g_pulseBreakaway      g_sv.pulseBreakaway
-#define g_pulseDurationMs     g_sv.pulseDurationMs
-#define g_pulseDuty           g_sv.pulseDuty
-#define g_lastPulseMs         g_sv.lastPulseMs
-#define g_umPerPulseMs        g_sv.umPerPulseMs
-#define g_pulseDutyTrim       g_sv.pulseDutyTrim
-#define g_primaryMoveSign     g_sv.primaryMoveSign
-#define g_backoffActive       g_sv.backoffActive
-#define g_backoffCount        g_sv.backoffCount
-#define g_settledInTol        g_sv.settledInTol
-#define g_stopConfirmCount    g_sv.stopConfirmCount
-#define g_nearLogged          g_sv.nearLogged
-#define g_settleLogged        g_sv.settleLogged
-#define g_motionTraceEnabled  g_sv.motionTraceEnabled
-#define g_predBrakeLeadUm     g_sv.predBrakeLeadUm
-#define g_prevPositionUm      g_sv.prevPositionUm
-#define g_velocityUmPerTick   g_sv.velocityUmPerTick
-#define g_prePulsePosUm       g_sv.prePulsePosUm
-#define g_prePulseError       g_sv.prePulseError
-#define g_brakeTrackPosUm     g_sv.brakeTrackPosUm
-#define g_brakeTrackVel       g_sv.brakeTrackVel
-#define g_backoffTargetUm     g_sv.backoffTargetUm
-#define g_lastBurstQ8         g_sv.lastBurstQ8
-#define g_preBreakawayBurstQ8 g_sv.preBreakawayBurstQ8
-#define g_brakeUntilTick      g_sv.brakeUntilTick
-#define g_predBrakeTick       g_sv.predBrakeTick
-#define g_pulseStartTick      g_sv.pulseStartTick
-#define g_pulseEndTick        g_sv.pulseEndTick
+/* 3-stage adaptive servo positioning, 1 ms predictive short-brake & CNC anti-backlash state */
+static int32_t g_prevPositionUm;
+static int32_t g_velocityUmPerTick;
+static int32_t g_prePulsePosUm;
+static int32_t g_prePulseError;
+static int32_t g_brakeTrackPosUm;
+static int32_t g_brakeTrackVel;
+static int32_t g_backoffTargetUm;
+static uint32_t g_lastBurstQ8;
+static uint32_t g_preBreakawayBurstQ8;
+static uint32_t g_brakeUntilTick;
+static uint32_t g_predBrakeTick;
+static uint32_t g_pulseStartTick;
+static uint32_t g_pulseEndTick;
+static uint16_t g_predBrakeLeadUm;
+static uint8_t g_brakeLeadQ4[2];
+static uint8_t g_velocityValid;
+static uint8_t g_brakingActive;
+static uint8_t g_predBrakeArmed;
+static uint8_t g_brakeTrackActive;
+static uint8_t g_brakeTrackDir;
+static uint8_t g_pulseArmed;
+static uint8_t g_pulseActive;
+static uint8_t g_pulseBreakaway;
+static uint8_t g_pulseDurationMs;
+static uint8_t g_pulseDuty;
+static uint8_t g_lastPulseMs;
+static uint8_t g_umPerPulseMs;
+static int8_t g_pulseDutyTrim;
+static int8_t g_primaryMoveSign;
+static uint8_t g_backoffActive;
+static uint8_t g_backoffCount;
+static uint8_t g_settledInTol;
+static uint8_t g_stopConfirmCount;
+static uint8_t g_nearLogged;
+static uint8_t g_settleLogged;
+static uint8_t g_motionTraceEnabled;
 
 static void WatchdogInit(void);
 static void WatchdogRefresh(void);
@@ -924,10 +870,7 @@ CONTROL_NOINLINE static void StopDrive(void)
   g_targetReached = 0U;
   g_overcurrentCount = 0U;
   g_captureCount = 0U;
-  if (g_mode != MODE_IDLE)
-  {
-    g_mode = MODE_IDLE;
-  }
+  g_mode = MODE_IDLE;
 }
 
 static void LatchFault(MotionFault fault)
@@ -1040,18 +983,21 @@ CONTROL_NOINLINE static void SendLineEnd(void)
   SendText("\r\n");
 }
 
-CONTROL_NOINLINE static void SendOk(const char *detail)
+CONTROL_NOINLINE static void SendAck(const char *prefix, const char *detail)
 {
-  SendText("A,OK,");
+  SendText(prefix);
   SendText(detail);
   SendLineEnd();
 }
 
+CONTROL_NOINLINE static void SendOk(const char *detail)
+{
+  SendAck("A,OK,", detail);
+}
+
 CONTROL_NOINLINE static void SendError(const char *detail)
 {
-  SendText("A,ERR,");
-  SendText(detail);
-  SendLineEnd();
+  SendAck("A,ERR,", detail);
 }
 
 static uint8_t CanEmitMotionTrace(void)
@@ -1108,18 +1054,21 @@ static uint8_t ReadAdcPair(uint16_t *posRaw, uint16_t *curRaw)
   }
   ADC1->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
   ADC1->CR |= ADC_CR_ADSTART;
-  spin = 8000U;
-  while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
   {
-    if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
+    uint16_t vals[2];
+    uint8_t ch;
+    for (ch = 0U; ch < 2U; ch++)
+    {
+      spin = 8000U;
+      while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
+      {
+        if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
+      }
+      vals[ch] = (uint16_t)ADC1->DR;
+    }
+    *posRaw = vals[0];
+    *curRaw = vals[1];
   }
-  *posRaw = (uint16_t)ADC1->DR;
-  spin = 8000U;
-  while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
-  {
-    if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
-  }
-  *curRaw = (uint16_t)ADC1->DR;
   ADC1->ISR = ADC_ISR_EOS | ADC_ISR_OVR;
   return 1U;
 #endif
@@ -1782,7 +1731,6 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
     }
     StopDrive();
     g_measurePending = 0U;
-    g_captureCount = 0U;
     /* Preserve g_targetUm if STOP is sent as part of STOP+CLEAR_FAULT while a fault is latched;
        once FAULT_NONE, an explicit STOP clears the retained target back to -1. */
     if (g_fault == FAULT_NONE)
@@ -1892,27 +1840,18 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
     }
     else
     {
+      StopDrive();
       g_targetUm = valueUm;
       g_mode = MODE_MOVE;
-      g_targetReached = 0U;
-      g_predBrakeArmed = 0U;
-      g_brakeTrackActive = 0U;
-      g_pulseArmed = 0U;
-      g_pulseActive = 0U;
-      g_pulseBreakaway = 0U;
-      g_backoffActive = 0U;
       g_backoffCount = 0U;
-      g_settledInTol = 0U;
       g_lastPulseMs = 0U;
       g_umPerPulseMs = 3U;
       g_pulseDutyTrim = 0;
       g_primaryMoveSign = (valueUm >= g_positionUm) ? 1 : -1;
-      g_stopConfirmCount = 0U;
       g_nearLogged = 0U;
       g_settleLogged = 0U;
       g_prePulsePosUm = g_positionUm;
       g_prePulseError = valueUm - g_positionUm;
-      SetPwm(0U, 0U);
       g_moveStartTick = HAL_GetTick();
       g_correctionCount = 0U;
       g_lastMoveSign = 0;
@@ -2024,24 +1963,19 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
         SendOk("APPROACH_SET");
       }
     }
-    else if ((sub = MatchPrefix(argument, "INVERT ")) != NULL)
+    else if ((sub = MatchPrefix(argument, "INVERT ")) != NULL ||
+             (sub = MatchPrefix(argument, "TRACE ")) != NULL)
     {
+      uint8_t isInvert = (uint8_t)(argument[0] == 'I');
       if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 1U)
       {
-        SendError("INVERT_REQUIRES_0_OR_1");
+        SendError(isInvert ? "INVERT_REQUIRES_0_OR_1" : "TRACE_REQUIRES_0_OR_1");
       }
-      else
+      else if (isInvert)
       {
         g_parameters.invertDirection = (uint8_t)unsignedValue;
         MarkConfigurationChanged();
         SendOk("INVERT_SET");
-      }
-    }
-    else if ((sub = MatchPrefix(argument, "TRACE ")) != NULL)
-    {
-      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 1U)
-      {
-        SendError("TRACE_REQUIRES_0_OR_1");
       }
       else
       {
@@ -2058,9 +1992,7 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
   {
     StopDrive();
     g_measurePending = 0U;
-    g_captureCount = 0U;
     g_fault = FAULT_NONE;
-    g_overcurrentCount = 0U;
     if (g_feedbackFaultLatched)
     {
       g_feedbackFaultLatched = 0U;
@@ -2427,19 +2359,16 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
               int32_t boTarget = g_targetUm - (int32_t)g_primaryMoveSign * BACKOFF_RUNWAY_UM;
               if (boTarget >= 300 && boTarget <= g_parameters.spanUm - 300)
               {
+                StopDrive();
                 g_backoffActive = 1U;
                 g_backoffTargetUm = boTarget;
                 g_backoffCount++;
-                g_pulseArmed = 0U;
-                g_pulseActive = 0U;
-                g_pulseBreakaway = 0U;
                 g_lastPulseMs = 0U;
                 g_umPerPulseMs = 3U;
                 g_pulseDutyTrim = 0;
                 EmitCorrectionTrace(now, 0U, (uint8_t)(g_primaryMoveSign < 0), 40U, 0U, error);
                 g_mode = MODE_MOVE;
                 g_lastMoveSign = 0;
-                g_stopConfirmCount = 0U;
                 BeginProgressWatch(now);
                 return;
               }
@@ -2513,12 +2442,9 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
       int32_t bRem = (g_backoffTargetUm - g_positionUm) * (-(int32_t)g_primaryMoveSign);
       if (bRem <= 80)
       {
-        g_backoffActive = 0U;
+        StopDrive();
+        g_mode = MODE_MOVE;
         g_lastMoveSign = 0;
-        g_stopConfirmCount = 0U;
-        g_predBrakeArmed = 0U;
-        g_brakeTrackActive = 0U;
-        SetPwm(0U, 0U);
         return;
       }
       extend = (uint8_t)(g_primaryMoveSign < 0);
@@ -2547,11 +2473,9 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         uint32_t waitMs = (uint32_t)(now - g_pulseStartTick);
         uint16_t ramped = (uint16_t)(30U + ((waitMs >> 6) * 4U));
         int32_t moved = (g_positionUm - g_prePulsePosUm) * dirSign;
-        uint8_t asc = (uint8_t)(PointRaw(g_parameters.points[0]) <
-                                PointRaw(g_parameters.points[g_parameters.pointCount - 1U]));
-        int32_t rawDeltaQ8 = asc ? ((int32_t)g_lastBurstQ8 - (int32_t)g_preBreakawayBurstQ8)
-                                 : ((int32_t)g_preBreakawayBurstQ8 - (int32_t)g_lastBurstQ8);
-        int32_t dirRawQ8 = rawDeltaQ8 * dirSign;
+        uint32_t rawDiffQ8 = g_lastBurstQ8 > g_preBreakawayBurstQ8
+                                 ? (g_lastBurstQ8 - g_preBreakawayBurstQ8)
+                                 : (g_preBreakawayBurstQ8 - g_lastBurstQ8);
         if (ramped > 44U) { ramped = 44U; }
         duty = ramped;
         if (moved < 0)
@@ -2559,7 +2483,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
           /* Track mechanical relaxation backwards so real gear engagement triggers immediately. */
           g_prePulsePosUm = g_positionUm;
         }
-        if (moved >= MICRO_BREAKAWAY_UM || (dirRawQ8 >= 128 && dirRawQ8 < 2048))
+        if (moved >= MICRO_BREAKAWAY_UM || (rawDiffQ8 >= 128U && rawDiffQ8 < 2048U))
         {
           /* Preserve ramped duty through the remaining follow-through ms and avoid biasing timed-pulse gain. */
           g_pulseBreakaway = 0U;
@@ -2819,25 +2743,33 @@ void Control_Init(void)
   }
 #endif
   LoadParameters();
-  g_mode = MODE_IDLE;
-  g_fault = FAULT_NONE;
   g_targetUm = -1;
-  g_adcValid = 0U;
-  g_sensorValid = 0U;
-  g_feedbackFaultLatched = 0U;
-  g_targetReached = 0U;
-  g_captureCount = 0U;
-  g_captureIndex = 0U;
-  g_measurePending = 0U;
-  g_measurePosition = 0U;
-  g_directionPending = 0U;
-  g_overcurrentCount = 0U;
-  memset(&g_flt, 0, sizeof(g_flt));
-  memset(&g_sv, 0, sizeof(g_sv));
   g_brakeLeadQ4[0] = 42U;
   g_brakeLeadQ4[1] = 38U;
   g_umPerPulseMs = 3U;
   g_motionTraceEnabled = 1U;
+#ifdef TEST_STM32F0XX_HAL_H
+  /* Host tests invoke Control_Init() repeatedly without Reset_Handler's FillZerobss. */
+  g_fault = FAULT_NONE;
+  g_adcValid = 0U;
+  g_sensorValid = 0U;
+  g_feedbackFaultLatched = 0U;
+  g_captureIndex = 0U;
+  g_measurePending = 0U;
+  g_measurePosition = 0U;
+  g_filterInitialized = 0U;
+  g_subLsbActive = 0U;
+  g_adcFailCount = 0U;
+  g_sensorInvalidCount = 0U;
+  g_spikeRejectCount = 0U;
+  g_velocityValid = 0U;
+  g_velocityUmPerTick = 0;
+  g_backoffCount = 0U;
+  g_primaryMoveSign = 0;
+  g_lastPulseMs = 0U;
+  g_pulseDutyTrim = 0;
+  g_nearLogged = 0U;
+  g_settleLogged = 0U;
   g_rxLength = 0U;
   g_rxHead = 0U;
   g_rxTail = 0U;
@@ -2849,8 +2781,12 @@ void Control_Init(void)
   g_txTail = 0U;
   g_calListActive = 0U;
   g_calListIndex = 0U;
-  g_nextControlTick = HAL_GetTick();
-  g_nextTelemetryTick = HAL_GetTick();
+#endif
+  {
+    uint32_t initTick = HAL_GetTick();
+    g_nextControlTick = initTick;
+    g_nextTelemetryTick = initTick;
+  }
 #ifdef TEST_STM32F0XX_HAL_H
   if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK ||
       HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2) != HAL_OK)
@@ -2862,7 +2798,7 @@ void Control_Init(void)
   TIM3->CR1 |= TIM_CR1_CEN;
 #endif
   g_pwmStarted = 1U;
-  SetPwm(0U, 0U);
+  StopDrive();
   if (watchdogReset)
   {
     RCC->CSR |= RCC_CSR_RMVF;

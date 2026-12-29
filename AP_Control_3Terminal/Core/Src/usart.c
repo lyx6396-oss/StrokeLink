@@ -36,8 +36,7 @@ void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
   __HAL_RCC_USART1_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  /* PA2, PA3 -> AF1 (USART1_TX/RX), Push-Pull, High Speed, No-Pull. */
+  /* PA2, PA3 -> AF1 (USART1_TX/RX), Push-Pull, High Speed, No-Pull (GPIOA clock enabled by MX_GPIO_Init). */
   GPIOA->MODER = (GPIOA->MODER & ~0x000000F0UL) | 0x000000A0UL;
   GPIOA->OTYPER &= ~0x0000000CUL;
   GPIOA->OSPEEDR |= 0x000000F0UL;
