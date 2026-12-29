@@ -105,6 +105,7 @@ void MX_ADC_Init(void)
 
 }
 
+#ifdef SERIAL_DIAGNOSTIC
 void HAL_ADC_MspInit(ADC_HandleTypeDef* adcHandle)
 {
 
@@ -155,6 +156,7 @@ void HAL_ADC_MspDeInit(ADC_HandleTypeDef* adcHandle)
   /* USER CODE END ADC1_MspDeInit 1 */
   }
 }
+#endif
 
 /* USER CODE BEGIN 1 */
 

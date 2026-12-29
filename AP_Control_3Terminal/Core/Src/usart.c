@@ -77,6 +77,7 @@ void MX_USART1_UART_Init(void)
 
 }
 
+#ifdef SERIAL_DIAGNOSTIC
 void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
 {
 
@@ -134,6 +135,7 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
   /* USER CODE END USART1_MspDeInit 1 */
   }
 }
+#endif
 
 /* USER CODE BEGIN 1 */
 

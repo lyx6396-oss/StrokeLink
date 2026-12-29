@@ -652,13 +652,28 @@ static void WatchdogRefresh(void)
   IWDG->KR = IWDG_KEY_RELOAD;
 }
 
+#ifndef TEST_STM32F0XX_HAL_H
+static uint8_t FlashWaitReady(void)
+{
+  uint32_t spin = 200000U;
+  while ((FLASH->SR & FLASH_SR_BSY) != 0U)
+  {
+    WatchdogRefresh();
+    if (--spin == 0U) { return 0U; }
+  }
+  if ((FLASH->SR & FLASH_SR_EOP) != 0U)
+  {
+    FLASH->SR = FLASH_SR_EOP;
+  }
+  return (uint8_t)((FLASH->SR & (FLASH_SR_PGERR | FLASH_SR_WRPRTERR)) == 0U);
+}
+#endif
+
 static HAL_StatusTypeDef SaveParameters(void)
 {
-  FLASH_EraseInitTypeDef erase;
-  uint32_t pageError = 0U;
   const uint8_t *bytes;
   size_t offset;
-  HAL_StatusTypeDef result;
+  HAL_StatusTypeDef result = HAL_OK;
 
   g_parameters.magic = PARAM_MAGIC;
   g_parameters.version = PARAM_VERSION;
@@ -667,19 +682,65 @@ static HAL_StatusTypeDef SaveParameters(void)
   bytes = (const uint8_t *)&g_parameters;
 
   WatchdogRefresh();
-  result = HAL_FLASH_Unlock();
-  if (result != HAL_OK)
+#ifdef TEST_STM32F0XX_HAL_H
   {
-    return result;
-  }
+    FLASH_EraseInitTypeDef erase;
+    uint32_t pageError = 0U;
+    result = HAL_FLASH_Unlock();
+    if (result != HAL_OK)
+    {
+      return result;
+    }
 
-  erase.TypeErase = FLASH_TYPEERASE_PAGES;
-  erase.PageAddress = PARAM_FLASH_ADDRESS;
-  erase.NbPages = 1U;
-  result = HAL_FLASHEx_Erase(&erase, &pageError);
+    erase.TypeErase = FLASH_TYPEERASE_PAGES;
+    erase.PageAddress = PARAM_FLASH_ADDRESS;
+    erase.NbPages = 1U;
+    result = HAL_FLASHEx_Erase(&erase, &pageError);
+    WatchdogRefresh();
+    if (result == HAL_OK)
+    {
+      for (offset = 0U; offset < sizeof(g_parameters); offset += 2U)
+      {
+        uint16_t value = (uint16_t)bytes[offset] |
+                         ((uint16_t)bytes[offset + 1U] << 8);
+        if ((offset & 0x3EU) == 0U)
+        {
+          WatchdogRefresh();
+        }
+        result = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD,
+                                   PARAM_FLASH_ADDRESS + (uint32_t)offset, value);
+        if (result != HAL_OK)
+        {
+          break;
+        }
+      }
+    }
+    (void)HAL_FLASH_Lock();
+  }
+#else
+  if ((FLASH->CR & FLASH_CR_LOCK) != 0U)
+  {
+    FLASH->KEYR = FLASH_KEY1;
+    FLASH->KEYR = FLASH_KEY2;
+  }
+  if ((FLASH->CR & FLASH_CR_LOCK) != 0U || !FlashWaitReady())
+  {
+    FLASH->CR |= FLASH_CR_LOCK;
+    return HAL_ERROR;
+  }
+  FLASH->SR = FLASH_SR_EOP | FLASH_SR_WRPRTERR | FLASH_SR_PGERR;
+  FLASH->CR |= FLASH_CR_PER;
+  FLASH->AR = PARAM_FLASH_ADDRESS;
+  FLASH->CR |= FLASH_CR_STRT;
+  if (!FlashWaitReady())
+  {
+    result = HAL_ERROR;
+  }
+  FLASH->CR &= ~FLASH_CR_PER;
   WatchdogRefresh();
   if (result == HAL_OK)
   {
+    FLASH->CR |= FLASH_CR_PG;
     for (offset = 0U; offset < sizeof(g_parameters); offset += 2U)
     {
       uint16_t value = (uint16_t)bytes[offset] |
@@ -688,16 +749,17 @@ static HAL_StatusTypeDef SaveParameters(void)
       {
         WatchdogRefresh();
       }
-      result = HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD,
-                                 PARAM_FLASH_ADDRESS + (uint32_t)offset, value);
-      if (result != HAL_OK)
+      *(volatile uint16_t *)(PARAM_FLASH_ADDRESS + (uint32_t)offset) = value;
+      if (!FlashWaitReady())
       {
+        result = HAL_ERROR;
         break;
       }
     }
+    FLASH->CR &= ~FLASH_CR_PG;
   }
-
-  (void)HAL_FLASH_Lock();
+  FLASH->CR |= FLASH_CR_LOCK;
+#endif
   WatchdogRefresh();
   if (result == HAL_OK && (!ParametersAreValid((const ControlParameters *)PARAM_FLASH_ADDRESS) ||
       memcmp((const void *)PARAM_FLASH_ADDRESS, &g_parameters, sizeof(g_parameters)) != 0))
@@ -2333,7 +2395,7 @@ static void UpdateMotion(uint32_t now)
         else
         {
           uint32_t waitMs = (uint32_t)(now - g_pulseStartTick);
-          uint16_t ramped = (uint16_t)g_pulseDuty + (uint16_t)((waitMs / 50U) * 4U);
+          uint16_t ramped = (uint16_t)g_pulseDuty + (uint16_t)((waitMs >> 6) * 4U);
           if (ramped > 58U) { ramped = 58U; }
           duty = ramped;
         }
@@ -2353,7 +2415,7 @@ static void UpdateMotion(uint32_t now)
       {
         brakeLeadUm = (uint32_t)g_parameters.nearTargetUm / 2U;
       }
-      aimBiasUm = (uint32_t)g_parameters.toleranceUm / 3U;
+      aimBiasUm = (uint32_t)g_parameters.toleranceUm >> 2;
       if (aimBiasUm > 6U) { aimBiasUm = 6U; }
 
       inTolerance = (uint8_t)(absoluteError <= g_parameters.toleranceUm);
