@@ -4,7 +4,7 @@
 
 TARGET ?= AP_Control_3Terminal
 DEBUG ?= 0
-OPT ?= -Os
+OPT ?= -Oz
 BUILD_DIR ?= build
 
 ifneq (,$(findstring SERIAL_DIAGNOSTIC,$(C_DEFS)))
@@ -18,9 +18,10 @@ Core/Src/gpio.c \
 Core/Src/adc.c \
 Core/Src/usart.c \
 Core/Src/stm32f0xx_it.c \
-Core/Src/stm32f0xx_hal_msp.c \
 Core/Src/system_stm32f0xx.c
 
+ifeq ($(SERIAL_DIAGNOSTIC), 1)
+CORE_C_SOURCES += Core/Src/stm32f0xx_hal_msp.c Core/Src/serial_test.c
 HAL_C_SOURCES = \
 Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_adc.c \
 Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_adc_ex.c \
@@ -37,14 +38,9 @@ Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_flash_ex.c \
 Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_exti.c \
 Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_uart.c \
 Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_uart_ex.c
-
-ifeq ($(SERIAL_DIAGNOSTIC), 1)
-CORE_C_SOURCES += Core/Src/serial_test.c
 else
 CORE_C_SOURCES += Core/Src/control.c Core/Src/tim.c
-HAL_C_SOURCES += \
-Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_tim.c \
-Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal_tim_ex.c
+HAL_C_SOURCES =
 endif
 
 C_SOURCES = $(CORE_C_SOURCES) $(HAL_C_SOURCES)
@@ -110,7 +106,9 @@ CORE_OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(CORE_C_SOURCES:.c=.o)))
 HAL_OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(HAL_C_SOURCES:.c=.o)))
 OBJECTS = $(CORE_OBJECTS) $(HAL_OBJECTS) $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.s=.o)))
 
+ifneq ($(HAL_OBJECTS),)
 $(HAL_OBJECTS): CFLAGS += -Wno-unused-parameter
+endif
 
 vpath %.c $(sort $(dir $(C_SOURCES)))
 vpath %.s $(sort $(dir $(ASM_SOURCES)))

@@ -50,6 +50,14 @@
 #else
 #define CONTROL_NOINLINE
 #endif
+
+#ifdef TEST_STM32F0XX_HAL_H
+#define SET_PWM_CH1(v) __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, (v))
+#define SET_PWM_CH2(v) __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, (v))
+#else
+#define SET_PWM_CH1(v) (TIM3->CCR1 = (v))
+#define SET_PWM_CH2(v) (TIM3->CCR2 = (v))
+#endif
 /* Position comes from measured ADC calibration points. User measured the FPC
    AB track at about 10 kΩ and collector track at about 150 Ω. These ohmic
    values affect the analog loading, not the ADC-raw-to-mm mapping. */
@@ -345,20 +353,37 @@ static void WatchdogRefresh(void);
 CONTROL_NOINLINE static void SendText(const char *text);
 CONTROL_NOINLINE static void SendNumber(int32_t value);
 static void PumpCalibrationStream(void);
-CONTROL_NOINLINE CONTROL_NOINLINE static void StopDrive(void);
-CONTROL_NOINLINE CONTROL_NOINLINE static void EngageShortBrake(uint32_t now);
+CONTROL_NOINLINE static void StopDrive(void);
+CONTROL_NOINLINE static void EngageShortBrake(uint32_t now);
 static const char *FaultCodeName(MotionFault fault);
-static void EmitMotionDone(uint32_t now, const char *reason);
-static void ProcessCommand(char *line);
+CONTROL_NOINLINE static void EmitMotionDone(uint32_t now, const char *reason);
+CONTROL_NOINLINE static void ProcessCommand(char *line);
 static void ProcessUart(void);
-static void UpdateMotion(uint32_t now);
-static void UpdateTelemetry(uint32_t now);
+CONTROL_NOINLINE static void UpdateMotion(uint32_t now);
+CONTROL_NOINLINE static void UpdateTelemetry(uint32_t now);
 CONTROL_NOINLINE static void RefreshPosition(void);
 static void BeginProgressWatch(uint32_t now);
 static uint8_t PositionRawChanged(uint16_t raw, uint16_t reference);
 static uint8_t IsRawPositionPlausible(uint16_t raw);
 static const char *ApplyCalibrationPoint(uint8_t oldPositionValid, int32_t oldPosition,
                                          int32_t position, uint16_t raw);
+
+CONTROL_NOINLINE static uint32_t DivRoundClamp(uint32_t num, uint32_t den, uint32_t lo, uint32_t hi)
+{
+  uint32_t val = (num + (den >> 1)) / den;
+  if (val < lo) { val = lo; }
+  if (val > hi) { val = hi; }
+  return val;
+}
+
+CONTROL_NOINLINE static char *MatchPrefix(char *text, const char *prefix)
+{
+  while (*prefix != '\0')
+  {
+    if (*text++ != *prefix++) { return NULL; }
+  }
+  return text;
+}
 
 static uint16_t BytesChecksum(const void *data, size_t length)
 {
@@ -502,7 +527,7 @@ static uint8_t ParametersAreValid(const ControlParameters *parameters)
 
 /* V1..V4 share their first 18 bytes. Read old-format data directly from
    flash; conversion never needs a second 1 KiB buffer or writes the page. */
-static uint8_t LoadLegacyParameters(void)
+CONTROL_NOINLINE static uint8_t LoadLegacyParameters(void)
 {
   const LegacyV4ControlParameters *v4 = (const LegacyV4ControlParameters *)PARAM_FLASH_ADDRESS;
   const LegacyV3ControlParameters *v3 = (const LegacyV3ControlParameters *)PARAM_FLASH_ADDRESS;
@@ -653,9 +678,10 @@ static void WatchdogRefresh(void)
 }
 
 #ifndef TEST_STM32F0XX_HAL_H
-static uint8_t FlashWaitReady(void)
+CONTROL_NOINLINE static uint8_t FlashWaitReady(void)
 {
   uint32_t spin = 200000U;
+  WatchdogRefresh();
   while ((FLASH->SR & FLASH_SR_BSY) != 0U)
   {
     WatchdogRefresh();
@@ -669,7 +695,7 @@ static uint8_t FlashWaitReady(void)
 }
 #endif
 
-static HAL_StatusTypeDef SaveParameters(void)
+CONTROL_NOINLINE static HAL_StatusTypeDef SaveParameters(void)
 {
   const uint8_t *bytes;
   size_t offset;
@@ -737,7 +763,6 @@ static HAL_StatusTypeDef SaveParameters(void)
     result = HAL_ERROR;
   }
   FLASH->CR &= ~FLASH_CR_PER;
-  WatchdogRefresh();
   if (result == HAL_OK)
   {
     FLASH->CR |= FLASH_CR_PG;
@@ -745,10 +770,6 @@ static HAL_StatusTypeDef SaveParameters(void)
     {
       uint16_t value = (uint16_t)bytes[offset] |
                        ((uint16_t)bytes[offset + 1U] << 8);
-      if ((offset & 0x3EU) == 0U)
-      {
-        WatchdogRefresh();
-      }
       *(volatile uint16_t *)(PARAM_FLASH_ADDRESS + (uint32_t)offset) = value;
       if (!FlashWaitReady())
       {
@@ -783,8 +804,8 @@ CONTROL_NOINLINE static void SetPwm(uint16_t inputA, uint16_t inputB)
     g_driveOutputStartTick = HAL_GetTick();
   }
   g_driveOutputActive = outputActive;
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, inputA);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, inputB);
+  SET_PWM_CH1(inputA);
+  SET_PWM_CH2(inputB);
 }
 
 CONTROL_NOINLINE static void EngageShortBrake(uint32_t now)
@@ -798,12 +819,12 @@ CONTROL_NOINLINE static void EngageShortBrake(uint32_t now)
   {
 #if MOTOR_BRAKE_HIGH_HIGH
     /* Active H-bridge armature short-brake (IN1=1, IN2=1) damps rotor inertia quickly. */
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_PERIOD_COUNTS);
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, PWM_PERIOD_COUNTS);
+    SET_PWM_CH1(PWM_PERIOD_COUNTS);
+    SET_PWM_CH2(PWM_PERIOD_COUNTS);
 #else
     /* Coast-stop fallback (IN1=0, IN2=0) for drivers where 1/1 is not active brake. */
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0U);
-    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0U);
+    SET_PWM_CH1(0U);
+    SET_PWM_CH2(0U);
 #endif
     g_driveOutputActive = 0U;
     g_brakingActive = 1U;
@@ -932,18 +953,29 @@ CONTROL_NOINLINE static void SendField(int32_t value)
   SendText(",");
 }
 
+CONTROL_NOINLINE static void SendTextField(const char *text)
+{
+  SendText(text);
+  SendText(",");
+}
+
+CONTROL_NOINLINE static void SendLineEnd(void)
+{
+  SendText("\r\n");
+}
+
 CONTROL_NOINLINE static void SendOk(const char *detail)
 {
   SendText("A,OK,");
   SendText(detail);
-  SendText("\r\n");
+  SendLineEnd();
 }
 
 CONTROL_NOINLINE static void SendError(const char *detail)
 {
   SendText("A,ERR,");
   SendText(detail);
-  SendText("\r\n");
+  SendLineEnd();
 }
 
 static uint8_t CanEmitMotionTrace(void)
@@ -954,8 +986,7 @@ static uint8_t CanEmitMotionTrace(void)
 CONTROL_NOINLINE static void EmitMotionPrefix(const char *tag, uint32_t now)
 {
   SendText("M,");
-  SendText(tag);
-  SendText(",");
+  SendTextField(tag);
   SendField((int32_t)(uint32_t)(now - g_moveStartTick));
 }
 
@@ -968,7 +999,7 @@ CONTROL_NOINLINE static void EmitMotion4(const char *tag, uint32_t now,
   SendField(b);
   SendField(c);
   SendNumber(d);
-  SendText("\r\n");
+  SendLineEnd();
 }
 
 CONTROL_NOINLINE static void EmitMotionDone(uint32_t now, const char *reason)
@@ -980,7 +1011,7 @@ CONTROL_NOINLINE static void EmitMotionDone(uint32_t now, const char *reason)
   SendField(err);
   SendField(g_correctionCount);
   SendText(reason);
-  SendText("\r\n");
+  SendLineEnd();
 }
 
 static uint8_t ReadAdcPair(uint16_t *posRaw, uint16_t *curRaw)
@@ -1021,7 +1052,7 @@ static uint8_t ReadAdcPair(uint16_t *posRaw, uint16_t *curRaw)
 /* 16x rapid burst oversampling: drop the 2 lowest and 2 highest position outliers,
    then scale the middle 12 samples into Q8 fixed-point (raw * 256) for sub-LSB precision.
    Also flags excessive intra-burst wiper contact chatter (max2 - min2 > ADC_BURST_MAX_SPREAD). */
-static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burstRawOut,
+CONTROL_NOINLINE static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burstRawOut,
                             uint16_t *currentOut, uint8_t *plausibleOut,
                             uint8_t *chatterOut)
 {
@@ -1155,7 +1186,7 @@ CONTROL_NOINLINE static void RefreshPosition(void)
   { g_targetReached = 0U; }
 }
 
-static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t burstPlausible,
+CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t burstPlausible,
                                    uint8_t burstChatter, uint32_t now)
 {
   if (!burstPlausible)
@@ -1441,7 +1472,7 @@ static void CompleteMeasureCalibrationPoint(void)
   SendField(g_measurePosition);
   SendField(raw);
   SendField(low);
-  SendNumber(high); SendText("\r\n");
+  SendNumber(high); SendLineEnd();
 }
 
 /* Keep table moves aligned. Each calibration point is one 32-bit word. */
@@ -1544,7 +1575,7 @@ static void PumpCalibrationStream(void)
   }
   if (g_calListActive == 2U && TxFreeSpace() >= 18U)
   {
-    SendText("\r\n");
+    SendLineEnd();
     SendOk("CAL_LIST");
     g_calListActive = 0U;
   }
@@ -1622,9 +1653,10 @@ static uint8_t SplitArguments(char *text, char **tokens, uint8_t count)
   return (uint8_t)(*cursor == '\0');
 }
 
-static void ProcessCommand(char *line)
+CONTROL_NOINLINE static void ProcessCommand(char *line)
 {
   char *argument;
+  char *sub;
   char *tokens[3];
   int32_t valueUm;
   int32_t oldPositionUm;
@@ -1650,7 +1682,7 @@ static void ProcessCommand(char *line)
     SendError("CAL_MEASURE_BUSY");
     return;
   }
-  if (g_mode != MODE_IDLE && (strncmp(line, "SET ", 4U) == 0 || strncmp(line, "CAL_", 4U) == 0))
+  if (g_mode != MODE_IDLE && (MatchPrefix(line, "SET ") != NULL || MatchPrefix(line, "CAL_") != NULL))
   {
     SendError("STOP_BEFORE_CONFIG");
     return;
@@ -1676,65 +1708,73 @@ static void ProcessCommand(char *line)
     g_targetUm = -1;
     SendOk("STOPPED");
   }
-  else if (strcmp(line, "CAL_MIN") == 0)
+  else if ((argument = MatchPrefix(line, "CAL_")) != NULL)
   {
-    CommandCalibration(0U, "CAL_MIN");
-  }
-  else if (strcmp(line, "CAL_MAX") == 0)
-  {
-    CommandCalibration(g_parameters.spanUm, "CAL_MAX");
-  }
-  else if (strcmp(line, "CAL_LIST") == 0)
-  {
-    SendCalibration();
-  }
-  else if (strncmp(line, "CAL_MEASURE ", 12U) == 0)
-  {
-    if (!ParseMm(line + 12U, &valueUm) || valueUm > g_parameters.spanUm)
-    { SendError("CAL_POINT_RANGE"); }
-    else { StartMeasureCalibrationPoint(valueUm); }
-  }
-  else if (strncmp(line, "CAL_POINT ", 10U) == 0 || strncmp(line, "CAL_DELETE ", 11U) == 0)
-  {
-    uint8_t deleting = (uint8_t)(line[4] == 'D');
-    if (!ParseMm(line + (deleting ? 11U : 10U), &valueUm) || valueUm > g_parameters.spanUm)
-    { SendError("CAL_POINT_RANGE"); }
-    else if (deleting) { DeleteCalibration(valueUm); }
-    else { CommandCalibration(valueUm, "CAL_POINT"); }
-  }
-  else if (strncmp(line, "CAL_SET ", 8U) == 0)
-  {
-    if (!SplitArguments(line + 8U, tokens, 2U) ||
-        !ParseMm(tokens[0], &valueUm) ||
-        !ParseUnsigned(tokens[1], &rawValue) || valueUm > g_parameters.spanUm)
-    { SendError("CAL_POINT_RANGE"); }
+    if (strcmp(argument, "MIN") == 0)
+    {
+      CommandCalibration(0, "CAL_MIN");
+    }
+    else if (strcmp(argument, "MAX") == 0)
+    {
+      CommandCalibration(g_parameters.spanUm, "CAL_MAX");
+    }
+    else if (strcmp(argument, "LIST") == 0)
+    {
+      SendCalibration();
+    }
+    else if (strcmp(argument, "CLEAR") == 0)
+    {
+      ClearCalibration();
+      SendOk("CAL_CLEARED");
+    }
+    else if ((sub = MatchPrefix(argument, "MEASURE ")) != NULL)
+    {
+      if (!ParseMm(sub, &valueUm) || valueUm > g_parameters.spanUm)
+      { SendError("CAL_POINT_RANGE"); }
+      else { StartMeasureCalibrationPoint(valueUm); }
+    }
+    else if ((sub = MatchPrefix(argument, "POINT ")) != NULL ||
+             (sub = MatchPrefix(argument, "DELETE ")) != NULL)
+    {
+      uint8_t deleting = (uint8_t)(argument[0] == 'D');
+      if (!ParseMm(sub, &valueUm) || valueUm > g_parameters.spanUm)
+      { SendError("CAL_POINT_RANGE"); }
+      else if (deleting) { DeleteCalibration(valueUm); }
+      else { CommandCalibration(valueUm, "CAL_POINT"); }
+    }
+    else if ((sub = MatchPrefix(argument, "SET ")) != NULL)
+    {
+      if (!SplitArguments(sub, tokens, 2U) ||
+          !ParseMm(tokens[0], &valueUm) ||
+          !ParseUnsigned(tokens[1], &rawValue) || valueUm > g_parameters.spanUm)
+      { SendError("CAL_POINT_RANGE"); }
+      else
+      {
+        calibrationError = ApplyCalibrationPoint(0U, 0U, valueUm, rawValue);
+        if (calibrationError == NULL) { SendOk("CAL_SET"); }
+        else { SendError(calibrationError); }
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "EDIT ")) != NULL)
+    {
+      if (!SplitArguments(sub, tokens, 3U) ||
+          !ParseMm(tokens[0], &oldPositionUm) ||
+          !ParseMm(tokens[1], &newPositionUm) ||
+          !ParseUnsigned(tokens[2], &rawValue) ||
+          oldPositionUm > g_parameters.spanUm || newPositionUm > g_parameters.spanUm)
+      { SendError("CAL_POINT_RANGE"); }
+      else
+      {
+        calibrationError = ApplyCalibrationPoint(1U, oldPositionUm,
+                                                 newPositionUm, rawValue);
+        if (calibrationError == NULL) { SendOk("CAL_EDITED"); }
+        else { SendError(calibrationError); }
+      }
+    }
     else
     {
-      calibrationError = ApplyCalibrationPoint(0U, 0U, valueUm, rawValue);
-      if (calibrationError == NULL) { SendOk("CAL_SET"); }
-      else { SendError(calibrationError); }
+      SendError("UNKNOWN_COMMAND");
     }
-  }
-  else if (strncmp(line, "CAL_EDIT ", 9U) == 0)
-  {
-    if (!SplitArguments(line + 9U, tokens, 3U) ||
-        !ParseMm(tokens[0], &oldPositionUm) ||
-        !ParseMm(tokens[1], &newPositionUm) ||
-        !ParseUnsigned(tokens[2], &rawValue) ||
-        oldPositionUm > g_parameters.spanUm || newPositionUm > g_parameters.spanUm)
-    { SendError("CAL_POINT_RANGE"); }
-    else
-    {
-      calibrationError = ApplyCalibrationPoint(1U, oldPositionUm,
-                                               newPositionUm, rawValue);
-      if (calibrationError == NULL) { SendOk("CAL_EDITED"); }
-      else { SendError(calibrationError); }
-    }
-  }
-  else if (strcmp(line, "CAL_CLEAR") == 0)
-  {
-    ClearCalibration();
-    SendOk("CAL_CLEARED");
   }
   else if (strcmp(line, "SAVE") == 0)
   {
@@ -1751,9 +1791,9 @@ static void ProcessCommand(char *line)
       SendError("FLASH_SAVE");
     }
   }
-  else if (strncmp(line, "MOVE ", 5U) == 0)
+  else if ((sub = MatchPrefix(line, "MOVE ")) != NULL)
   {
-    if (!ParseMm(line + 5U, &valueUm) ||
+    if (!ParseMm(sub, &valueUm) ||
         valueUm < 0 || valueUm > g_parameters.spanUm)
     {
       SendError("TARGET_RANGE");
@@ -1803,15 +1843,15 @@ static void ProcessCommand(char *line)
   {
     StartJog(0U);
   }
-  else if (strncmp(line, "SET SPAN ", 9U) == 0)
+  else if ((argument = MatchPrefix(line, "SET ")) != NULL)
   {
-    if (!ParseMm(line + 9U, &valueUm) || valueUm < SPAN_MIN_UM || valueUm > SPAN_MAX_UM)
+    if ((sub = MatchPrefix(argument, "SPAN ")) != NULL)
     {
-      SendError("SPAN_RANGE_1_TO_500_MM");
-    }
-    else
-    {
-      if (g_parameters.spanUm != valueUm)
+      if (!ParseMm(sub, &valueUm) || valueUm < SPAN_MIN_UM || valueUm > SPAN_MAX_UM)
+      {
+        SendError("SPAN_RANGE_1_TO_500_MM");
+      }
+      else if (g_parameters.spanUm != valueUm)
       {
         g_parameters.spanUm = valueUm;
         ClearCalibration();
@@ -1819,118 +1859,112 @@ static void ProcessCommand(char *line)
       }
       else { SendOk("SPAN_SET"); }
     }
-  }
-  else if (strncmp(line, "SET SPEED ", 10U) == 0)
-  {
-    if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue < 25U || unsignedValue > 100U)
+    else if ((sub = MatchPrefix(argument, "SPEED ")) != NULL)
     {
-      SendError("SPEED_RANGE_25_TO_100");
+      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue < 25U || unsignedValue > 100U)
+      {
+        SendError("SPEED_RANGE_25_TO_100");
+      }
+      else
+      {
+        g_parameters.speedPercent = (uint8_t)unsignedValue;
+        MarkConfigurationChanged();
+        SendOk("SPEED_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "TOL ")) != NULL)
+    {
+      if (!ParseMm(sub, &valueUm) || valueUm > TOLERANCE_MAX_UM)
+      {
+        SendError("TOL_RANGE_0_TO_5_MM");
+      }
+      else
+      {
+        g_parameters.toleranceUm = (uint16_t)valueUm;
+        MarkConfigurationChanged();
+        SendOk("TOL_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "LIMIT ")) != NULL)
+    {
+      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 1200U)
+      {
+        SendError("LIMIT_RANGE_0_TO_1200_MA");
+      }
+      else
+      {
+        g_parameters.currentLimitMa = unsignedValue;
+        g_overcurrentCount = 0U;
+        MarkConfigurationChanged();
+        SendOk("LIMIT_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "STARTUP_DELAY ")) != NULL ||
+             (sub = MatchPrefix(argument, "OVERCURRENT_CONFIRM ")) != NULL)
+    {
+      uint8_t isStartup = (uint8_t)(argument[0] == 'S');
+      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 2550U ||
+          (unsignedValue % 10U) != 0U)
+      {
+        SendError(isStartup ? "STARTUP_DELAY_RANGE_0_TO_2550_STEP_10_MS"
+                            : "OVERCURRENT_CONFIRM_RANGE_0_TO_2550_STEP_10_MS");
+      }
+      else
+      {
+        uint8_t ticks10 = (uint8_t)(unsignedValue / 10U);
+        if (isStartup) { g_parameters.startupProtectDelay10Ms = ticks10; }
+        else { g_parameters.overCurrentConfirm10Ms = ticks10; }
+        g_overcurrentCount = 0U;
+        MarkConfigurationChanged();
+        SendOk(isStartup ? "STARTUP_DELAY_SET" : "OVERCURRENT_CONFIRM_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "APPROACH ")) != NULL)
+    {
+      if (!SplitArguments(sub, tokens, 2U) ||
+          !ParseMm(tokens[0], &valueUm) ||
+          !ParseUnsigned(tokens[1], &unsignedValue) ||
+          valueUm < NEAR_TARGET_MIN_UM || valueUm > NEAR_TARGET_MAX_UM ||
+          unsignedValue < 25U || unsignedValue > 100U)
+      {
+        SendError("APPROACH_RANGE_0_001_TO_10_MM_PWM_25_TO_100");
+      }
+      else
+      {
+        g_parameters.nearTargetUm = (uint16_t)valueUm;
+        g_parameters.nearTargetDutyPercent = (uint8_t)unsignedValue;
+        MarkConfigurationChanged();
+        SendOk("APPROACH_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "INVERT ")) != NULL)
+    {
+      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 1U)
+      {
+        SendError("INVERT_REQUIRES_0_OR_1");
+      }
+      else
+      {
+        g_parameters.invertDirection = (uint8_t)unsignedValue;
+        MarkConfigurationChanged();
+        SendOk("INVERT_SET");
+      }
+    }
+    else if ((sub = MatchPrefix(argument, "TRACE ")) != NULL)
+    {
+      if (!ParseUnsigned(sub, &unsignedValue) || unsignedValue > 1U)
+      {
+        SendError("TRACE_REQUIRES_0_OR_1");
+      }
+      else
+      {
+        g_motionTraceEnabled = (uint8_t)unsignedValue;
+        SendOk("TRACE_SET");
+      }
     }
     else
     {
-      g_parameters.speedPercent = (uint8_t)unsignedValue;
-      MarkConfigurationChanged();
-      SendOk("SPEED_SET");
-    }
-  }
-  else if (strncmp(line, "SET TOL ", 8U) == 0)
-  {
-    if (!ParseMm(line + 8U, &valueUm) || valueUm > TOLERANCE_MAX_UM)
-    {
-      SendError("TOL_RANGE_0_TO_5_MM");
-    }
-    else
-    {
-      g_parameters.toleranceUm = (uint16_t)valueUm;
-      MarkConfigurationChanged();
-      SendOk("TOL_SET");
-    }
-  }
-  else if (strncmp(line, "SET LIMIT ", 10U) == 0)
-  {
-    if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue > 1200U)
-    {
-      SendError("LIMIT_RANGE_0_TO_1200_MA");
-    }
-    else
-    {
-      g_parameters.currentLimitMa = unsignedValue;
-      g_overcurrentCount = 0U;
-      MarkConfigurationChanged();
-      SendOk("LIMIT_SET");
-    }
-  }
-  else if (strncmp(line, "SET STARTUP_DELAY ", 18U) == 0)
-  {
-    if (!ParseUnsigned(line + 18U, &unsignedValue) || unsignedValue > 2550U ||
-        (unsignedValue % 10U) != 0U)
-    {
-      SendError("STARTUP_DELAY_RANGE_0_TO_2550_STEP_10_MS");
-    }
-    else
-    {
-      g_parameters.startupProtectDelay10Ms = (uint8_t)(unsignedValue / 10U);
-      g_overcurrentCount = 0U;
-      MarkConfigurationChanged();
-      SendOk("STARTUP_DELAY_SET");
-    }
-  }
-  else if (strncmp(line, "SET OVERCURRENT_CONFIRM ", 24U) == 0)
-  {
-    if (!ParseUnsigned(line + 24U, &unsignedValue) || unsignedValue > 2550U ||
-        (unsignedValue % 10U) != 0U)
-    {
-      SendError("OVERCURRENT_CONFIRM_RANGE_0_TO_2550_STEP_10_MS");
-    }
-    else
-    {
-      g_parameters.overCurrentConfirm10Ms = (uint8_t)(unsignedValue / 10U);
-      g_overcurrentCount = 0U;
-      MarkConfigurationChanged();
-      SendOk("OVERCURRENT_CONFIRM_SET");
-    }
-  }
-  else if (strncmp(line, "SET APPROACH ", 13U) == 0)
-  {
-    if (!SplitArguments(line + 13U, tokens, 2U) ||
-        !ParseMm(tokens[0], &valueUm) ||
-        !ParseUnsigned(tokens[1], &unsignedValue) ||
-        valueUm < NEAR_TARGET_MIN_UM || valueUm > NEAR_TARGET_MAX_UM ||
-        unsignedValue < 25U || unsignedValue > 100U)
-    {
-      SendError("APPROACH_RANGE_0_001_TO_10_MM_PWM_25_TO_100");
-    }
-    else
-    {
-      g_parameters.nearTargetUm = (uint16_t)valueUm;
-      g_parameters.nearTargetDutyPercent = (uint8_t)unsignedValue;
-      MarkConfigurationChanged();
-      SendOk("APPROACH_SET");
-    }
-  }
-  else if (strncmp(line, "SET INVERT ", 11U) == 0)
-  {
-    if (!ParseUnsigned(line + 11U, &unsignedValue) || unsignedValue > 1U)
-    {
-      SendError("INVERT_REQUIRES_0_OR_1");
-    }
-    else
-    {
-      g_parameters.invertDirection = (uint8_t)unsignedValue;
-      MarkConfigurationChanged();
-      SendOk("INVERT_SET");
-    }
-  }
-  else if (strncmp(line, "SET TRACE ", 10U) == 0)
-  {
-    if (!ParseUnsigned(line + 10U, &unsignedValue) || unsignedValue > 1U)
-    {
-      SendError("TRACE_REQUIRES_0_OR_1");
-    }
-    else
-    {
-      g_motionTraceEnabled = (uint8_t)unsignedValue;
-      SendOk("TRACE_SET");
+      SendError("UNKNOWN_COMMAND");
     }
   }
   else if (strcmp(line, "CLEAR_FAULT") == 0)
@@ -1945,12 +1979,6 @@ static void ProcessCommand(char *line)
   }
   else
   {
-    argument = line;
-    while (*argument != '\0' && *argument != ' ')
-    {
-      argument++;
-    }
-    *argument = '\0';
     SendError("UNKNOWN_COMMAND");
   }
 }
@@ -2067,7 +2095,7 @@ void Control_UartRxErrorFromIsr(void)
 CONTROL_NOINLINE static void SetDriveDirection(uint8_t extend, uint16_t dutyPercent, uint32_t now)
 {
   uint8_t direction = (uint8_t)(extend ^ g_parameters.invertDirection);
-  uint16_t compare = (uint16_t)((PWM_PERIOD_COUNTS * dutyPercent) / 100U);
+  uint16_t compare = (uint16_t)(dutyPercent * (PWM_PERIOD_COUNTS / 100U));
 
   if (g_brakingActive)
   {
@@ -2135,10 +2163,10 @@ static void EmitCorrectionTrace(uint32_t now, uint8_t isPulse, uint8_t extend,
   SendField(pulseMs);
   SendField(g_positionUm);
   SendNumber(error);
-  SendText("\r\n");
+  SendLineEnd();
 }
 
-static void UpdateMotion(uint32_t now)
+CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
 {
   uint8_t extend = 0U;
   uint16_t duty = g_parameters.speedPercent;
@@ -2240,10 +2268,7 @@ static void UpdateMotion(uint32_t now)
                                                   : (g_brakeTrackPosUm - g_positionUm);
           if (coast > 5 && coast < 500)
           {
-            uint32_t measQ4 = ((uint32_t)coast * 16U + (uint32_t)g_brakeTrackVel / 2U) /
-                              (uint32_t)g_brakeTrackVel;
-            if (measQ4 < 12U) { measQ4 = 12U; }
-            if (measQ4 > 72U) { measQ4 = 72U; }
+            uint32_t measQ4 = DivRoundClamp((uint32_t)coast * 16U, (uint32_t)g_brakeTrackVel, 12U, 72U);
             g_brakeLeadQ4[g_brakeTrackDir] = (uint8_t)(((uint16_t)g_brakeLeadQ4[g_brakeTrackDir] * 3U +
                                                         measQ4 + 2U) / 4U);
           }
@@ -2297,9 +2322,7 @@ static void UpdateMotion(uint32_t now)
           }
           else
           {
-            uint32_t measured = ((uint32_t)movedDir + g_lastPulseMs / 2U) / g_lastPulseMs;
-            if (measured < 1U) { measured = 1U; }
-            if (measured > 48U) { measured = 48U; }
+            uint32_t measured = DivRoundClamp((uint32_t)movedDir, g_lastPulseMs, 1U, 48U);
             g_umPerPulseMs = (uint8_t)(((uint32_t)g_umPerPulseMs + measured) / 2U);
           }
         }
@@ -2323,9 +2346,7 @@ static void UpdateMotion(uint32_t now)
             if (baseDuty < 24) { baseDuty = 24; }
             if (baseDuty > 58) { baseDuty = 58; }
             if (aimUm < minAim) { aimUm = minAim; }
-            pulseMs = (aimUm + g_umPerPulseMs / 2U) / g_umPerPulseMs;
-            if (pulseMs < 2U) { pulseMs = 2U; }
-            if (pulseMs > 45U) { pulseMs = 45U; }
+            pulseMs = DivRoundClamp(aimUm, g_umPerPulseMs, 2U, 45U);
             g_pulseArmed = 1U;
             g_pulseActive = 0U;
             g_pulseBreakaway = needBreakaway;
@@ -2386,10 +2407,7 @@ static void UpdateMotion(uint32_t now)
           {
             uint32_t extraUm = (uint32_t)(rem - (int32_t)microCoastUm);
             uint32_t stepVel = (uint32_t)(approachVel > 15 ? approachVel : 15);
-            uint32_t extraMs = (extraUm * CONTROL_TICK_MS + stepVel / 2U) / stepVel;
-            if (extraMs < 2U) { extraMs = 2U; }
-            if (extraMs > 45U) { extraMs = 45U; }
-            g_pulseEndTick = now + extraMs;
+            g_pulseEndTick = now + DivRoundClamp(extraUm * CONTROL_TICK_MS, stepVel, 2U, 45U);
           }
         }
         else
@@ -2458,10 +2476,8 @@ static void UpdateMotion(uint32_t now)
             absoluteError < brakeLeadUm + aimBiasUm + (uint32_t)approachVel)
         {
           uint32_t remToBrake = absoluteError - (brakeLeadUm + aimBiasUm);
-          uint32_t delayMs = (remToBrake * CONTROL_TICK_MS + (uint32_t)approachVel / 2U) /
-                             (uint32_t)approachVel;
-          if (delayMs < 1U) { delayMs = 1U; }
-          if (delayMs >= CONTROL_TICK_MS) { delayMs = CONTROL_TICK_MS - 1U; }
+          uint32_t delayMs = DivRoundClamp(remToBrake * CONTROL_TICK_MS, (uint32_t)approachVel,
+                                           1U, CONTROL_TICK_MS - 1U);
           g_predBrakeArmed = 1U;
           g_predBrakeTick = now + delayMs;
           g_predBrakeLeadUm = (uint16_t)(brakeLeadUm > 65535U ? 65535U : brakeLeadUm);
@@ -2582,7 +2598,7 @@ static const char *FaultName(void)
   return FaultCodeName(g_fault);
 }
 
-static void UpdateTelemetry(uint32_t now)
+CONTROL_NOINLINE static void UpdateTelemetry(uint32_t now)
 {
   if (g_calListActive != 0U || (int32_t)(now - g_nextTelemetryTick) < 0 || TxFreeSpace() < 140U)
   {
@@ -2594,8 +2610,7 @@ static void UpdateTelemetry(uint32_t now)
   SendField(g_adcValid ? g_positionRaw : -1);
   SendField(g_positionUm);
   SendField(g_targetUm);
-  SendText(StateName()); SendText(","); SendText(StatusName()); SendText(",");
-  SendText(FaultName()); SendText(",");
+  SendTextField(StateName()); SendTextField(StatusName()); SendTextField(FaultName());
   SendField(g_currentEstimateMa);
   SendField(g_parameters.calibrationMask);
   SendField(g_parameters.spanUm);
@@ -2610,14 +2625,14 @@ static void UpdateTelemetry(uint32_t now)
   SendField(g_parameters.nearTargetUm);
   SendField(g_parameters.nearTargetDutyPercent);
   SendField((uint16_t)g_parameters.startupProtectDelay10Ms * 10U);
-  SendNumber((uint16_t)g_parameters.overCurrentConfirm10Ms * 10U); SendText("\r\n");
+  SendNumber((uint16_t)g_parameters.overCurrentConfirm10Ms * 10U); SendLineEnd();
 }
 
 void Control_Init(void)
 {
   uint8_t watchdogReset = (uint8_t)((RCC->CSR & RCC_CSR_IWDGRSTF) != 0U);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0U);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0U);
+  SET_PWM_CH1(0U);
+  SET_PWM_CH2(0U);
 #ifdef TEST_STM32F0XX_HAL_H
   if (HAL_ADCEx_Calibration_Start(&hadc) != HAL_OK) { Error_Handler(); }
 #else

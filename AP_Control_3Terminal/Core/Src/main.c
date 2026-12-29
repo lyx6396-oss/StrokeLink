@@ -78,7 +78,13 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+#ifdef SERIAL_DIAGNOSTIC
   HAL_Init();
+#else
+  FLASH->ACR |= FLASH_ACR_PRFTBE;
+  __HAL_RCC_SYSCFG_CLK_ENABLE();
+  __HAL_RCC_PWR_CLK_ENABLE();
+#endif
 
   /* USER CODE BEGIN Init */
 
@@ -128,6 +134,9 @@ int main(void)
   * @retval None
   */
 #ifndef SERIAL_DIAGNOSTIC
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
 static void WaitRegFlag(volatile uint32_t *reg, uint32_t mask, uint32_t expected)
 {
   uint32_t timeout = 200000U;
@@ -162,8 +171,7 @@ void SystemClock_Config(void)
   WaitRegFlag(&RCC->CR, RCC_CR_PLLRDY, RCC_CR_PLLRDY);
   RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_PLL;
   WaitRegFlag(&RCC->CFGR, RCC_CFGR_SWS, RCC_CFGR_SWS_PLL);
-  SystemCoreClock = 48000000UL;
-  (void)HAL_InitTick(TICK_INT_PRIORITY);
+  (void)SysTick_Config(48000U);
   return;
 #else
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};

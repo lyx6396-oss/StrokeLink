@@ -46,7 +46,14 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
+#ifndef SERIAL_DIAGNOSTIC
+static volatile uint32_t g_sysTickMs;
 
+uint32_t HAL_GetTick(void)
+{
+  return g_sysTickMs;
+}
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -60,7 +67,9 @@
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
+#ifdef SERIAL_DIAGNOSTIC
 extern UART_HandleTypeDef huart1;
+#endif
 /* USER CODE BEGIN EV */
 
 /* USER CODE END EV */
@@ -132,7 +141,11 @@ void SysTick_Handler(void)
   /* USER CODE BEGIN SysTick_IRQn 0 */
 
   /* USER CODE END SysTick_IRQn 0 */
+#ifdef SERIAL_DIAGNOSTIC
   HAL_IncTick();
+#else
+  g_sysTickMs++;
+#endif
   /* USER CODE BEGIN SysTick_IRQn 1 */
 
   /* USER CODE END SysTick_IRQn 1 */

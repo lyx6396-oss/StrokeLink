@@ -24,7 +24,9 @@
 
 /* USER CODE END 0 */
 
+#ifdef SERIAL_DIAGNOSTIC
 TIM_HandleTypeDef htim3;
+#endif
 
 /* TIM3 init function */
 void MX_TIM3_Init(void)
@@ -32,7 +34,6 @@ void MX_TIM3_Init(void)
 
   /* USER CODE BEGIN TIM3_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
-  htim3.Instance = TIM3;
   __HAL_RCC_TIM3_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   TIM3->CR1 = 0U;
@@ -53,8 +54,7 @@ void MX_TIM3_Init(void)
   GPIOA->OSPEEDR &= ~0x0000F000UL;
   GPIOA->PUPDR &= ~0x0000F000UL;
   GPIOA->AFR[0] = (GPIOA->AFR[0] & ~0xFF000000UL) | 0x11000000UL;
-  return;
-#endif
+#else
   /* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -105,7 +105,7 @@ void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 2 */
   HAL_TIM_MspPostInit(&htim3);
-
+#endif
 }
 
 #ifdef SERIAL_DIAGNOSTIC

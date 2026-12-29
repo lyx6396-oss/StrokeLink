@@ -24,7 +24,9 @@
 
 /* USER CODE END 0 */
 
+#ifdef SERIAL_DIAGNOSTIC
 UART_HandleTypeDef huart1;
+#endif
 
 /* USART1 init function */
 
@@ -33,7 +35,6 @@ void MX_USART1_UART_Init(void)
 
   /* USER CODE BEGIN USART1_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
-  huart1.Instance = USART1;
   __HAL_RCC_USART1_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   /* PA2, PA3 -> AF1 (USART1_TX/RX), Push-Pull, High Speed, No-Pull. */
@@ -48,10 +49,9 @@ void MX_USART1_UART_Init(void)
   USART1->BRR = (48000000U + 57600U) / 115200U;
   USART1->ICR = 0xFFFFFFFFUL;
   USART1->CR1 = USART_CR1_TE | USART_CR1_RE | USART_CR1_UE;
-  HAL_NVIC_SetPriority(USART1_IRQn, 1, 0);
-  HAL_NVIC_EnableIRQ(USART1_IRQn);
-  return;
-#endif
+  NVIC_SetPriority(USART1_IRQn, 1U);
+  NVIC_EnableIRQ(USART1_IRQn);
+#else
   /* USER CODE END USART1_Init 0 */
 
   /* USER CODE BEGIN USART1_Init 1 */
@@ -74,7 +74,7 @@ void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 2 */
 
   /* USER CODE END USART1_Init 2 */
-
+#endif
 }
 
 #ifdef SERIAL_DIAGNOSTIC
