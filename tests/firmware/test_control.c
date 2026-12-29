@@ -844,13 +844,14 @@ static void test_cnc_backoff_and_001mm_tolerance(void)
     for (int i = 0; i < 40; ++i) {
         ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
     }
-    /* Enter MOVE 25.000 from 25.035 as if primary approach was +EXT and overshot +35 um. */
+    /* Enter MODE_SETTLE at 25.035 as if primary +EXT approach just braked with +35 um overshoot. */
     {
         const char *cmd = "MOVE 25.000\r\n";
         for (const char *c = cmd; *c; ++c) Control_UartRxByteFromIsr((uint8_t)*c);
     }
     Control_Task(); drain_tx(); wire[0] = '\0';
     g_primaryMoveSign = 1; /* Mark original approach as +EXT so -35 um error is a reversal into backlash */
+    EnterSettleMode(ticks, 0U, g_targetUm - g_positionUm);
     for (int ms = 0; ms < 12000; ++ms) {
         ticks += 1U;
         uint16_t ch1 = htim3.pwm[0], ch2 = htim3.pwm[1];
