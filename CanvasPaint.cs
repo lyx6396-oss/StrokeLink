@@ -372,15 +372,32 @@ namespace StrokeController
             const float gap = 10f;
             float y = inner.Y;
 
-            // Header row: title, clear-fault button, optional warning capsule (only when feedback invalid), motion state.
+            // Header row: title, clear-fault button, optional warning capsule (only when feedback invalid), motion / fault state.
             Dp.Text(g, "实时行程", UiFonts.Title, theme.Text, inner.X, y, 140f, 30f, Dp.LeftMid);
             float right = inner.Right;
-            float stateW = Math.Min(200f, Math.Max(58f, Dp.Measure(g, stateText, UiFonts.SmallBold).Width + 18f));
-            float stateX = right - stateW;
             float stateMid = y + 15f;
-            Color dotColorReady = stateColor;
-            using (Brush dot = new SolidBrush(dotColorReady)) g.FillEllipse(dot, stateX, stateMid - 3f, 6f, 6f);
-            Dp.Text(g, stateText, UiFonts.SmallBold, stateColor, new RectangleF(stateX + 11f, y, stateW - 11f, 30f), Dp.LeftMidEllipsis);
+            bool hasFaultState = Fresh && device != null && device.Fault != "NONE";
+            faultStatusPillRect = RectangleF.Empty;
+            float stateX;
+            if (hasFaultState)
+            {
+                SizeF fs = Dp.Measure(g, stateText, UiFonts.SmallBold);
+                float pillH = 26f;
+                float pillW = Math.Min(210f, Math.Max(118f, fs.Width + 28f));
+                stateX = right - pillW;
+                RectangleF faultPill = new RectangleF(stateX, stateMid - pillH / 2f, pillW, pillH);
+                faultStatusPillRect = faultPill;
+                Dp.Round(g, faultPill, pillH / 2f, theme.DangerTint, Color.Transparent, 1f);
+                using (Brush dot = new SolidBrush(theme.Danger)) g.FillEllipse(dot, faultPill.X + 10f, stateMid - 3f, 6f, 6f);
+                Dp.Text(g, stateText, UiFonts.SmallBold, theme.DangerText, new RectangleF(faultPill.X + 21f, faultPill.Y, faultPill.Width - 28f, pillH), Dp.LeftMidEllipsis);
+            }
+            else
+            {
+                float stateW = Math.Min(200f, Math.Max(58f, Dp.Measure(g, stateText, UiFonts.SmallBold).Width + 18f));
+                stateX = right - stateW;
+                using (Brush dot = new SolidBrush(stateColor)) g.FillEllipse(dot, stateX, stateMid - 3f, 6f, 6f);
+                Dp.Text(g, stateText, UiFonts.SmallBold, stateColor, new RectangleF(stateX + 11f, y, stateW - 11f, 30f), Dp.LeftMidEllipsis);
+            }
             float qX = stateX;
             feedbackQualityPillRect = RectangleF.Empty;
             if (!String.IsNullOrEmpty(feedbackQualityText))
@@ -667,23 +684,27 @@ namespace StrokeController
         }
 
         private void GetChannelHudState(int idx, out string title, out Color accent, out string badgePct,
-            out string valText, out string unitText, out bool hasVal, out float normRatio, out bool isLockedTol, out bool isOver)
+            out string valText, out string unitText, out bool hasVal, out float normRatio, out bool isLockedTol, out bool isOver, out bool isFaultChannel)
         {
             bool hasDev = Fresh && device != null;
             int raw = hasDev ? device.Raw : -1;
             int current = device != null ? device.Current : -1;
             int limit = device != null ? device.Limit : 0;
-            bool hasErr = hasDev && device.PositionValid && device.Target >= 0;
-            int errUm = hasErr ? (device.Target - device.Position) : 0;
-            isLockedTol = hasErr && Math.Abs(errUm) <= Math.Max(1, device.Tolerance);
+            bool isFault = hasDev && device.Fault != "NONE";
+            bool isPosFault = isFault && device.Fault != "OVERCURRENT";
+            int effTarget = hasDev ? EffectiveTargetUm(device) : -1;
+            bool hasErr = hasDev && device.PositionValid && effTarget >= 0;
+            int errUm = hasErr ? (effTarget - device.Position) : 0;
+            isLockedTol = !isFault && hasErr && Math.Abs(errUm) <= Math.Max(1, device.Tolerance);
             isOver = false;
+            isFaultChannel = false;
             normRatio = 0f;
             badgePct = "";
 
             if (idx == 0)
             {
                 title = "目标位置";
-                accent = theme.Primary;
+                accent = isPosFault ? theme.Warning : theme.Primary;
                 ParseStatValue(targetStatText, out valText, out unitText, out hasVal);
                 if (gaugeHasSpan && gaugeTarget >= 0m && gaugeSpan > 0m)
                     normRatio = Math.Max(0f, Math.Min(1f, (float)(gaugeTarget / gaugeSpan)));
@@ -692,7 +713,12 @@ namespace StrokeController
             {
                 title = "距目标";
                 ParseStatValue(errorStatText, out valText, out unitText, out hasVal);
-                if (hasErr)
+                if (isPosFault)
+                {
+                    accent = theme.Danger;
+                    isFaultChannel = true;
+                }
+                else if (hasErr)
                 {
                     if (isLockedTol)
                     {
@@ -726,6 +752,7 @@ namespace StrokeController
                 {
                     normRatio = Math.Max(0f, Math.Min(1f, (float)current / limit));
                     isOver = current >= limit || (device != null && device.Fault == "OVERCURRENT");
+                    isFaultChannel = device != null && device.Fault == "OVERCURRENT";
                     accent = isOver ? theme.Danger : normRatio > 0.75f ? theme.Warning : theme.Success;
                     badgePct = Math.Min(999, (int)Math.Round((float)current / limit * 100f)).ToString(CultureInfo.InvariantCulture) + "%";
                 }
@@ -753,23 +780,24 @@ namespace StrokeController
             {
                 RectangleF card = GridCell(dock, gap, dock.Y, dock.Height, i, 1);
                 string title, badgePct, valText, unitText;
-                Color accent; bool hasVal, isLockedTol, isOver;
+                Color accent; bool hasVal, isLockedTol, isOver, isFaultChannel;
                 float normRatio;
                 GetChannelHudState(i, out title, out accent, out badgePct, out valText, out unitText, out hasVal,
-                    out normRatio, out isLockedTol, out isOver);
+                    out normRatio, out isLockedTol, out isOver, out isFaultChannel);
 
                 // 1) Recessed OLED/LCD Screen Base + Tinted Pixel Marquee Cap + Crisp 2-Step Pixel Outer Frame
                 DrawPixelSteppedBox(g, card, 2, screenFill, Color.Transparent, null, null);
                 Color capBase = theme.IsLight ? Color.FromArgb(0xEC, 0xF0, 0xF7) : Color.FromArgb(0x24, 0x27, 0x2E);
-                Color capFill = CanvasTheme.Blend(capBase, accent, theme.IsLight ? 0.14f : 0.18f);
-                Color capRule = CanvasTheme.Alpha(accent, theme.IsLight ? 0.25f : 0.30f);
+                Color capFill = CanvasTheme.Blend(capBase, accent, isFaultChannel ? (theme.IsLight ? 0.22f : 0.30f) : (theme.IsLight ? 0.14f : 0.18f));
+                Color capRule = CanvasTheme.Alpha(accent, isFaultChannel ? 0.55f : (theme.IsLight ? 0.25f : 0.30f));
+                Color cardBorder = isFaultChannel ? CanvasTheme.Alpha(theme.Danger, theme.IsLight ? 0.65f : 0.72f) : frameBorder;
                 DrawPixelTopCap(g, card, capH, 2, capFill, capRule);
-                DrawPixelSteppedBox(g, card, 2, Color.Transparent, frameBorder, null, null);
+                DrawPixelSteppedBox(g, card, 2, Color.Transparent, cardBorder, null, null);
 
                 // 2) Clean Icon-Free Marquee Cap Header: Title flush on left; 3x5 Micro-Pixel % ONLY on Current card
                 float padX = 11f;
-                float rightReserve = badgePct.Length > 0 ? 34f : 0f;
-                Dp.Text(g, title, UiFonts.SmallBold, theme.IsLight ? theme.Text : Color.FromArgb(0xDC, 0xE0, 0xE6),
+                float rightReserve = badgePct.Length > 0 ? 34f : (isFaultChannel && i == 1 ? 34f : 0f);
+                Dp.Text(g, title, UiFonts.SmallBold, isFaultChannel ? theme.DangerText : (theme.IsLight ? theme.Text : Color.FromArgb(0xDC, 0xE0, 0xE6)),
                     new RectangleF(card.X + padX, card.Y, card.Width - padX * 2f - rightReserve, capH), Dp.LeftMid);
 
                 if (badgePct.Length > 0)
@@ -777,6 +805,11 @@ namespace StrokeController
                     int mpw = MeasureMicroPixelText(badgePct, 2);
                     RectangleF mpBox = new RectangleF(card.Right - padX - mpw - 1f, card.Y + 4f, mpw + 2f, 15f);
                     DrawMicroPixelText(g, badgePct, mpBox, 2, accent);
+                }
+                else if (isFaultChannel && i == 1)
+                {
+                    Dp.Text(g, "故障", UiFonts.SmallBold, theme.DangerText,
+                        new RectangleF(card.Right - padX - 32f, card.Y, 32f, capH), Dp.RightMid);
                 }
 
                 // 3) Lower Recessed Screen: Enlarged 18.5pt Solid Readout on a Unified Baseline across all 4 cards
@@ -807,7 +840,7 @@ namespace StrokeController
                     }
                     float emPx = vFont.SizeInPoints * g.DpiY / 72f;
                     float numBaseY = screenMidY + emPx * 0.34f;
-                    Color vCol = (i == 1 && isLockedTol) ? theme.Success : (i == 3 && isOver) ? theme.DangerText : theme.Text;
+                    Color vCol = (i == 1 && isFaultChannel) ? theme.DangerText : (i == 1 && isLockedTol) ? theme.Success : (i == 3 && isOver) ? theme.DangerText : theme.Text;
                     DrawBaselineText(g, valText, vFont, vCol, card.X + padX, numBaseY);
                     if (unitText.Length > 0)
                         DrawBaselineText(g, unitText, UiFonts.StatUnit, theme.Muted, card.X + padX + vw + 3.5f, numBaseY);
@@ -1294,13 +1327,25 @@ namespace StrokeController
 
         private void PaintGaugeBlock(Graphics g, RectangleF r)
         {
+            bool isFault = Fresh && device != null && device.Fault != "NONE";
             bool isTargetLocked = Fresh && device != null && device.State == "IDLE" && device.Status == "TARGET_REACHED" && device.Fault == "NONE";
             bool isMoving = Fresh && device != null && (device.State == "MOVE" || device.State == "SETTLE" || device.State == "JOG_EXT" || device.State == "JOG_RET");
-            Color mainAccent = isTargetLocked ? theme.Success : (Fresh && device != null && device.State == "SETTLE") ? theme.Warning : theme.Primary;
+            Color mainAccent = isFault ? theme.Danger : isTargetLocked ? theme.Success : (Fresh && device != null && device.State == "SETTLE") ? theme.Warning : theme.Primary;
 
-            // Minimalist header row: ONLY "行程进度" on the left and bold percentage on the right (all extra prose deleted!)
-            Dp.Text(g, "行程进度", UiFonts.Strong, theme.Text, r.X, r.Y - 3f, 108f, 24f, Dp.LeftMid);
-            Dp.Text(g, percentText, UiFonts.MonoValue, gaugeHasSpan && gaugeValid ? mainAccent : theme.Primary, r.X + r.Width - 84f, r.Y - 3f, 84f, 24f, Dp.RightMid);
+            // Minimalist header row: "行程进度" on the left, bold percentage on the right, and a fault diagnostic pill ONLY while latched in fault.
+            Dp.Text(g, "行程进度", UiFonts.Strong, theme.Text, r.X, r.Y - 3f, 82f, 24f, Dp.LeftMid);
+            faultGaugeBannerRect = RectangleF.Empty;
+            if (isFault)
+            {
+                string fHint = "⚠ " + FaultDashboardHint(device.Fault);
+                float maxPillW = Math.Max(120f, r.Width - 178f);
+                float pillW = Math.Min(maxPillW, Dp.Measure(g, fHint, UiFonts.Small).Width + 18f);
+                RectangleF fPill = new RectangleF(r.X + 82f, r.Y - 1f, pillW, 20f);
+                faultGaugeBannerRect = fPill;
+                Dp.Round(g, fPill, 10f, theme.DangerTint, CanvasTheme.Alpha(theme.Danger, theme.IsLight ? 0.35f : 0.45f), 1f);
+                Dp.Text(g, fHint, UiFonts.Small, theme.DangerText, new RectangleF(fPill.X + 8f, fPill.Y, fPill.Width - 16f, fPill.Height), Dp.LeftMidEllipsis);
+            }
+            Dp.Text(g, percentText, UiFonts.MonoValue, isFault ? theme.DangerText : (gaugeHasSpan && gaugeValid ? mainAccent : theme.Primary), r.X + r.Width - 84f, r.Y - 3f, 84f, 24f, Dp.RightMid);
 
             decimal span = Math.Max(0.1m, gaugeSpan);
             bool gaugeHovered = hoverId == "gaugeDrag" || dragKind == "gauge";
@@ -1376,11 +1421,15 @@ namespace StrokeController
                     RectangleF fillRect = new RectangleF(railInnerX, railInnerY, Math.Min(railInnerW, fillW), railInnerH);
                     Color fillLeft = !gaugeInteractive
                         ? CanvasTheme.Alpha(theme.Primary, 0.40f)
+                        : isFault
+                            ? (theme.IsLight ? Color.FromArgb(0xC5, 0x22, 0x1F) : Color.FromArgb(0xB3, 0x26, 0x1E))
                         : isTargetLocked
                             ? (theme.IsLight ? Color.FromArgb(0x1E, 0x8E, 0x3E) : Color.FromArgb(0x46, 0x9B, 0x61))
                             : (theme.IsLight ? Color.FromArgb(0x1A, 0x73, 0xE8) : Color.FromArgb(0x4E, 0x8D, 0xF5));
                     Color fillRight = !gaugeInteractive
                         ? CanvasTheme.Alpha(theme.Primary, 0.55f)
+                        : isFault
+                            ? theme.DangerText
                         : isTargetLocked
                             ? theme.Success
                             : theme.Primary;
@@ -1428,7 +1477,7 @@ namespace StrokeController
 
             if (hasTarget)
             {
-                Color targetColor = isTargetLocked ? theme.Success : (Math.Abs(tx - px) > 2f ? theme.Primary : theme.Muted);
+                Color targetColor = isFault ? theme.DangerText : isTargetLocked ? theme.Success : (Math.Abs(tx - px) > 2f ? theme.Primary : theme.Muted);
                 Dp.Line(g, CanvasTheme.Alpha(targetColor, 0.85f), tx, gaugeTrackRect.Y - 1.5f, tx, gaugeTrackRect.Bottom + 1.5f, 1.4f);
                 using (Brush tb = new SolidBrush(targetColor))
                 {

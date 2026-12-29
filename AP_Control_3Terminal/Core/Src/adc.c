@@ -32,14 +32,12 @@ void MX_ADC_Init(void)
 
   /* USER CODE BEGIN ADC_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
   hadc.Instance = ADC1;
   __HAL_RCC_ADC1_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
-  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;
-  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  /* PA0, PA1 -> Analog, No-Pull (register-level init drops HAL_GPIO_Init from 15 KiB Flash). */
+  GPIOA->MODER |= 0x0000000FUL;
+  GPIOA->PUPDR &= ~0x0000000FUL;
   if ((ADC1->CR & ADC_CR_ADEN) != 0U)
   {
     ADC1->CR |= ADC_CR_ADDIS;

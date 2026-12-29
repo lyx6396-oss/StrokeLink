@@ -64,6 +64,8 @@ namespace StrokeController
         private int monitorScrollBack, monitorVisibleLines = 1, monitorMaxBack;
         private RectangleF monitorFrameRect;
         private RectangleF feedbackQualityPillRect = RectangleF.Empty;
+        internal RectangleF faultStatusPillRect = RectangleF.Empty;
+        internal RectangleF faultGaugeBannerRect = RectangleF.Empty;
 
         public MainForm() : this(false) { }
         public MainForm(bool demoMode) : this(demoMode, false) { }
@@ -578,6 +580,9 @@ namespace StrokeController
             }
             return bmp;
         }
+        private bool previewFaultDemo, previewSettingsDirty;
+        internal void ApplyFaultPreviewState() { previewFaultDemo = true; }
+        internal void ApplySettingsDirtyPreviewState() { previewSettingsDirty = true; }
         internal void SavePreview(string path, int width, int height, int drawer, bool light)
         {
             SetTheme(light);
@@ -587,6 +592,21 @@ namespace StrokeController
             if (demo)
             {
                 for (int i = 0; i < 28; i++) DemoTick();
+            }
+            if (previewFaultDemo)
+            {
+                TestConnected = true;
+                HandleLine("M,START,0,24250,12140,-12110,1873");
+                HandleLine("T,2642,12118,12140,IDLE,OK,POSITION_UNSTABLE,0,3,48500,100,20,116,0,8,7,0,249,3000,75,0,80");
+                targetBox.Text = "12.14";
+                UpdateControls();
+            }
+            if (previewSettingsDirty)
+            {
+                speedBox.Text = "80";
+                toleranceBox.Text = "0.02";
+                invertChecked = true;
+                UpdateControls();
             }
             if (drawerIndex == 2) RefreshWireView(true);
             using (Bitmap bmp = RenderSceneBitmap(width, height, SnapshotMaximized))

@@ -5,15 +5,15 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("StrokeLink")]
 [assembly: System.Reflection.AssemblyProduct("StrokeLink")]
 [assembly: System.Reflection.AssemblyDescription("StrokeLink 三端行程控制上位机")]
-[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.7")]
+[assembly: System.Reflection.AssemblyVersion("1.0.8.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.8.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.8")]
 
 namespace StrokeController
 {
     internal static class AppInfo
     {
-        internal const string Version = "1.0.7";
+        internal const string Version = "1.0.8";
     }
 
     internal static class Program
@@ -41,6 +41,8 @@ namespace StrokeController
                     form.SnapshotMaximized = Array.IndexOf(args, "--maximized") >= 0;
                     if (Array.IndexOf(args, "--motion") >= 0) form.SetSettingsGroup(1);
                     if (Array.IndexOf(args, "--current") >= 0) form.SetSettingsGroup(2);
+                    if (Array.IndexOf(args, "--fault-demo") >= 0) form.ApplyFaultPreviewState();
+                    if (Array.IndexOf(args, "--dirty-demo") >= 0) form.ApplySettingsDirtyPreviewState();
                     form.SavePreview(Path.GetFullPath(args[snap + 1]), Math.Max(600, width), Math.Max(420, height), drawer, light);
                 }
                 return;

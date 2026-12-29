@@ -225,6 +225,8 @@ namespace StrokeController
         private DateTime pendingAt, lastTelemetryAt;
         private DateTime moveCommandAt, clearFaultAt;
         private Telemetry device;
+        private int lastKnownTargetUm = -1;
+        private string lastFaultCode = "NONE";
         private bool protocolMismatch, syncedSettings, needList, listReceived, staleStopSent, demo, building = true, moveAckPending, clearFaultPending, serialError;
         // 读取标定表状态机：连接后延迟 100ms 首读；350ms 未收完整回复自动重试最多 4 次；遥测自愈补读。
         private const double CalListInitialDelayMs = 100.0;
@@ -470,7 +472,7 @@ namespace StrokeController
         {
             FinalizeActiveMotionRun("DISCONNECTED", -1);
             FinishConfirmation(DialogResult.Cancel);
-            CancelCommands(); device = null; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
+            CancelCommands(); device = null; lastKnownTargetUm = -1; lastFaultCode = "NONE"; protocolMismatch = false; syncedSettings = false; staleStopSent = false;
             StopCalibrationListAutoRead();
             calListCooldownUntil = DateTime.MinValue;
             jogLocked = false; jogDraggingId = ""; jogSlideProgress = 0f; jogLockAnimKind = ""; jogLockAnimId = "";
@@ -657,8 +659,9 @@ namespace StrokeController
             savedColor = ready && device.Dirty == 1 ? theme.Warning : theme.Muted;
             gaugeHasSpan = ready;
             decimal typed; bool typedValid = TryNumber(targetBox, 0m, device == null ? 500m : Distance.Mm(device.Span), 3, out typed);
-            decimal boardTarget = device == null || device.Target < 0 ? -1m : Distance.Mm(device.Target);
-            bool active = device != null && (device.State == "MOVE" || device.State == "SETTLE");
+            int effTargetUm = EffectiveTargetUm(device);
+            decimal boardTarget = effTargetUm < 0 ? -1m : Distance.Mm(effTargetUm);
+            bool active = device != null && (device.State == "MOVE" || device.State == "SETTLE" || device.Fault != "NONE");
             gaugeTarget = active && boardTarget >= 0 ? boardTarget : typedValid ? typed : boardTarget;
             percentText = gaugeValid && ready ? (gaugePosition / Math.Max(1m, gaugeSpan) * 100m).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "—";
             bool noSerial = demo || TestConnected || !(Connected && serial != null);
@@ -1682,7 +1685,8 @@ namespace StrokeController
             if (!moveEnabled || !Fresh) return;
             decimal targetMm = NumberValue(targetBox, 0m, Distance.Mm(device.Span), 3);
             string target = Distance.Exact(targetMm);
-            BeginMotionRun(Distance.Um(targetMm));
+            lastKnownTargetUm = Distance.Um(targetMm);
+            BeginMotionRun(lastKnownTargetUm);
             moveAckPending = true; moveCommandAt = DateTime.UtcNow;
             if (!WriteCommand("MOVE " + target, true)) { moveAckPending = false; FinalizeActiveMotionRun("SEND_FAILED", -1); return; }
             if (moveAckPending)
@@ -1735,6 +1739,7 @@ namespace StrokeController
         {
             if (jogLocked) { UnlockJog(); return; }
             if (!Idle || Busy || device.Fault != "NONE" || device.Status == "ADC_ERROR" || jogCommand != null || confirmationActive) return;
+            lastKnownTargetUm = -1;
             jogCommand = command; WriteCommand(command, true);
             if (jogCommand != null) jogTimer.Start(); UpdateControls();
         }
@@ -1765,7 +1770,7 @@ namespace StrokeController
                 jogSlideProgress = 0f;
                 StartJogLockAnimation(lid, "unlock");
             }
-            jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands(); ClosePopup();
+            jogTimer.Stop(); jogCommand = null; moveAckPending = false; lastKnownTargetUm = -1; CancelCommands(); ClosePopup();
             bool sent = Connected && WriteCommand("STOP", true);
             if (activeMotionRun != null && !activeMotionRun.Completed && !activeMotionRun.SawFirmwareTrace)
                 FinalizeActiveMotionRun("STOPPED", -1);
@@ -2021,8 +2026,17 @@ namespace StrokeController
             if (Telemetry.TryParse(line, out next))
             {
                 device = next; protocolMismatch = false; lastTelemetryAt = DateTime.UtcNow; staleStopSent = false;
+                if (next.Target >= 0 && next.Target <= next.Span)
+                    lastKnownTargetUm = next.Target;
+                else if (next.Fault == "NONE" && next.State == "IDLE" && next.Status != "TARGET_REACHED")
+                    lastKnownTargetUm = -1;
                 if (next.Fault != "NONE")
                 {
+                    if (lastFaultCode != next.Fault)
+                    {
+                        moveAckPending = false;
+                        Feedback("保护停机（" + FaultShortName(next.Fault) + "）：" + Explain(next.Fault), true);
+                    }
                     if (clearFaultFadeActive || clearFaultHidden)
                     {
                         // 应答清除后若下位机仍反馈硬件故障：中止渐隐，按钮恢复显示并在状态栏提示。
@@ -2032,6 +2046,7 @@ namespace StrokeController
                     if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = true;
                 }
                 else if (clearFaultPending) clearFaultSawFaultTelemetryAfterRequest = false;
+                lastFaultCode = next.Fault;
                 if (moveAckPending && (next.State == "MOVE" || next.State == "SETTLE" || next.Status == "TARGET_REACHED"))
                 { moveAckPending = false; Feedback("控制板已进入目标运动流程，正在根据位置反馈闭环控制。", false); }
                 if (!syncedSettings)
@@ -2043,9 +2058,10 @@ namespace StrokeController
                     overCurrentConfirmBox.Text = next.OverCurrentConfirmMs.ToString(CultureInfo.InvariantCulture);
                     invertChecked = next.Invert == 1;
                 }
+                int effectiveTarget = EffectiveTargetUm(next);
                 positionValueText = next.PositionValid ? Mm(Distance.Mm(next.Position)) : "—";
-                targetStatText = next.Target >= 0 ? Mm(Distance.Mm(next.Target)) + " mm" : "— mm";
-                errorStatText = (next.Target >= 0 && next.PositionValid ? Distance.Mm(next.Target - next.Position).ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) : "—") + " mm";
+                targetStatText = effectiveTarget >= 0 ? Mm(Distance.Mm(effectiveTarget)) + " mm" : "— mm";
+                errorStatText = (effectiveTarget >= 0 && next.PositionValid ? Distance.Mm(effectiveTarget - next.Position).ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) : "—") + " mm";
                 rawStatText = next.Raw >= 0 ? next.Raw.ToString(CultureInfo.InvariantCulture) : "—";
                 currentStatText = next.Current + " mA";
                 stateText = StateText(next);
@@ -2061,7 +2077,7 @@ namespace StrokeController
                 if (status == "位置反馈有效") status = "";
                 statusText = status;
                 savedText = next.Dirty == 1 ? "未保存" : "已保存";
-                gaugePosition = Distance.Mm(next.Position); gaugeTarget = next.Target < 0 ? -1m : Distance.Mm(next.Target);
+                gaugePosition = Distance.Mm(next.Position); gaugeTarget = effectiveTarget < 0 ? -1m : Distance.Mm(effectiveTarget);
                 gaugeSpan = Distance.Mm(next.Span); gaugeValid = next.PositionValid;
                 PushSpark(next.PositionValid ? (float)(Distance.Mm(next.Position)) : Single.NaN, next.Current, next.PositionValid, (float)Distance.Mm(next.Span), Math.Max(1, next.Limit));
                 RecordMotionTelemetry(next);
@@ -2120,7 +2136,7 @@ namespace StrokeController
             if (detail != "JOG_EXTEND" && detail != "JOG_RETRACT") Log("< " + line);
             if (detail == "BOOT")
             {
-                CancelCommands(); syncedSettings = false; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false;
+                CancelCommands(); syncedSettings = false; lastKnownTargetUm = -1; lastFaultCode = "NONE"; clearFaultPending = false; clearFaultHidden = false; clearFaultFadeActive = false;
                 clearFaultSawFaultTelemetryAfterRequest = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f; device = null;
                 boardPoints.Clear(); boardListSyncedOnce = false; listReceived = false;
                 points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear();
@@ -2158,7 +2174,7 @@ namespace StrokeController
                 protocolMismatch = true; StopCalibrationListAutoRead(); CancelCommands(); StopJog();
                 Feedback("固件版本不匹配，请升级控制板固件后重连。", true); UpdateControls(); return;
             }
-            if (detail == "STOPPED") { moveAckPending = false; Feedback("控制板已确认停止。", false); }
+            if (detail == "STOPPED") { moveAckPending = false; lastKnownTargetUm = -1; Feedback("控制板已确认停止。", false); }
             if (detail == "FAULT_CLEARED")
             {
                 bool sawFaultTelemetry = clearFaultSawFaultTelemetryAfterRequest;
@@ -2173,6 +2189,8 @@ namespace StrokeController
                 }
                 else
                 {
+                    lastKnownTargetUm = -1;
+                    lastFaultCode = "NONE";
                     clearFaultHidden = false;
                     if (motionEnabled)
                     {
@@ -2250,7 +2268,7 @@ namespace StrokeController
                 device.OverCurrentConfirmMs = Int32.Parse(pending.Text.Substring(24), CultureInfo.InvariantCulture);
             if (detail == "SPAN_SET_CAL_CLEARED")
             {
-                pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0"; pointRawManualLock = false;
+                pointBox.Text = suggestedPoint = "0.00"; pointRawBox.Text = suggestedRaw = "0"; pointRawManualLock = false; lastKnownTargetUm = -1;
                 points.Clear(); calBaseline.Clear(); calSoftDeleted.Clear(); boardPoints.Clear(); listReceived = false;
                 tableScrollOffset = 0f; calFirstRow = 0; lastCalibrationRowCount = 0;
                 // Do not re-enable moves on the previous calibration while awaiting the next T frame.
@@ -2282,9 +2300,39 @@ namespace StrokeController
             if (t.Status == "OK" || t.Status == "TARGET_REACHED") return "位置反馈有效";
             return t.Fault != "NONE" && t.PositionValid ? "位置反馈有效" : "";
         }
+        internal int EffectiveTargetUm(Telemetry t)
+        {
+            if (t == null) return -1;
+            if (t.Target >= 0 && t.Target <= t.Span) return t.Target;
+            if (t.Fault != "NONE" && lastKnownTargetUm >= 0 && lastKnownTargetUm <= t.Span)
+                return lastKnownTargetUm;
+            return -1;
+        }
+        internal static string FaultShortName(string fault)
+        {
+            switch (fault)
+            {
+                case "OVERCURRENT": return "过流保护";
+                case "STALL": return "机械堵转";
+                case "MOVE_TIMEOUT": return "定位超时";
+                case "POSITION_UNSTABLE": return "纠偏未稳";
+                default: return String.IsNullOrEmpty(fault) || fault == "NONE" ? "" : fault;
+            }
+        }
+        internal static string FaultDashboardHint(string fault)
+        {
+            switch (fault)
+            {
+                case "OVERCURRENT": return "过流保护停机 · 驱动已切断";
+                case "STALL": return "机械堵转停机 · 驱动已切断";
+                case "MOVE_TIMEOUT": return "定位超时停机 · 已保留目标";
+                case "POSITION_UNSTABLE": return "多次纠偏未稳 · 已保留目标";
+                default: return "保护停机 · 排查后清除故障";
+            }
+        }
         private static string StateText(Telemetry t)
         {
-            if (t.Fault != "NONE") return "保护停机";
+            if (t.Fault != "NONE") return "保护停机 · " + FaultShortName(t.Fault);
             if (t.State == "SETTLE") return "停稳复核中";
             if (t.State == "MOVE") return t.Target > t.Position ? "正在伸出" : "正在缩回";
             if (t.State == "JOG_EXT") return "手动伸出"; if (t.State == "JOG_RET") return "手动缩回";
@@ -2860,6 +2908,7 @@ namespace StrokeController
                 if (activeMotionRun != null && !activeMotionRun.Completed && activeMotionRun.SawFirmwareTrace)
                     FinalizeActiveMotionRun("SUPERSEDED", -1);
                 MotionRunRecord run = EnsureActiveMotionRun(targetUm, startUm, raw);
+                if (targetUm >= 0) lastKnownTargetUm = targetUm;
                 run.SawFirmwareTrace = true;
                 run.StartPosUm = startUm;
                 run.CommandedTargetUm = targetUm;
@@ -3096,7 +3145,8 @@ namespace StrokeController
                     FinalizeActiveMotionRun(t.Fault, -1);
                     return;
                 }
-                if (t.State == "IDLE" && t.Status == "TARGET_REACHED" && (run.SawMotionOnTelemetry || !moveAckPending))
+                if (t.State == "IDLE" && t.Status == "TARGET_REACHED" &&
+                    (run.SawMotionOnTelemetry || (!moveAckPending && t.Target == run.CommandedTargetUm && elapsed >= 150)))
                 {
                     run.FinalPosUm = t.Position; run.FinalRaw = t.Raw; run.FinalErrUm = errUm;
                     FinalizeActiveMotionRun("REACHED", -1);

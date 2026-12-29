@@ -33,16 +33,15 @@ void MX_USART1_UART_Init(void)
 
   /* USER CODE BEGIN USART1_Init 0 */
 #ifndef SERIAL_DIAGNOSTIC
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
   huart1.Instance = USART1;
   __HAL_RCC_USART1_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
-  GPIO_InitStruct.Pin = GPIO_PIN_2 | GPIO_PIN_3;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF1_USART1;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  /* PA2, PA3 -> AF1 (USART1_TX/RX), Push-Pull, High Speed, No-Pull. */
+  GPIOA->MODER = (GPIOA->MODER & ~0x000000F0UL) | 0x000000A0UL;
+  GPIOA->OTYPER &= ~0x0000000CUL;
+  GPIOA->OSPEEDR |= 0x000000F0UL;
+  GPIOA->PUPDR &= ~0x000000F0UL;
+  GPIOA->AFR[0] = (GPIOA->AFR[0] & ~0x0000FF00UL) | 0x00001100UL;
   USART1->CR1 = 0U;
   USART1->CR2 = 0U;
   USART1->CR3 = 0U;

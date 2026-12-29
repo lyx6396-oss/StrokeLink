@@ -380,6 +380,7 @@ internal static class CanvasTests
             MotionLogExportTests();
             CalibrationRedesignTests();
             HudAndJogRedesignTests();
+            FaultRetentionAndSettingsCapsuleTests();
             PerformanceTests();
         }
         catch (Exception error)
@@ -1836,14 +1837,14 @@ internal static class CanvasTests
                 for (int c = 0; c < 3; c++)
                 {
                     row[c] = tiles[tileKeys[g * 3 + c]];
-                    if (!Near(row[c].Width, expectedW, 0.15f) || row[c].Height < 60f || row[c].Height > 64f) heightOk = false;
+                    if (!Near(row[c].Width, expectedW, 0.15f) || row[c].Height < 68f || row[c].Height > 76f) heightOk = false;
                     if (row[c].X < groups[g].X - 0.1f || row[c].Right > groups[g].Right + 0.1f || row[c].Y < groups[g].Y || row[c].Bottom > groups[g].Bottom + 0.1f) colsOk = false;
                 }
                 if (!Near(row[1].X - row[0].Right, 8f, 0.15f) || !Near(row[2].X - row[1].Right, 8f, 0.15f)
                     || !Near(row[0].Y, row[1].Y, 0.01f) || !Near(row[1].Y, row[2].Y, 0.01f)) rowsOk = false;
             }
             Check(tilesOk && heightOk && colsOk && rowsOk,
-                "all 9 parameter tiles are visible in one screen: equal 3-column widths, 60~64 px tile height, one aligned row per group");
+                "all 9 parameter tiles are visible in one screen: equal 3-column widths, 68~76 px tile height, one aligned row per group");
             Check(!(bool)Get(f, "settingsHintVisible") && Near(apply.Height, 40f) && Near(save.Top, apply.Top) && Near(save.Right, body.Right, 0.6f)
                 && !(bool)Get(f, "applyEmphasized") && !(bool)Get(f, "settingsSaveEmphasized"),
                 "clean idle settings page hides the bottom hint line and keeps both buttons quiet above the measured action bar");
@@ -2296,6 +2297,73 @@ internal static class CanvasTests
             Check(Str(f, "serialSummaryText") == "未连接设备", "disconnected footer capsule displays concise 未连接设备");
             Call(f, "SetDemo", true);
             Check(Str(f, "serialSummaryText") == "本地仿真", "demo mode footer capsule displays 本地仿真");
+        }
+    }
+
+    private static void FaultRetentionAndSettingsCapsuleTests()
+    {
+        Section("1.0.8 fault target retention / fault status visuals / phantom log guard / 3x3 capsule settings");
+        List<string> writes;
+
+        // 1) Firmware-preserved target + fault status display on POSITION_UNSTABLE
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, Frame(2642, 12118, 12140, "MOVE", "OK", "NONE", 12, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Feed(f, "A,OK,MOVE_ACCEPTED");
+            Feed(f, Frame(2642, 12118, 12140, "IDLE", "OK", "POSITION_UNSTABLE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            RectangleF faultPill = (RectangleF)Get(f, "faultStatusPillRect");
+            RectangleF gaugeBanner = (RectangleF)Get(f, "faultGaugeBannerRect");
+            Check(Str(f, "targetStatText") == "12.14 mm" && Str(f, "errorStatText") == "+0.02 mm",
+                "POSITION_UNSTABLE retains 目标位置 (12.14 mm) and 距目标 (+0.02 mm)");
+            Check(Str(f, "stateText") == "保护停机 · 纠偏未稳" && !faultPill.IsEmpty && !gaugeBanner.IsEmpty
+                && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("保护停机（纠偏未稳）"),
+                "fault state surfaces specific fault badge, gauge fault pill, and immediate crimson footer notice");
+        }
+
+        // 2) Backward-compatible host fallback when older 1.0.7 firmware clears target_um to -1 on fault
+        using (MainForm f = NewConnected(out writes))
+        {
+            Feed(f, Frame(1873, 24250, -1, "IDLE", "OK", "NONE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Feed(f, "M,START,0,24250,12140,-12110,1873");
+            Feed(f, Frame(2642, 12118, -1, "IDLE", "OK", "POSITION_UNSTABLE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(Str(f, "targetStatText") == "12.14 mm" && Str(f, "errorStatText") == "+0.02 mm"
+                && Near((decimal)Get(f, "gaugeTarget"), 12.140m),
+                "host defensively preserves last active target even if older firmware sends target=-1 on fault");
+            Click(f, "clearFault");
+            Feed(f, "A,OK,FAULT_CLEARED");
+            Feed(f, Frame(2642, 12118, -1, "IDLE", "OK", "NONE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(Str(f, "targetStatText") == "— mm" && Str(f, "errorStatText") == "— mm"
+                && ((RectangleF)Get(f, "faultStatusPillRect")).IsEmpty && ((RectangleF)Get(f, "faultGaugeBannerRect")).IsEmpty,
+                "clearing fault restores idle state and clears retained fault target/badges");
+        }
+
+        // 3) Motion logger ignores stale TARGET_REACHED telemetry from a previous move before M,START arrives
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.ClearMotionRuns();
+            Feed(f, Frame(2000, 24250, 24250, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            SetText(f, "target", "6.457"); Render(f); Click(f, "move");
+            Feed(f, "A,OK,MOVE_ACCEPTED");
+            // Stale frame from previous target arrives right before M,START
+            Feed(f, Frame(2000, 24250, 24250, "IDLE", "TARGET_REACHED", "NONE", 0, 3, 50000, 90, 500, 660, 0, 6, 0, 249, 3000, 75, 0, 80));
+            Feed(f, "M,START,0,24250,6457,-17793,2000");
+            Feed(f, "M,DONE,2500,6455,2,0,REACHED");
+            Check(f.MotionRunCount == 1 && f.MotionRuns[0].CommandedTargetUm == 6457 && f.MotionRuns[0].Outcome == "REACHED",
+                "stale TARGET_REACHED telemetry from prior move does not spawn a phantom 0 ms motion run");
+        }
+
+        // 4) Settings 3x3 capsule redesign: per-group dirty counters & capsule pill styling
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SwitchDrawer(1); Refresh(f); Render(f);
+            Check((int)Call(f, "SettingsGroupDirtyCount", 0) == 0 && (int)Call(f, "SettingsGroupDirtyCount", 1) == 0 && (int)Call(f, "SettingsGroupDirtyCount", 2) == 0,
+                "clean settings page reports 0 dirty tiles in every group");
+            SetText(f, "tolerance", "0.02"); SetText(f, "speed", "80"); f.ToggleInvert(); Refresh(f); Render(f);
+            Check((int)Call(f, "SettingsGroupDirtyCount", 0) == 1 && (int)Call(f, "SettingsGroupDirtyCount", 1) == 2 && (int)Call(f, "SettingsGroupDirtyCount", 2) == 0,
+                "settings group header dirty capsules accurately count modified parameters per group");
         }
     }
 

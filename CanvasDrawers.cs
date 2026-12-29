@@ -586,79 +586,148 @@ namespace StrokeController
         {
             float x = body.X, W = body.Width;
             float btnY = body.Bottom - 40f;
-            float hintTop = btnY - 22f;
-            settingsHintRect = new RectangleF(x, hintTop, W, 18f);
+            float hintTop = btnY - 24f;
+            settingsHintRect = new RectangleF(x, hintTop, W, 20f);
             bool hasDraft = HasDraft;
             bool flashDirty = device != null && device.Dirty == 1;
             settingsHintVisible = hasDraft || flashDirty || HasCalibrationChanges;
             if (settingsHintVisible)
-                Dp.Text(g, draftHintText, UiFonts.Small, draftHintColor, settingsHintRect, Dp.LeftMidEllipsis);
+            {
+                bool warn = hasDraft || flashDirty || HasCalibrationChanges;
+                Color pillFill = warn
+                    ? (theme.IsLight ? theme.WarningTint : CanvasTheme.Alpha(theme.Warning, 0.14f))
+                    : theme.Surface;
+                Color pillLine = warn
+                    ? CanvasTheme.Alpha(theme.Warning, theme.IsLight ? 0.36f : 0.32f)
+                    : Color.Transparent;
+                Dp.Round(g, settingsHintRect, 10f, pillFill, pillLine, 1f);
+                using (Brush dot = new SolidBrush(draftHintColor))
+                    g.FillEllipse(dot, settingsHintRect.X + 9f, settingsHintRect.Y + (settingsHintRect.Height - 5.5f) / 2f, 5.5f, 5.5f);
+                Dp.Text(g, draftHintText, UiFonts.Small, draftHintColor,
+                    new RectangleF(settingsHintRect.X + 19f, settingsHintRect.Y, settingsHintRect.Width - 27f, settingsHintRect.Height), Dp.LeftMidEllipsis);
+            }
 
-            // 废除手风琴：3 组固定展开的容器自上而下平铺，均匀填满 Tab 栏与底部按钮栏之间的高度。
+            // 固定展开 3×3 九宫格参数矩阵：三组色标容器均分纵向空间，融合微胶囊标签、范围胶囊进度条与全圆角胶囊操作栏。
             const float groupGap = 11f;
             float groupsTop = body.Y;
             float groupsBottom = hintTop - 6f;
-            float groupH = Math.Max(112f, (groupsBottom - groupsTop - groupGap * 2f) / 3f);
+            float groupH = Math.Max(118f, (groupsBottom - groupsTop - groupGap * 2f) / 3f);
             paramTileRects.Clear();
-            PaintSettingsGroup(g, new RectangleF(x, groupsTop, W, groupH), 0, "位置参数");
-            PaintSettingsGroup(g, new RectangleF(x, groupsTop + groupH + groupGap, W, groupH), 1, "运动参数");
-            PaintSettingsGroup(g, new RectangleF(x, groupsTop + (groupH + groupGap) * 2f, W, groupH), 2, "电流保护");
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop, W, groupH), 0, "位置参数", "ruler", "闭环 · µm");
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop + groupH + groupGap, W, groupH), 1, "运动参数", "sliders", "PWM · 方向");
+            PaintSettingsGroup(g, new RectangleF(x, groupsTop + (groupH + groupGap) * 2f, W, groupH), 2, "电流保护", "shield", "限流 · 延时");
 
             float gap = 10f, bw = (W - gap) / 2f;
             settingsApplyRect = new RectangleF(x, btnY, bw, 40f);
             settingsSaveRect = new RectangleF(x + bw + gap, btnY, bw, 40f);
             BtnTone applyTone = hasDraft ? BtnTone.SoftPrimary : BtnTone.Inactive;
             BtnTone saveTone = (hasDraft || settingsSaveEmphasized) ? BtnTone.Primary : BtnTone.Inactive;
-            DrawButton(g, "applySettings", settingsApplyRect, "应用 (临时生效)", null, applyTone, applyEnabled, ApplySettings,
-                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
-            DrawButton(g, "saveSettings", settingsSaveRect, hasDraft ? "应用并保存" : "保存到控制板", null, saveTone, settingsSaveEnabled, SaveSettings,
-                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "applySettings", settingsApplyRect, "应用 (临时生效)", "check", applyTone, applyEnabled, ApplySettings,
+                999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "saveSettings", settingsSaveRect, hasDraft ? "应用并保存" : "保存到控制板", "layers", saveTone, settingsSaveEnabled, SaveSettings,
+                999f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
         }
 
-        private void PaintSettingsGroup(Graphics g, RectangleF r, int index, string title)
+        private Color SettingsGroupAccent(int index)
+        {
+            if (index == 0) return theme.Primary;
+            if (index == 1) return theme.IsLight ? Color.FromArgb(0x00, 0x7B, 0x83) : Color.FromArgb(0x78, 0xD9, 0xEC);
+            return theme.Success;
+        }
+
+        private int SettingsGroupDirtyCount(int index)
+        {
+            if (index == 0)
+                return (SettingTileDirty("span") ? 1 : 0) + (SettingTileDirty("nearDistance") ? 1 : 0) + (SettingTileDirty("tolerance") ? 1 : 0);
+            if (index == 1)
+                return (SettingTileDirty("speed") ? 1 : 0) + (SettingTileDirty("nearPwm") ? 1 : 0) + (SettingTileDirty("invert") ? 1 : 0);
+            return (SettingTileDirty("limit") ? 1 : 0) + (SettingTileDirty("startupDelay") ? 1 : 0) + (SettingTileDirty("overCurrentConfirm") ? 1 : 0);
+        }
+
+        private void PaintSettingsGroup(Graphics g, RectangleF r, int index, string title, string icon, string domainTag)
         {
             settingsGroupRects[index] = r;
-            Color groupFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x24, 0x25, 0x28);
-            Color groupLine = theme.IsLight ? Color.FromArgb(0xE8, 0xEA, 0xED) : Color.FromArgb(0x35, 0x37, 0x3A);
-            Dp.Round(g, r, 14f, groupFill, groupLine, 1f);
-            Dp.Text(g, title, UiFonts.SettingsGroup, theme.Text, new RectangleF(r.X + 12f, r.Y + 7f, r.Width - 24f, 22f), Dp.LeftMidEllipsis);
+            Color accent = SettingsGroupAccent(index);
+            int dirtyCount = SettingsGroupDirtyCount(index);
+            Color groupFill = theme.IsLight ? Color.FromArgb(0xF6, 0xF8, 0xFB) : Color.FromArgb(0x22, 0x24, 0x28);
+            Color groupLine = dirtyCount > 0
+                ? CanvasTheme.Alpha(theme.Warning, theme.IsLight ? 0.42f : 0.40f)
+                : (theme.IsLight ? Color.FromArgb(0xE3, 0xE7, 0xEE) : Color.FromArgb(0x34, 0x37, 0x3D));
+            Dp.Round(g, r, 15f, groupFill, groupLine, 1f);
+
+            // 分组顶栏：左侧彩色微图标徽章 + 标题，右侧状态/量纲胶囊
+            float headY = r.Y + 8f;
+            RectangleF iconBadge = new RectangleF(r.X + 10f, headY + 1f, 20f, 20f);
+            Color badgeFill = CanvasTheme.Blend(groupFill, accent, theme.IsLight ? 0.14f : 0.18f);
+            Dp.FillRound(g, iconBadge, 6.5f, badgeFill);
+            Dp.Icon(g, icon, iconBadge.X + 3.5f, iconBadge.Y + 3.5f, 13f, accent);
+
+            string pillText = dirtyCount > 0 ? ("已修改 " + dirtyCount + " 项") : domainTag;
+            float pillTextW = Dp.Measure(g, pillText, UiFonts.ParamBadge).Width;
+            float pillW = pillTextW + (dirtyCount > 0 ? 22f : 16f);
+            float pillH = 19f;
+            RectangleF headerPill = new RectangleF(r.Right - 10f - pillW, headY + 1.5f, pillW, pillH);
+            Color pillFill = dirtyCount > 0
+                ? (theme.IsLight ? theme.WarningTint : CanvasTheme.Alpha(theme.Warning, 0.18f))
+                : CanvasTheme.Blend(groupFill, accent, theme.IsLight ? 0.09f : 0.12f);
+            Color pillLine = dirtyCount > 0
+                ? CanvasTheme.Alpha(theme.Warning, theme.IsLight ? 0.45f : 0.42f)
+                : CanvasTheme.Alpha(accent, theme.IsLight ? 0.22f : 0.24f);
+            Color pillInk = dirtyCount > 0 ? theme.Warning : CanvasTheme.Blend(theme.Muted, accent, 0.65f);
+            Dp.Round(g, headerPill, pillH / 2f, pillFill, pillLine, 1f);
+            if (dirtyCount > 0)
+            {
+                using (Brush dot = new SolidBrush(theme.Warning))
+                    g.FillEllipse(dot, headerPill.X + 7f, headerPill.Y + (pillH - 5f) / 2f, 5f, 5f);
+                Dp.Text(g, pillText, UiFonts.ParamBadge, pillInk,
+                    new RectangleF(headerPill.X + 15f, headerPill.Y, headerPill.Width - 20f, pillH), Dp.LeftMid);
+            }
+            else
+            {
+                Dp.Text(g, pillText, UiFonts.ParamBadge, pillInk, headerPill, Dp.CenterMid);
+            }
+
+            Dp.Text(g, title, UiFonts.SettingsGroup, theme.Text,
+                new RectangleF(iconBadge.Right + 7f, headY, Math.Max(40f, headerPill.X - iconBadge.Right - 12f), 22f), Dp.LeftMidEllipsis);
 
             float padX = 10f, tileGap = 8f;
             float innerW = r.Width - padX * 2f;
             float colW = (innerW - tileGap * 2f) / 3f;
-            float tileH = r.Height >= 112f ? 64f : 60f;
-            float tileY = r.Y + Math.Min(39f, Math.Max(31f, r.Height - tileH - 8f));
+            float tileTop = r.Y + 35f;
+            float tileH = Math.Min(76f, Math.Max(68f, r.Bottom - tileTop - 9f));
+            float tileY = r.Bottom - tileH - 9f;
             float x0 = r.X + padX;
             if (index == 0)
             {
-                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "span", "实际总行程", spanBox, "mm", false);
-                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearDistance", "接近距离", nearDistanceBox, "mm", false);
-                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "tolerance", "到位容差", toleranceBox, "mm", false);
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "span", "实际总行程", spanBox, "mm", false, accent, 1m, 500m);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearDistance", "接近距离", nearDistanceBox, "mm", false, accent, 0m, 10m);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "tolerance", "到位容差", toleranceBox, "mm", false, accent, 0m, 5m);
             }
             else if (index == 1)
             {
-                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "speed", "PWM 运行速度", speedBox, "%", false);
-                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearPwm", "接近 PWM", nearPwmBox, "%", false);
-                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "invertToggle", "反转电机伸出方向", null, "", true);
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "speed", "运行 PWM", speedBox, "%", false, accent, 0m, 100m);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "nearPwm", "接近 PWM", nearPwmBox, "%", false, accent, 0m, 100m);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "invertToggle", "伸出方向", null, "", true, accent, 0m, 1m);
             }
             else
             {
-                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "limit", "电流保护阈值估算", limitBox, "mA", false);
-                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "startupDelay", "启动过流延时", startupDelayBox, "ms", false);
-                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "overCurrentConfirm", "持续过流确认时间", overCurrentConfirmBox, "ms", false);
+                PaintParamTile(g, new RectangleF(x0, tileY, colW, tileH), "limit", "电流阈值", limitBox, "mA", false, accent, 0m, 1200m);
+                PaintParamTile(g, new RectangleF(x0 + colW + tileGap, tileY, colW, tileH), "startupDelay", "启动延时", startupDelayBox, "ms", false, accent, 0m, 2550m);
+                PaintParamTile(g, new RectangleF(x0 + (colW + tileGap) * 2f, tileY, colW, tileH), "overCurrentConfirm", "过流确认", overCurrentConfirmBox, "ms", false, accent, 0m, 2550m);
             }
         }
 
-        private void PaintParamTile(Graphics g, RectangleF r, string id, string label, InputField field, string unit, bool isToggle)
+        private void PaintParamTile(Graphics g, RectangleF r, string id, string label, InputField field, string unit,
+            bool isToggle, Color groupAccent, decimal rangeMin, decimal rangeMax)
         {
             paramTileRects[id] = r;
             bool enabled = isToggle ? settingsFieldsEnabled : FieldEditable(id);
             bool active = isToggle ? activeField == "invert" : activeField == id;
             bool dirty = SettingTileDirty(isToggle ? "invert" : id);
             float mix = enabled ? HoverMix(id) : 0f;
-            Color fill = theme.IsLight ? Color.White : Color.FromArgb(0x30, 0x31, 0x34);
-            Color hoverFill = theme.IsLight ? Color.FromArgb(0xF8, 0xF9, 0xFA) : Color.FromArgb(0x3C, 0x40, 0x43);
-            Color line = theme.IsLight ? Color.FromArgb(0xDA, 0xDC, 0xE0) : Color.FromArgb(0x3C, 0x40, 0x43);
+            Color fill = theme.IsLight ? Color.White : Color.FromArgb(0x2B, 0x2D, 0x31);
+            Color hoverFill = theme.IsLight ? Color.FromArgb(0xF8, 0xFA, 0xFE) : Color.FromArgb(0x34, 0x37, 0x3D);
+            Color line = theme.IsLight ? Color.FromArgb(0xD8, 0xDD, 0xE6) : Color.FromArgb(0x3D, 0x41, 0x48);
             if (!enabled)
             {
                 fill = CanvasTheme.Blend(theme.Panel, fill, 0.36f);
@@ -667,48 +736,97 @@ namespace StrokeController
             else if (mix > 0f)
             {
                 fill = CanvasTheme.Blend(fill, hoverFill, mix);
-                line = CanvasTheme.Blend(line, HoverLineColor(line), mix);
+                line = CanvasTheme.Blend(line, CanvasTheme.Blend(line, groupAccent, 0.45f), mix);
             }
             float borderW = 1f;
             if (active && enabled) { line = theme.Primary; borderW = 1.8f; }
             else if (dirty) { line = enabled ? theme.Warning : CanvasTheme.Blend(theme.Panel, theme.Warning, 0.45f); borderW = 1.5f; }
 
             GraphicsState anim = BeginButtonTransform(g, id, r, enabled, settingsTileHoverScale);
-            Dp.Round(g, r, 12f, fill, line, borderW);
-            float padX = 12f;
-            Dp.Text(g, label, UiFonts.StatLabel, enabled ? theme.Muted : theme.Disabled,
-                new RectangleF(r.X + padX, r.Y + 8f, Math.Max(10f, r.Width - padX - 6f), 18f), Dp.LeftMidEllipsis);
-            if (dirty)
+            Dp.Round(g, r, 13f, fill, line, borderW);
+
+            float padX = 11f;
+            Color activeAccent = dirty ? theme.Warning : (active ? theme.Primary : groupAccent);
+
+            // 右上角微胶囊（数值卡显示单位胶囊 mm/%/mA/ms，布尔卡显示 正向/反向 状态胶囊；脏态联动琥珀高亮）
+            string pillLabel = isToggle ? (invertChecked ? "反向" : "正向") : unit;
+            float pillReserve = 0f;
+            if (!String.IsNullOrEmpty(pillLabel))
             {
-                using (Brush dot = new SolidBrush(enabled ? theme.Warning : CanvasTheme.Blend(fill, theme.Warning, 0.48f)))
-                    g.FillEllipse(dot, r.Right - 15f, r.Y + 10.5f, 6f, 6f);
+                Font pf = isToggle ? UiFonts.ParamBadge : UiFonts.ParamUnit;
+                float pw = Math.Max(26f, Dp.Measure(g, pillLabel, pf).Width + (dirty ? 21f : 12f));
+                float ph = 17f;
+                RectangleF uPill = new RectangleF(r.Right - padX + 2f - pw, r.Y + 8f, pw, ph);
+                Color uFill = dirty
+                    ? (theme.IsLight ? theme.WarningTint : CanvasTheme.Alpha(theme.Warning, 0.20f))
+                    : (isToggle && invertChecked)
+                        ? CanvasTheme.Blend(fill, groupAccent, theme.IsLight ? 0.16f : 0.22f)
+                        : CanvasTheme.Blend(fill, groupAccent, theme.IsLight ? 0.10f : 0.14f);
+                Color uLine = dirty
+                    ? CanvasTheme.Alpha(theme.Warning, theme.IsLight ? 0.45f : 0.42f)
+                    : CanvasTheme.Alpha(groupAccent, theme.IsLight ? 0.20f : 0.24f);
+                Color uInk = !enabled ? theme.Disabled
+                    : dirty ? theme.Warning
+                    : (isToggle && invertChecked) ? groupAccent
+                    : CanvasTheme.Blend(theme.Muted, groupAccent, 0.68f);
+                Dp.Round(g, uPill, ph / 2f, uFill, uLine, 1f);
+                if (dirty)
+                {
+                    using (Brush dot = new SolidBrush(enabled ? theme.Warning : CanvasTheme.Blend(fill, theme.Warning, 0.48f)))
+                        g.FillEllipse(dot, uPill.X + 6f, uPill.Y + (ph - 4.5f) / 2f, 4.5f, 4.5f);
+                    Dp.Text(g, pillLabel, pf, uInk, new RectangleF(uPill.X + 13.5f, uPill.Y, uPill.Width - 17f, ph), Dp.LeftMid);
+                }
+                else
+                {
+                    Dp.Text(g, pillLabel, pf, uInk, uPill, Dp.CenterMid);
+                }
+                pillReserve = pw + 4f;
             }
+
+            Dp.Text(g, label, UiFonts.StatLabel, enabled ? theme.Muted : theme.Disabled,
+                new RectangleF(r.X + padX, r.Y + 7.5f, Math.Max(10f, r.Width - padX * 2f - pillReserve + 2f), 18f), Dp.LeftMidEllipsis);
+
+            float barY = r.Bottom - 9f;
+            float barH = 3f;
+            RectangleF barTrack = new RectangleF(r.X + padX, barY, Math.Max(12f, r.Width - padX * 2f), barH);
+            Color trackFill = theme.IsLight ? Color.FromArgb(0xE6, 0xEA, 0xF0) : Color.FromArgb(0x1E, 0x20, 0x24);
 
             if (isToggle)
             {
-                float rowCenter = r.Bottom - 18f;
+                float rowCenter = r.Y + 46f;
                 string state = invertChecked ? "已反转" : "默认正向";
                 Dp.Text(g, state, UiFonts.ParamState, enabled ? theme.Text : theme.Disabled,
-                    new RectangleF(r.X + padX, rowCenter - 13f, Math.Max(10f, r.Width - padX * 2f - 48f), 26f), Dp.LeftMidEllipsis);
-                RectangleF tr = new RectangleF(r.Right - padX - 40f, rowCenter - 11f, 40f, 22f);
+                    new RectangleF(r.X + padX, rowCenter - 12f, Math.Max(10f, r.Width - padX * 2f - 42f), 24f), Dp.LeftMidEllipsis);
+                RectangleF tr = new RectangleF(r.Right - padX - 38f, rowCenter - 10f, 38f, 20f);
                 DrawToggle(g, tr, invertChecked, enabled);
+
+                // 底部统一 3px 胶囊状态条，保持九宫格底边节奏一致
+                Dp.FillRound(g, barTrack, barH / 2f, trackFill);
+                if (invertChecked || dirty)
+                {
+                    float fillW = invertChecked ? barTrack.Width : barTrack.Width * 0.35f;
+                    Dp.FillRound(g, new RectangleF(barTrack.X, barTrack.Y, fillW, barH), barH / 2f,
+                        CanvasTheme.Alpha(activeAccent, enabled ? 0.85f : 0.35f));
+                }
             }
             else
             {
                 bool hasText = field != null && !String.IsNullOrEmpty(field.Text);
                 string text = hasText ? field.Text : "--";
+                decimal parsedNum = 0m;
+                bool validNum = hasText && TryNumber(field, 0m, 10000m, 3, out parsedNum);
                 decimal mm;
                 if (hasText && unit == "mm" && (!active || selectAll) && TryNumber(field, 0m, 500m, 3, out mm))
                     text = Mm(mm);
                 Font vf = UiFonts.ParamValue;
                 float tx = r.X + padX;
-                float baselineY = r.Bottom - 11f;
+                float baselineY = r.Bottom - 17.5f;
                 SizeF ts = Dp.Measure(g, text, vf);
                 Color valueInk = hasText && enabled ? theme.Text : theme.Disabled;
                 if (active && selectAll && hasText)
                 {
                     float selW = Math.Min(r.Width - padX * 2f, ts.Width + 9f);
-                    Dp.FillRound(g, new RectangleF(tx - 4f, r.Bottom - 30f, selW, 25f), 5f, SelectionFill());
+                    Dp.FillRound(g, new RectangleF(tx - 4f, baselineY - 21f, selW, 25f), 6f, SelectionFill());
                     DrawBaselineText(g, text, vf, theme.OnAction, tx, baselineY);
                 }
                 else
@@ -719,13 +837,23 @@ namespace StrokeController
                         int cp = Math.Max(0, Math.Min(caretPos, field.Text.Length));
                         float pw = Dp.Measure(g, field.Text.Substring(0, cp), vf).Width;
                         float cx = tx + pw;
-                        if (cx < r.Right - padX) Dp.Line(g, theme.Primary, cx, r.Y + 35f, cx, r.Bottom - 10f, 1.4f);
+                        if (cx < r.Right - padX) Dp.Line(g, theme.Primary, cx, baselineY - 18f, cx, baselineY + 2f, 1.4f);
                     }
                 }
-                if (!String.IsNullOrEmpty(unit))
+
+                // 底部 3px 圆角参数占比微胶囊条，直观映射参数在允许范围内的水位
+                Dp.FillRound(g, barTrack, barH / 2f, trackFill);
+                if (validNum && rangeMax > rangeMin)
                 {
-                    float uw = Dp.Measure(g, unit, UiFonts.ParamUnit).Width;
-                    DrawBaselineText(g, unit, UiFonts.ParamUnit, enabled ? theme.Muted : theme.Disabled, r.Right - padX - uw, baselineY);
+                    float ratio = (float)((parsedNum - rangeMin) / (rangeMax - rangeMin));
+                    ratio = Math.Max(0f, Math.Min(1f, ratio));
+                    if (parsedNum > 0m && ratio < 0.06f) ratio = 0.06f;
+                    if (ratio > 0f)
+                    {
+                        float fillW = Math.Max(barH, barTrack.Width * ratio);
+                        Dp.FillRound(g, new RectangleF(barTrack.X, barTrack.Y, fillW, barH), barH / 2f,
+                            CanvasTheme.Alpha(activeAccent, enabled ? 0.88f : 0.35f));
+                    }
                 }
             }
             if (anim != null) g.Restore(anim);

@@ -82,10 +82,11 @@ namespace StrokeController
         public static Font StatValue { get { return Get("Consolas", 17f, FontStyle.Bold); } }
         public static Font StatUnit { get { return Get("Microsoft YaHei UI", 9.5f); } }
         public static Font HudValue { get { return Get("Consolas", 18.5f, FontStyle.Bold); } }
-        public static Font SettingsGroup { get { return Get("Microsoft YaHei UI", 10.5f, FontStyle.Bold); } }
-        public static Font ParamValue { get { return Get("Consolas", 15f, FontStyle.Bold); } }
-        public static Font ParamUnit { get { return Get("Microsoft YaHei UI", 9.5f); } }
-        public static Font ParamState { get { return Get("Microsoft YaHei UI", 11f, FontStyle.Bold); } }
+        public static Font SettingsGroup { get { return Get("Microsoft YaHei UI", 10f, FontStyle.Bold); } }
+        public static Font ParamValue { get { return Get("Consolas", 16.5f, FontStyle.Bold); } }
+        public static Font ParamUnit { get { return Get("Consolas", 8.5f, FontStyle.Bold); } }
+        public static Font ParamBadge { get { return Get("Microsoft YaHei UI", 8.2f, FontStyle.Bold); } }
+        public static Font ParamState { get { return Get("Microsoft YaHei UI", 10.5f, FontStyle.Bold); } }
         public static Font GaugeLabel { get { return Get("Consolas", 9f); } }
         public static Font ModalTitle { get { return Get("Microsoft YaHei UI", 15f, FontStyle.Bold); } }
         public static Font ModalPill { get { return Get("Microsoft YaHei UI", 11f, FontStyle.Bold); } }

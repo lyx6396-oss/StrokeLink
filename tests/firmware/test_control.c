@@ -301,6 +301,23 @@ static void test_protocol(void)
     assert(g_fault == FAULT_OVERCURRENT && !htim3.pwm[0] && !htim3.pwm[1]);
     command("MOVE 100", "A,ERR,FAULT_LATCHED\r\n");
     command("CLEAR_FAULT", "A,OK,FAULT_CLEARED\r\n");
+    assert(g_targetUm == -1 && g_fault == FAULT_NONE);
+    /* Verify LatchFault during MOVE preserves g_targetUm for telemetry until CLEAR_FAULT. */
+    hadc.current = 0;
+    ticks += 10;
+    Control_Task();
+    drain_tx(); wire[0] = '\0';
+    command("MOVE 120.000", "A,OK,MOVE_ACCEPTED\r\n");
+    ticks += 10;
+    Control_Task();
+    hadc.current = 4095;
+    ticks += 10;
+    Control_Task();
+    assert(g_fault == FAULT_OVERCURRENT && g_targetUm == 120000 && g_mode == MODE_IDLE);
+    drain_tx(); wire[0] = '\0';
+    command("CLEAR_FAULT", "A,OK,FAULT_CLEARED\r\n");
+    assert(g_targetUm == -1 && g_fault == FAULT_NONE);
+    hadc.current = 0;
     command("CAL_DELETE 23.456", "A,OK,CAL_DELETED\r\n");
     command("SET SPAN 500.000", "A,OK,SPAN_SET_CAL_CLEARED\r\n");
     command("MOVE 0.001", "A,ERR,POSITION_UNCALIBRATED_OR_INVALID\r\n");
@@ -597,6 +614,86 @@ static void test_servo_positioning_and_trace(void)
     puts("PASS 3-stage PD+short-brake+micro-pulse servo converges within +/-0.015 mm without hunting and emits M,* trace");
 }
 
+static void test_backlash_and_fluctuation_immunity(void)
+{
+    /* Model real-world slow gearmotor push-rod with 320 um gearbox backlash and <10 mm wiper chatter. */
+    memset(flash_page, 0xff, sizeof(flash_page));
+    memset(&hadc, 0, sizeof(hadc));
+    ticks = 20000U;
+    double rod_pos = 24250.0, motor_pos = 24250.0, motor_vel = 0.0;
+    const double half_backlash = 160.0;
+    sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+    sim_dither_amp = 1;
+    sim_inject_burst_outliers = 0;
+    hadc.read_pair = noisy_adc_pair;
+
+    mock_rcc.CSR = 0U;
+    Control_Init();
+    expect_wire("A,OK,BOOT\r\n");
+    command("SET TRACE 0", "A,OK,TRACE_SET\r\n");
+    command("SET SPAN 48.500", "A,OK,SPAN_SET_CAL_CLEARED\r\n");
+    command("SET SPEED 100", "A,OK,SPEED_SET\r\n");
+    command("SET APPROACH 3.000 75", "A,OK,APPROACH_SET\r\n");
+    command("SET TOL 0.020", "A,OK,TOL_SET\r\n");
+    command("CAL_SET 0 3482", "A,OK,CAL_SET\r\n");
+    command("CAL_SET 48.500 358", "A,OK,CAL_SET\r\n");
+
+    for (int i = 0; i < 20; ++i) {
+        ticks += 10U;
+        Control_Task();
+        drain_tx();
+        wire[0] = '\0';
+    }
+
+    static const int32_t targets[] = { 16961, 24968, 8265, 31081, 13775 };
+    int single_shot = 0;
+    for (size_t t = 0; t < sizeof(targets) / sizeof(*targets); ++t) {
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "MOVE %d.%03d\r\n", targets[t] / 1000, targets[t] % 1000);
+        for (const char *c = cmd; *c; ++c) Control_UartRxByteFromIsr((uint8_t)*c);
+        for (int ms = 0; ms < 18000; ++ms) {
+            ticks += 1U;
+            uint16_t ch1 = htim3.pwm[0];
+            uint16_t ch2 = htim3.pwm[1];
+            if (ch1 == PWM_PERIOD_COUNTS && ch2 == PWM_PERIOD_COUNTS) {
+                motor_vel *= 0.85;
+                if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+            } else if (ch1 == 0U && ch2 == 0U) {
+                motor_vel *= 0.96;
+                if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+            } else {
+                int dir = (ch2 > ch1) ? 1 : -1;
+                double duty = (double)(ch2 > ch1 ? ch2 : ch1) / (double)PWM_PERIOD_COUNTS * 100.0;
+                double v_target = dir * (2.15 + (duty - 25.0) * 0.0042);
+                motor_vel += (v_target - motor_vel) * 0.14;
+            }
+            motor_pos += motor_vel;
+            if (motor_pos - rod_pos > half_backlash) rod_pos = motor_pos - half_backlash;
+            else if (rod_pos - motor_pos > half_backlash) rod_pos = motor_pos + half_backlash;
+            if (rod_pos < 0.0) rod_pos = 0.0;
+            if (rod_pos > 48500.0) rod_pos = 48500.0;
+            sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+            /* Inject a 30 ms wiper glitch in the <10 mm zone during move to 8.265 mm */
+            if (targets[t] == 8265 && ms >= 4000 && ms < 4030) {
+                hadc.read_pair = 0;
+                hadc.position = 2400U;
+            } else {
+                hadc.read_pair = noisy_adc_pair;
+            }
+            Control_Task();
+            drain_tx();
+            wire[0] = '\0';
+            if (g_targetReached && g_mode == MODE_IDLE) break;
+        }
+        assert(g_targetReached && g_fault == FAULT_NONE);
+        assert(g_positionUm >= targets[t] - 20 && g_positionUm <= targets[t] + 20);
+        assert(g_correctionCount <= 2U);
+        if (g_correctionCount == 0U) single_shot++;
+    }
+    assert(single_shot >= 4);
+    puts("PASS 1 ms predictive brake, direction-adaptive coast, backlash breakaway and <10 mm glitch immunity");
+}
+
 int main(void)
 {
     test_mm();
@@ -606,5 +703,6 @@ int main(void)
     test_protocol();
     test_adc_filter_and_sub_lsb();
     test_servo_positioning_and_trace();
+    test_backlash_and_fluctuation_immunity();
     return 0;
 }
