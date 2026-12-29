@@ -2059,8 +2059,6 @@ namespace StrokeController
                 device = next; protocolMismatch = false; lastTelemetryAt = DateTime.UtcNow; staleStopSent = false;
                 if (next.Target >= 0 && next.Target <= next.Span)
                     lastKnownTargetUm = next.Target;
-                else if (next.Fault == "NONE" && next.State == "IDLE" && next.Status != "TARGET_REACHED")
-                    lastKnownTargetUm = -1;
                 if (next.Fault != "NONE")
                 {
                     if (jogLocked || jogCommand != null || jogHeld)
@@ -2230,7 +2228,12 @@ namespace StrokeController
                 protocolMismatch = true; StopCalibrationListAutoRead(); CancelCommands(); StopJog();
                 Feedback("固件版本不匹配，请升级控制板固件后重连。", true); UpdateControls(); return;
             }
-            if (detail == "STOPPED") { moveAckPending = false; lastKnownTargetUm = -1; Feedback("控制板已确认停止。", false); }
+            if (detail == "STOPPED")
+            {
+                moveAckPending = false;
+                if (!clearFaultPending) lastKnownTargetUm = -1;
+                Feedback("控制板已确认停止。", false);
+            }
             if (detail == "FAULT_CLEARED")
             {
                 bool sawFaultTelemetry = clearFaultSawFaultTelemetryAfterRequest;
@@ -2245,7 +2248,7 @@ namespace StrokeController
                 }
                 else
                 {
-                    lastKnownTargetUm = -1;
+                    // 清除故障后保留上次目标位置与剩余偏差供核对（与正常停稳一致），直至下发新目标/点动/急停。
                     lastFaultCode = "NONE";
                     clearFaultHidden = false;
                     if (motionEnabled)
@@ -2360,7 +2363,7 @@ namespace StrokeController
         {
             if (t == null) return -1;
             if (t.Target >= 0 && t.Target <= t.Span) return t.Target;
-            if (t.Fault != "NONE" && lastKnownTargetUm >= 0 && lastKnownTargetUm <= t.Span)
+            if (lastKnownTargetUm >= 0 && lastKnownTargetUm <= t.Span)
                 return lastKnownTargetUm;
             return -1;
         }
@@ -2379,11 +2382,11 @@ namespace StrokeController
         {
             switch (fault)
             {
-                case "OVERCURRENT": return "过流保护停机 · 驱动已切断";
-                case "STALL": return "机械堵转停机 · 驱动已切断";
-                case "MOVE_TIMEOUT": return "定位超时停机 · 已保留目标";
-                case "POSITION_UNSTABLE": return "多次纠偏未稳 · 已保留目标";
-                default: return "保护停机 · 排查后清除故障";
+                case "OVERCURRENT": return "过流保护 · 驱动已切断";
+                case "STALL": return "机械堵转 · 驱动已切断";
+                case "MOVE_TIMEOUT": return "定位超时 · 驱动已停止";
+                case "POSITION_UNSTABLE": return "多次纠偏未稳 · 驱动已停止";
+                default: return "保护停机 · 驱动已切断";
             }
         }
         private static string StateText(Telemetry t)

@@ -2323,11 +2323,14 @@ internal static class CanvasTests
             Check(Str(f, "targetStatText") == "12.14 mm" && Str(f, "errorStatText") == "+0.02 mm",
                 "POSITION_UNSTABLE retains 目标位置 (12.14 mm) and 距目标 (+0.02 mm)");
             Check(Str(f, "stateText") == "保护停机 · 纠偏未稳" && !faultPill.IsEmpty && !gaugeBanner.IsEmpty
+                && !MainForm.FaultDashboardHint("POSITION_UNSTABLE").Contains("已保留目标")
+                && !MainForm.FaultDashboardHint("MOVE_TIMEOUT").Contains("已保留目标")
                 && (bool)Get(f, "feedbackError") && Str(f, "feedbackText").Contains("保护停机（纠偏未稳）"),
-                "fault state surfaces specific fault badge, gauge fault pill, and immediate crimson footer notice");
+                "fault state surfaces concise fault badge without redundant 已保留目标 wording and immediate crimson footer notice");
         }
 
-        // 2) Backward-compatible host fallback when older 1.0.7 firmware clears target_um to -1 on fault
+        // 2) Target & residual distance stay preserved across fault AND after CLEAR_FAULT (matching normal arrival),
+        //    until explicit EmergencyStop / JOG / new MOVE / span change.
         using (MainForm f = NewConnected(out writes))
         {
             Feed(f, Frame(1873, 24250, -1, "IDLE", "OK", "NONE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
@@ -2338,12 +2341,43 @@ internal static class CanvasTests
                 && Near((decimal)Get(f, "gaugeTarget"), 12.140m),
                 "host defensively preserves last active target even if older firmware sends target=-1 on fault");
             Click(f, "clearFault");
+            Feed(f, "A,OK,STOPPED");
             Feed(f, "A,OK,FAULT_CLEARED");
             Feed(f, Frame(2642, 12118, -1, "IDLE", "OK", "NONE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
             Render(f);
-            Check(Str(f, "targetStatText") == "— mm" && Str(f, "errorStatText") == "— mm"
+            Check(Str(f, "targetStatText") == "12.14 mm" && Str(f, "errorStatText") == "+0.02 mm"
+                && f.EffectiveTargetUm((Telemetry)Get(f, "device")) == 12140
                 && ((RectangleF)Get(f, "faultStatusPillRect")).IsEmpty && ((RectangleF)Get(f, "faultGaugeBannerRect")).IsEmpty,
-                "clearing fault restores idle state and clears retained fault target/badges");
+                "clearing fault removes fault badges while preserving last target & distance for inspection (matching normal arrival)");
+            // If target input box is blank, the progress bar also falls back to the retained target cleanly
+            SetText(f, "target", "");
+            Render(f);
+            Check(Near((decimal)Get(f, "gaugeTarget"), 12.140m),
+                "progress bar target marker falls back to retained post-clear-fault target when target input is blank");
+            f.EmergencyStop();
+            Feed(f, "A,OK,STOPPED");
+            Feed(f, Frame(2642, 12118, -1, "IDLE", "OK", "NONE", 0, 3, 48500, 100, 20, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            Render(f);
+            Check(Str(f, "targetStatText") == "— mm" && Str(f, "errorStatText") == "— mm"
+                && f.EffectiveTargetUm((Telemetry)Get(f, "device")) == -1,
+                "explicit EmergencyStop clears retained target back to — mm");
+        }
+
+        // 2b) Gauge deceleration band stays strictly on the approach side (zero pale-blue bleed past target marker).
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SetTheme(true);
+            Feed(f, Frame(2100, 20370, 33000, "MOVE", "OK", "NONE", 15, 3, 48500, 100, 10, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                RectangleF track = (RectangleF)Get(f, "gaugeTrackRect");
+                int txPx = (int)Math.Round(track.X + track.Width * (33000f / 48500f)) + 8;
+                int midY = (int)Math.Round(track.Y + track.Height / 2f) + 8;
+                Color pastTarget = bmp.GetPixel(txPx + 14, midY);
+                Color emptyRail = bmp.GetPixel((int)Math.Round(track.Right - 10f) + 8, midY);
+                Check(Math.Abs(pastTarget.R - emptyRail.R) <= 1 && Math.Abs(pastTarget.G - emptyRail.G) <= 1 && Math.Abs(pastTarget.B - emptyRail.B) <= 1,
+                    "gauge deceleration band does not bleed past the target marker into the far side of the rail");
+            }
         }
 
         // 3) Motion logger ignores stale TARGET_REACHED telemetry from a previous move before M,START arrives

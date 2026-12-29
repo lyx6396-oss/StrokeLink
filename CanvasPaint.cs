@@ -1394,11 +1394,15 @@ namespace StrokeController
             {
                 g.SetClip(clipPath, CombineMode.Intersect);
 
-                if (hasTarget && Fresh && device != null && device.NearTargetUm > 0 && (!isTargetLocked || isMoving))
+                if (hasTarget && gaugeValid && Fresh && device != null && device.NearTargetUm > 0 &&
+                    Math.Abs(tx - px) > 2.5f && (!isTargetLocked || isMoving))
                 {
-                    float nearFrac = Math.Min(0.25f, (float)Distance.Mm(device.NearTargetUm) / (float)span);
-                    float nx0 = Math.Max(railInnerX, tx - gaugeTrackRect.Width * nearFrac);
-                    float nx1 = Math.Min(railInnerX + railInnerW, tx + gaugeTrackRect.Width * nearFrac);
+                    // 仅在“当前位置 -> 目标位置”的接近侧绘制减速区淡蓝带，绝不越过目标刻度向远侧溢出。
+                    float nearPx = gaugeTrackRect.Width * Math.Min(0.25f, (float)Distance.Mm(device.NearTargetUm) / (float)span);
+                    float nx0 = tx > px ? Math.Max(px, tx - nearPx) : tx;
+                    float nx1 = tx > px ? tx : Math.Min(px, tx + nearPx);
+                    nx0 = Math.Max(railInnerX, nx0);
+                    nx1 = Math.Min(railInnerX + railInnerW, nx1);
                     if (nx1 > nx0 + 1f)
                     {
                         using (Brush nb = new SolidBrush(CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.10f : 0.12f)))

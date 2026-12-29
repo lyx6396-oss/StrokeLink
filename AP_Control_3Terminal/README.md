@@ -2,8 +2,8 @@
 
 STM32F030F4P6（16 KB Flash / 4 KB SRAM）三端位置传感器行程控制板固件工程。
 
-- **当前固件版本**：**`1.0.9`**（定义于 `Core/Inc/control.h` `FIRMWARE_VERSION`，与根目录 Windows 上位机 `StrokeLink 1.0.9` 同步发布）
-- **串口通信协议**：**`Protocol Rev 8`**（握手应答 `A,OK,READY_3PIN_V8`，版本查询应答 `A,OK,VERSION,1.0.9,PROTOCOL_V8,FLASH_V5`）
+- **当前固件版本**：**`1.1.0`**（定义于 `Core/Inc/control.h` `FIRMWARE_VERSION`，与根目录 Windows 上位机 `StrokeLink 1.1.0` 同步发布）
+- **串口通信协议**：**`Protocol Rev 8`**（握手应答 `A,OK,READY_3PIN_V8`，版本查询应答 `A,OK,VERSION,1.1.0,PROTOCOL_V8,FLASH_V5`）
 - **Flash 参数页格式**：**`Layout Rev 5`**（位于末尾 1 KiB 页 `0x08003C00`，魔数 `"3POS"`）
 
 本工程从早期两线 Demo 控制状态机独立派生，拥有独立的源码、参数页布局和串口协议；请勿将本工程生成的固件烧录到两线 `AP_Control` Demo 板，也不要使用两线客户端或旧版 `Protocol Rev 7`（`1.0.0`）上位机连接本板。
@@ -17,7 +17,7 @@ STM32F030F4P6（16 KB Flash / 4 KB SRAM）三端位置传感器行程控制板�
 - **合法采样范围**：`0..4095` 全部可作为标定点（`raw = 0` 可作为合法机械端点）。
 - **断线与卡滞反馈诊断**：绝对位置闭环运动（`MOVE`）期间若连续 `1.5 s` 未观察到至少 `6` 个 ADC 码的位置变化，电流达到与限流联动的堵转门限（`clamp(currentLimitMa × 3/4, 60, 400) mA` 持续 `600 ms`）优先锁存 `STALL` 堵转故障；否则停止绝对定位并置 `SENSOR_INVALID`，可通过点动脱困或 `CLEAR_FAULT` 解除锁存。过流保护同时具备 ADC 满量程饱和兜底（`raw >= 4090` 时即使 `LIMIT > 825 mA` 仍强制触发 `OVERCURRENT`）。
 - **四级抗毛刺亚码值 ADC 滤波管线（`0.01 mm` 稳态锁定 + 低行程抗波动）**：寄存器级 `16x` 快速突发超采样（剔除最高 2 个与最低 2 个极值后对中间 12 点做 `Q8` 亚码值累加，并检测 `max2 - min2 > 48` 突发展宽抑制碳膜弹跳）→ `3` 点时域中值滤波 + 分态物理斜率门限（`MOVE` 16 码 / `SETTLE` 8 码）+ `8` 拍（`80 ms`）越界连续确认消抖 → 动静双速自适应 `Q8` IIR 低通 + 施密特滞回锁 → 全 32 位 `Q4`（`1/16` LSB）亚码值分段线性插值。
-- **三段式自适应混合伺服定位算法**：采用 **接近区比例线性减速斜坡（`P`）+ 方向自适应 `1 ms` 亚节拍预测短接制动（独立在线辨识伸出/缩回滑行时间常数 + `60 ms` H 桥双高短接制动）+ 混合 `1 ms` 微脉冲（`2..45 ms`）与自动闭环回差破除升级（`MAX_BREAKAWAY_MS = 220 ms`，检测到静摩擦/回差吸收后持续驱动至确认位移起步再即时制动）**，有效抑制过冲与往复纠偏振荡。
+- **三段式自适应混合伺服定位算法（`0.01 mm` 级防回差优化）**：采用 **接近区动静分离减速斜坡（运行期平滑降至 `22%` 动摩擦爬行，静止起步保持 `34%` 防卡死下限）+ 方向自适应 `1 ms` 亚节拍预测短接制动（`7/8` 平滑自学习 + `60 ms` H 桥双高短接制动）+ 同向小偏差温和定时微脉冲（`< 80 µm` 禁用闭环强破除，杜绝 `+40..128 µm` 反向飞冲）+ 换向确认回差自动 CNC 回退重进（后退 `0.75 mm` 消除齿轮空程后再单向精准收口）**；停稳窗口延长 `shift = 2` 快速滤波至 `180 ms`（`MICRO_SETTLE_MS = 190 ms`）并加入 `2 µm` 入容差滞回锁，彻底消除停稳后 IIR 尾漂误触发纠偏。出厂默认接近参数同步调优为 `2.00 mm @ 45%`。
 - **异常安全与硬件看门狗（`IWDG`）**：上电早期由 `MX_GPIO_Init()` 主动将 `PA6`/`PA7` 拉低杜绝浮空；`Error_Handler` / `HardFault_Handler` / `NMI_Handler` 入口立即关闭 `TIM3` 并拉低 H 桥输入脚；启用寄存器级独立看门狗（`LSI / 32`，重载 `375`，标称超时约 `300 ms`），`DBGMCU_APB1_FZ_DBG_IWDG_STOP` 便于调试；若发生看门狗复位则在 `A,OK,BOOT` 后输出 `I,WATCHDOG_RESET`。
 - **生产零 HAL 体积架构**：生产构建（`SERIAL_DIAGNOSTIC=0`）采用纯 CMSIS 寄存器驱动（时钟 / SysTick / NVIC / GPIO / ADC / TIM3 / USART1 / Flash 擦写）配合 `-Oz -flto`，跳过全部 HAL `.c` 编译单元以严守 STM32F030F4P6 `15 KiB` 代码 Flash 预算；`SERIAL_DIAGNOSTIC=1` 串口诊断固件保留完整 HAL 驱动。
 
@@ -56,7 +56,7 @@ UART 参数为 `115200 8N1`（`3.3V TTL`）：
 | 指令示例 | 说明 |
 | --- | --- |
 | `PING` / `STATUS` | 返回 `A,OK,READY_3PIN_V8` |
-| `VERSION` | 返回 `A,OK,VERSION,1.0.9,PROTOCOL_V8,FLASH_V5` |
+| `VERSION` | 返回 `A,OK,VERSION,1.1.0,PROTOCOL_V8,FLASH_V5` |
 | `SET SPAN 100.125` | 设置总行程 `1..500 mm`（行程改变时自动清空当前标定表） |
 | `SET TOL 0.025` | 设置到位容差 `0..5 mm` |
 | `SET APPROACH 2.505 55` | 设置接近减速距离 `0.001..10 mm` 与接近 PWM `25..100%` |

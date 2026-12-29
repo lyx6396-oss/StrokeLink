@@ -30,11 +30,13 @@
 #ifndef MOTOR_BRAKE_HIGH_HIGH
 #define MOTOR_BRAKE_HIGH_HIGH 1
 #endif
-#define MICRO_SETTLE_MS      160U
+#define MICRO_SETTLE_MS      190U
 #define SETTLE_OUT_CONFIRM_TICKS 3U
 #define MICRO_BREAKAWAY_UM   4
 #define MAX_BREAKAWAY_MS     220U
-#define MIN_CREEP_DUTY       26U
+#define BACKOFF_RUNWAY_UM    750
+#define MIN_CREEP_DUTY       22U
+#define MIN_LAUNCH_DUTY      34U
 #define PWM_PERIOD_COUNTS    2400U
 #define UART_RX_BUFFER_SIZE  64U
 #define UART_RX_BUFFER_MASK  (UART_RX_BUFFER_SIZE - 1U)
@@ -84,8 +86,8 @@
 #define MOVE_TIMEOUT_MS      60000U
 #define MAX_CORRECTIONS      12U
 #define POSITION_NO_PROGRESS_MS 1500U
-#define DEFAULT_NEAR_TARGET_UM    3000U
-#define DEFAULT_NEAR_TARGET_DUTY  60U
+#define DEFAULT_NEAR_TARGET_UM    2000U
+#define DEFAULT_NEAR_TARGET_DUTY  45U
 #define NEAR_TARGET_MIN_UM        1
 #define NEAR_TARGET_MAX_UM        10000
 #define DEFAULT_OVERCURRENT_CONFIRM_10MS 8U
@@ -327,6 +329,9 @@ static int32_t g_prePulsePosUm;
 static int32_t g_prePulseError;
 static int32_t g_brakeTrackPosUm;
 static int32_t g_brakeTrackVel;
+static int32_t g_backoffTargetUm;
+static uint32_t g_lastBurstQ8;
+static uint32_t g_preBreakawayBurstQ8;
 static uint32_t g_brakeUntilTick;
 static uint32_t g_predBrakeTick;
 static uint32_t g_pulseStartTick;
@@ -346,6 +351,10 @@ static uint8_t g_pulseDuty;
 static uint8_t g_lastPulseMs;
 static uint8_t g_umPerPulseMs;
 static int8_t g_pulseDutyTrim;
+static int8_t g_primaryMoveSign;
+static uint8_t g_backoffActive;
+static uint8_t g_backoffCount;
+static uint8_t g_settledInTol;
 static uint8_t g_stopConfirmCount;
 static uint8_t g_nearLogged;
 static uint8_t g_settleLogged;
@@ -853,6 +862,8 @@ CONTROL_NOINLINE static void StopDrive(void)
   g_pulseArmed = 0U;
   g_pulseActive = 0U;
   g_pulseBreakaway = 0U;
+  g_backoffActive = 0U;
+  g_settledInTol = 0U;
   g_stopConfirmCount = 0U;
   SetPwm(0U, 0U);
   g_directionPending = 0U;
@@ -1214,6 +1225,7 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
   }
 
   g_sensorInvalidCount = 0U;
+  g_lastBurstQ8 = burstQ8;
   if (!g_filterInitialized)
   {
     g_medianBufQ8[0] = burstQ8;
@@ -1273,7 +1285,7 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
     {
       shift = 1U;
     }
-    else if (g_brakingActive || (g_mode == MODE_SETTLE && (uint32_t)(now - g_settleStartTick) < 120U))
+    else if (g_brakingActive || (g_mode == MODE_SETTLE && (uint32_t)(now - g_settleStartTick) < 180U))
     {
       shift = 2U;
     }
@@ -1717,7 +1729,12 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
     StopDrive();
     g_measurePending = 0U;
     g_captureCount = 0U;
-    g_targetUm = -1;
+    /* Preserve g_targetUm if STOP is sent as part of STOP+CLEAR_FAULT while a fault is latched;
+       once FAULT_NONE, an explicit STOP clears the retained target back to -1. */
+    if (g_fault == FAULT_NONE)
+    {
+      g_targetUm = -1;
+    }
     SendOk("STOPPED");
   }
   else if ((argument = MatchPrefix(line, "CAL_")) != NULL)
@@ -1829,9 +1846,13 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
       g_pulseArmed = 0U;
       g_pulseActive = 0U;
       g_pulseBreakaway = 0U;
+      g_backoffActive = 0U;
+      g_backoffCount = 0U;
+      g_settledInTol = 0U;
       g_lastPulseMs = 0U;
-      g_umPerPulseMs = 6U;
+      g_umPerPulseMs = 3U;
       g_pulseDutyTrim = 0;
+      g_primaryMoveSign = (valueUm >= g_positionUm) ? 1 : -1;
       g_stopConfirmCount = 0U;
       g_nearLogged = 0U;
       g_settleLogged = 0U;
@@ -1984,7 +2005,6 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
     StopDrive();
     g_measurePending = 0U;
     g_captureCount = 0U;
-    g_targetUm = -1;
     g_fault = FAULT_NONE;
     g_overcurrentCount = 0U;
     if (g_feedbackFaultLatched)
@@ -1992,6 +2012,7 @@ CONTROL_NOINLINE static void ProcessCommand(char *line)
       g_feedbackFaultLatched = 0U;
       RefreshPosition();
     }
+    /* Keep g_targetUm intact on CLEAR_FAULT (same as normal arrival) until next MOVE/JOG/STOP. */
     SendOk("FAULT_CLEARED");
   }
   else
@@ -2171,6 +2192,8 @@ CONTROL_NOINLINE static void EnterSettleMode(uint32_t now, uint32_t brakeLeadUm,
   g_settleStartTick = now;
   g_stableStartTick = now;
   g_settleLogged = 0U;
+  g_settledInTol = 0U;
+  g_backoffActive = 0U;
   g_stopConfirmCount = 0U;
 }
 
@@ -2294,14 +2317,16 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
           if (coast > 5 && coast < 500)
           {
             uint32_t measQ4 = DivRoundClamp((uint32_t)coast * 16U, (uint32_t)g_brakeTrackVel, 12U, 72U);
-            g_brakeLeadQ4[g_brakeTrackDir] = (uint8_t)(((uint16_t)g_brakeLeadQ4[g_brakeTrackDir] * 3U +
-                                                        measQ4 + 2U) / 4U);
+            g_brakeLeadQ4[g_brakeTrackDir] = (uint8_t)(((uint16_t)g_brakeLeadQ4[g_brakeTrackDir] * 7U +
+                                                        measQ4 + 4U) / 8U);
           }
         }
         g_brakeTrackActive = 0U;
         EmitMotion4("SETTLE", now, g_correctionCount, g_positionUm, error, g_positionRaw);
       }
-      if (absoluteError <= g_parameters.toleranceUm)
+      if (absoluteError <= g_parameters.toleranceUm) { g_settledInTol = 1U; }
+      if (absoluteError <= (uint32_t)g_parameters.toleranceUm +
+          ((g_settledInTol && g_parameters.toleranceUm >= 5U) ? 2U : 0U))
       {
         g_stopConfirmCount = 0U;
         if ((uint32_t)(now - g_stableStartTick) >= SETTLE_MS)
@@ -2319,15 +2344,17 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
       }
       g_stableStartTick = now;
       g_stopConfirmCount = 0U;
+      g_settledInTol = 0U;
       if (++g_correctionCount > MAX_CORRECTIONS)
       {
         LatchFault(FAULT_POSITION_UNSTABLE);
         return;
       }
 
-      /* Hybrid 1 ms timed micro-pulse + automatic closed-loop backlash breakaway escalation. */
+      /* Gentle timed micro-pulse + automatic CNC back-off on confirmed reversal backlash. */
       {
         uint8_t needBreakaway = 0U;
+        uint8_t isReversal = (uint8_t)(((error > 0) ? 1 : -1) != g_primaryMoveSign);
         if (g_lastPulseMs != 0U)
         {
           int32_t dirSignPrev = (g_prePulseError > 0) ? 1 : -1;
@@ -2336,14 +2363,42 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
           {
             uint16_t doubled = (uint16_t)g_umPerPulseMs * 2U;
             g_umPerPulseMs = (uint8_t)(doubled > 96U ? 96U : doubled);
-            if (g_pulseDutyTrim > -14) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim - 5); }
+            if (g_pulseDutyTrim > -12) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim - 4); }
           }
           else if (movedDir < MICRO_BREAKAWAY_UM)
           {
-            uint8_t reduced = (uint8_t)(((uint16_t)g_umPerPulseMs * 3U) / 4U);
-            if (g_lastPulseMs >= 6U || g_umPerPulseMs <= 4U) { needBreakaway = 1U; }
-            g_umPerPulseMs = reduced < 1U ? 1U : reduced;
-            if (g_pulseDutyTrim < 18) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim + 4); }
+            if (isReversal && g_parameters.toleranceUm <= 50U && absoluteError <= 250U &&
+                g_backoffCount < 2U)
+            {
+              int32_t boTarget = g_targetUm - (int32_t)g_primaryMoveSign * BACKOFF_RUNWAY_UM;
+              if (boTarget >= 300 && boTarget <= g_parameters.spanUm - 300)
+              {
+                g_backoffActive = 1U;
+                g_backoffTargetUm = boTarget;
+                g_backoffCount++;
+                g_pulseArmed = 0U;
+                g_pulseActive = 0U;
+                g_pulseBreakaway = 0U;
+                g_lastPulseMs = 0U;
+                g_umPerPulseMs = 3U;
+                g_pulseDutyTrim = 0;
+                EmitCorrectionTrace(now, 0U, (uint8_t)(g_primaryMoveSign < 0), 40U, 0U, error);
+                g_mode = MODE_MOVE;
+                g_lastMoveSign = 0;
+                g_stopConfirmCount = 0U;
+                BeginProgressWatch(now);
+                return;
+              }
+            }
+            {
+              uint8_t reduced = (uint8_t)(((uint16_t)g_umPerPulseMs * 3U) / 4U);
+              if (absoluteError >= 80U && (g_lastPulseMs >= 8U || g_umPerPulseMs <= 2U))
+              {
+                needBreakaway = 1U;
+              }
+              g_umPerPulseMs = reduced < 1U ? 1U : reduced;
+              if (g_pulseDutyTrim < 14) { g_pulseDutyTrim = (int8_t)(g_pulseDutyTrim + 4); }
+            }
           }
           else
           {
@@ -2363,15 +2418,17 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
             int32_t baseDuty = g_parameters.nearTargetDutyPercent < g_parameters.speedPercent ?
                                g_parameters.nearTargetDutyPercent : g_parameters.speedPercent;
             uint32_t aimUm = (absoluteError * 3U + 2U) / 4U;
-            uint32_t minAim = (uint32_t)g_parameters.toleranceUm / 2U + 5U;
+            uint32_t minAim = (uint32_t)g_parameters.toleranceUm / 2U + 6U;
+            uint32_t minMs = absoluteError < 50U ? 5U : 4U;
+            uint32_t maxMs = absoluteError < 50U ? 16U : 35U;
             uint32_t pulseMs;
-            if (baseDuty > 34) { baseDuty = 34; }
-            if (baseDuty < 27) { baseDuty = 27; }
+            if (baseDuty > 38) { baseDuty = 38; }
+            if (baseDuty < 32) { baseDuty = 32; }
             baseDuty += g_pulseDutyTrim;
-            if (baseDuty < 24) { baseDuty = 24; }
-            if (baseDuty > 58) { baseDuty = 58; }
+            if (baseDuty < 26) { baseDuty = 26; }
+            if (baseDuty > 50) { baseDuty = 50; }
             if (aimUm < minAim) { aimUm = minAim; }
-            pulseMs = DivRoundClamp(aimUm, g_umPerPulseMs, 2U, 45U);
+            pulseMs = DivRoundClamp(aimUm, g_umPerPulseMs, minMs, maxMs);
             g_pulseArmed = 1U;
             g_pulseActive = 0U;
             g_pulseBreakaway = needBreakaway;
@@ -2396,8 +2453,26 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
       BeginProgressWatch(now);
     }
 
-    /* Active MOVE: either hybrid 1 ms micro-pulse / closed-loop breakaway or 1 ms predictive approach. */
-    if (g_pulseArmed || g_pulseActive)
+    /* Active MOVE: CNC back-off runway, gentle 1 ms micro-pulse, or 1 ms predictive approach. */
+    if (g_backoffActive)
+    {
+      int32_t bRem = (g_backoffTargetUm - g_positionUm) * (-(int32_t)g_primaryMoveSign);
+      if (bRem <= 80)
+      {
+        g_backoffActive = 0U;
+        g_lastMoveSign = 0;
+        g_stopConfirmCount = 0U;
+        g_predBrakeArmed = 0U;
+        g_brakeTrackActive = 0U;
+        SetPwm(0U, 0U);
+        return;
+      }
+      extend = (uint8_t)(g_primaryMoveSign < 0);
+      duty = g_parameters.nearTargetDutyPercent < 45U ? g_parameters.nearTargetDutyPercent : 45U;
+      if (duty < 36U) { duty = 36U; }
+      if (duty > g_parameters.speedPercent) { duty = g_parameters.speedPercent; }
+    }
+    else if (g_pulseArmed || g_pulseActive)
     {
       int32_t dirSign = (g_prePulseError > 0) ? 1 : -1;
       int32_t rem = (g_targetUm - g_positionUm) * dirSign;
@@ -2416,16 +2491,21 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         uint32_t coastVel = (uint32_t)(approachVel > 10 ? approachVel : 10);
         uint32_t microCoastUm = (coastVel * g_brakeLeadQ4[dirIdx] + 8U) >> 4;
         uint32_t waitMs = (uint32_t)(now - g_pulseStartTick);
-        uint16_t ramped = (uint16_t)g_pulseDuty + (uint16_t)((waitMs >> 6) * 4U);
+        uint16_t ramped = (uint16_t)(30U + ((waitMs >> 6) * 4U));
         int32_t moved = (g_positionUm - g_prePulsePosUm) * dirSign;
-        if (ramped > 58U) { ramped = 58U; }
+        uint8_t asc = (uint8_t)(PointRaw(g_parameters.points[0]) <
+                                PointRaw(g_parameters.points[g_parameters.pointCount - 1U]));
+        int32_t rawDeltaQ8 = asc ? ((int32_t)g_lastBurstQ8 - (int32_t)g_preBreakawayBurstQ8)
+                                 : ((int32_t)g_preBreakawayBurstQ8 - (int32_t)g_lastBurstQ8);
+        int32_t dirRawQ8 = rawDeltaQ8 * dirSign;
+        if (ramped > 44U) { ramped = 44U; }
         duty = ramped;
         if (moved < 0)
         {
           /* Track mechanical relaxation backwards so real gear engagement triggers immediately. */
           g_prePulsePosUm = g_positionUm;
         }
-        else if (moved >= MICRO_BREAKAWAY_UM)
+        if (moved >= MICRO_BREAKAWAY_UM || (dirRawQ8 >= 128 && dirRawQ8 < 2048))
         {
           /* Preserve ramped duty through the remaining follow-through ms and avoid biasing timed-pulse gain. */
           g_pulseBreakaway = 0U;
@@ -2459,7 +2539,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
         brakeLeadUm = (uint32_t)g_parameters.nearTargetUm / 2U;
       }
       aimBiasUm = (uint32_t)g_parameters.toleranceUm >> 2;
-      if (aimBiasUm > 6U) { aimBiasUm = 6U; }
+      if (aimBiasUm > 4U) { aimBiasUm = 4U; }
 
       inTolerance = (uint8_t)(absoluteError <= g_parameters.toleranceUm);
       inBrakeLead = (uint8_t)(g_driveOutputActive && g_spikeRejectCount == 0U &&
@@ -2528,13 +2608,14 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
       if (absoluteError <= g_parameters.nearTargetUm)
       {
         uint16_t entryDuty = g_parameters.nearTargetDutyPercent;
+        uint16_t floorDuty = (g_driveOutputActive && approachVel >= 10) ? MIN_CREEP_DUTY : MIN_LAUNCH_DUTY;
         uint16_t minCreep;
         if (entryDuty > g_parameters.speedPercent) { entryDuty = g_parameters.speedPercent; }
-        minCreep = entryDuty < MIN_CREEP_DUTY ? entryDuty : MIN_CREEP_DUTY;
-        if (g_driveOutputActive && (uint32_t)(now - g_lastProgressTick) >= 450U &&
-            minCreep + 8U <= entryDuty)
+        minCreep = entryDuty < floorDuty ? entryDuty : floorDuty;
+        if (g_driveOutputActive && (uint32_t)(now - g_lastProgressTick) >= 250U && minCreep < entryDuty)
         {
-          minCreep = (uint16_t)(minCreep + 8U);
+          minCreep = (uint16_t)(minCreep + 10U);
+          if (minCreep > entryDuty) { minCreep = entryDuty; }
         }
         duty = (uint16_t)(minCreep + ((uint32_t)(entryDuty - minCreep) * absoluteError) /
                           g_parameters.nearTargetUm);
@@ -2554,6 +2635,7 @@ CONTROL_NOINLINE static void UpdateMotion(uint32_t now)
     g_pulseActive = 1U;
     g_pulseStartTick = now;
     g_pulseEndTick = now + (g_pulseBreakaway ? MAX_BREAKAWAY_MS : (uint32_t)g_pulseDurationMs);
+    g_preBreakawayBurstQ8 = g_lastBurstQ8;
   }
   if (g_sensorValid)
   {
@@ -2711,8 +2793,12 @@ void Control_Init(void)
   g_pulseArmed = 0U;
   g_pulseActive = 0U;
   g_pulseBreakaway = 0U;
+  g_backoffActive = 0U;
+  g_backoffCount = 0U;
+  g_settledInTol = 0U;
+  g_primaryMoveSign = 0;
   g_lastPulseMs = 0U;
-  g_umPerPulseMs = 6U;
+  g_umPerPulseMs = 3U;
   g_pulseDutyTrim = 0;
   g_stopConfirmCount = 0U;
   g_nearLogged = 0U;

@@ -2,7 +2,7 @@
 
 **StrokeLink** 是一款面向三端电位计行程控制板的 Windows 桌面上位机软件，与本仓库内的 **`AP_Control_3Terminal`** STM32F030F4P6 固件配套使用，通过串口完成实时行程监控、目标位置闭环运动、设备标定、3×3 设备参数矩阵配置与串口帧监视。上位机采用零子控件单窗口 GDI+ 自绘画布（`WS_EX_LAYERED`），内置深色 / 浅色双主题，并支持无需硬件的离线演示模式。
 
-当前同步发布版本：**`1.0.9`**。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，固件硬件电路与烧录说明见 [`AP_Control_3Terminal/README.md`](AP_Control_3Terminal/README.md)。
+当前同步发布版本：**`1.1.0`**。完整版本演进见 [CHANGELOG.md](CHANGELOG.md)，固件硬件电路与烧录说明见 [`AP_Control_3Terminal/README.md`](AP_Control_3Terminal/README.md)。
 
 ## 版本与协议标识说明
 
@@ -10,7 +10,7 @@
 
 | 维度 | 当前标识 | 作用与范围 |
 | --- | --- | --- |
-| **产品版本** | **`1.0.9`** | 上位机（`Program.cs` `AppInfo.Version` / 程序集 `1.0.9.0`）与固件（`FIRMWARE_VERSION "1.0.9"`）同步语义化版本号；界面右下角状态胶囊仅展示此版本号 |
+| **产品版本** | **`1.1.0`** | 上位机（`Program.cs` `AppInfo.Version` / 程序集 `1.1.0.0`）与固件（`FIRMWARE_VERSION "1.1.0"`）同步语义化版本号；界面右下角状态胶囊仅展示此版本号 |
 | **通信协议** | **`Protocol Rev 8`** | 三端串口协议第 8 版（握手应答 `READY_3PIN_V8`，22 字段 `T` 遥测帧第 15 字段固定为 `8`；下行指令传小数 `mm`，上行帧回整数 `µm`） |
 | **Flash 结构** | **`Layout Rev 5`** | STM32 `0x08003C00` 起始 `1 KiB` 参数页第 5 版（魔数 `"3POS"`，32 位单点打包最多 `249` 个标定点，上电支持在 RAM 中迁移旧 `Rev 1–4` 参数） |
 
@@ -22,7 +22,7 @@
 
 ## 升级与兼容性须知
 
-请配套使用支持 **`Protocol Rev 8`** 的上位机（`1.0.5`–`1.0.9` 及以上）与 `AP_Control_3Terminal` 固件：
+请配套使用支持 **`Protocol Rev 8`** 的上位机（`1.0.5`–`1.1.0` 及以上）与 `AP_Control_3Terminal` 固件：
 
 - `Protocol Rev 8` 将上行遥测与标定数据的距离单位由旧版 `0.1 mm` 升级为 **`0.001 mm`（`1 µm`）**，与早期 `1.0.0` Release（`Protocol Rev 7`）不能混用；上位机检测到协议不匹配时会自动锁定运动与标定功能。
 - 升级固件时请保留芯片 Flash 末尾 `0x08003C00` 处的 `1 KiB` 参数页。新固件启动时会在 RAM 中无损校验并迁移旧三端 `Layout Rev 1–4` 参数（旧距离值自动 `× 100` 转为微米并标记 `Dirty = 1`；若旧 `Rev 1` 表满 250 点则保留首尾、略去倒数第二个点）。联机核对总行程、方向、保护参数和标定表无误后，点击“应用并保存”或“保存到控制板”即可正式写入 `Layout Rev 5`（写入后旧版固件无法直接回读）。
@@ -76,7 +76,7 @@
 .\build.ps1
 
 # 生成带版本号的独立归档可执行文件
-.\build.ps1 -OutputName StrokeLink-1.0.9.exe
+.\build.ps1 -OutputName StrokeLink-1.1.0.exe
 ```
 
 ## 运行与命令行参数
@@ -106,7 +106,7 @@
 | 指令 | 说明 |
 | --- | --- |
 | `PING` / `STATUS` | 握手 / 查询就绪状态，返回 `A,OK,READY_3PIN_V8` |
-| `VERSION` | 查询固件版本与协议/存储代数，返回 `A,OK,VERSION,1.0.9,PROTOCOL_V8,FLASH_V5` |
+| `VERSION` | 查询固件版本与协议/存储代数，返回 `A,OK,VERSION,1.1.0,PROTOCOL_V8,FLASH_V5` |
 | `MOVE <mm>` | 闭环移动到目标位置（最多 3 位小数），返回 `A,OK,MOVE_ACCEPTED` |
 | `JOG EXTEND` / `JOG RETRACT` | 租约式点动伸出 / 缩回（`350 ms` 续租，松开后发 `STOP`） |
 | `STOP` | 立即停止电机驱动或中止采点 |
@@ -163,4 +163,4 @@ make -C tests/firmware check
 
 - 本软件与固件专用于三端电位计行程控制板，不可与两线 Demo 控制板或客户端混用。
 - `0.001 mm`（`1 µm`）为协议传输、插值运算与 Flash 存储的数值分辨率；实际机械定位精度取决于 12 位 ADC 有效跨度、传感器噪声与传动回差（例如 `50 mm` 行程占满 `4095` 码时每码约 `0.0122 mm`），请按实测机械重复性合理设置到位容差。
-- 固件出厂默认运行 PWM 为 `35%`、接近距离与接近 PWM 为 `3 mm / 60%`（离线演示模式为便于界面观察默认采用 `90% / 75%`）。
+- 固件出厂默认运行 PWM 为 `35%`、接近距离与接近 PWM 为 `2.00 mm / 45%`（离线演示模式为便于界面观察默认采用 `90% / 75%`）。

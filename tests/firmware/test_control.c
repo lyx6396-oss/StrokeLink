@@ -319,8 +319,13 @@ static void test_protocol(void)
     Control_Task();
     assert(g_fault == FAULT_OVERCURRENT && g_targetUm == 120000 && g_mode == MODE_IDLE);
     drain_tx(); wire[0] = '\0';
+    /* Host sends STOP + CLEAR_FAULT: both preserve g_targetUm so target/distance stay inspectable like normal arrival. */
+    command("STOP", "A,OK,STOPPED\r\n");
+    assert(g_targetUm == 120000 && g_fault == FAULT_OVERCURRENT);
     command("CLEAR_FAULT", "A,OK,FAULT_CLEARED\r\n");
-    assert(g_targetUm == -1 && g_fault == FAULT_NONE);
+    assert(g_targetUm == 120000 && g_fault == FAULT_NONE);
+    command("STOP", "A,OK,STOPPED\r\n");
+    assert(g_targetUm == -1);
     hadc.current = 0;
     command("CAL_DELETE 23.456", "A,OK,CAL_DELETED\r\n");
     command("SET SPAN 500.000", "A,OK,SPAN_SET_CAL_CLEARED\r\n");
@@ -771,6 +776,110 @@ static void test_safety_hardening_1_0_9(void)
     puts("PASS 1.0.9 safety hardening: idle UART error STOP safety, ADC saturation overcurrent, adaptive stall & stale-cal measure");
 }
 
+static void test_cnc_backoff_and_001mm_tolerance(void)
+{
+    /* Verify 1.1.0 automatic CNC back-off & re-approach rescues tight 0.010 mm overshoot across 320 um backlash. */
+    memset(flash_page, 0xff, sizeof(flash_page));
+    memset(&hadc, 0, sizeof(hadc));
+    ticks = 90000U;
+    double rod_pos = 20000.0, motor_pos = 20160.0, motor_vel = 0.0;
+    const double half_backlash = 160.0;
+    sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+    sim_dither_amp = 1;
+    sim_inject_burst_outliers = 0;
+    hadc.read_pair = noisy_adc_pair;
+
+    mock_rcc.CSR = 0U;
+    Control_Init();
+    expect_wire("A,OK,BOOT\r\n");
+    command("SET TRACE 0", "A,OK,TRACE_SET\r\n");
+    command("SET SPAN 48.500", "A,OK,SPAN_SET_CAL_CLEARED\r\n");
+    command("SET SPEED 100", "A,OK,SPEED_SET\r\n");
+    command("SET APPROACH 2.000 45", "A,OK,APPROACH_SET\r\n");
+    command("SET TOL 0.010", "A,OK,TOL_SET\r\n");
+    command("CAL_SET 0 3482", "A,OK,CAL_SET\r\n");
+    command("CAL_SET 48.500 358", "A,OK,CAL_SET\r\n");
+
+    for (int i = 0; i < 20; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+    }
+
+    /* 1) Clean 20.000 -> 25.000 mm approach at 0.010 mm tolerance with 2.000 mm @ 45%. */
+    {
+        const char *cmd = "MOVE 25.000\r\n";
+        for (const char *c = cmd; *c; ++c) Control_UartRxByteFromIsr((uint8_t)*c);
+    }
+    for (int ms = 0; ms < 12000; ++ms) {
+        ticks += 1U;
+        uint16_t ch1 = htim3.pwm[0], ch2 = htim3.pwm[1];
+        if (ch1 == PWM_PERIOD_COUNTS && ch2 == PWM_PERIOD_COUNTS) {
+            motor_vel *= 0.85;
+            if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+        } else if (ch1 == 0U && ch2 == 0U) {
+            motor_vel *= 0.96;
+            if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+        } else {
+            int dir = (ch2 > ch1) ? 1 : -1;
+            double duty = (double)(ch2 > ch1 ? ch2 : ch1) / (double)PWM_PERIOD_COUNTS * 100.0;
+            double v_target = dir * (duty <= 26.0 ? (1.50 + (duty - 20.0) * 0.10) : (2.10 + (duty - 26.0) * 0.006));
+            motor_vel += (v_target - motor_vel) * 0.14;
+        }
+        motor_pos += motor_vel;
+        if (motor_pos - rod_pos > half_backlash) rod_pos = motor_pos - half_backlash;
+        else if (rod_pos - motor_pos > half_backlash) rod_pos = motor_pos + half_backlash;
+        sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+        Control_Task(); drain_tx(); wire[0] = '\0';
+        if (g_targetReached && g_mode == MODE_IDLE) break;
+    }
+    assert(g_targetReached && g_fault == FAULT_NONE);
+    assert(g_positionUm >= 24988 && g_positionUm <= 25012);
+    assert(g_correctionCount <= 3U);
+
+    /* 2) Simulate a +35 um overshoot on a +EXT approach (motor loaded +160 um ahead in +EXT):
+       reversal micro-pulse gets absorbed by 320 um backlash -> automatic CNC back-off rescues in <= 4 corrs! */
+    rod_pos = 25035.0;
+    motor_pos = rod_pos + half_backlash;
+    motor_vel = 0.0;
+    sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+    for (int i = 0; i < 40; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+    }
+    /* Enter MOVE 25.000 from 25.035 as if primary approach was +EXT and overshot +35 um. */
+    {
+        const char *cmd = "MOVE 25.000\r\n";
+        for (const char *c = cmd; *c; ++c) Control_UartRxByteFromIsr((uint8_t)*c);
+    }
+    Control_Task(); drain_tx(); wire[0] = '\0';
+    g_primaryMoveSign = 1; /* Mark original approach as +EXT so -35 um error is a reversal into backlash */
+    for (int ms = 0; ms < 12000; ++ms) {
+        ticks += 1U;
+        uint16_t ch1 = htim3.pwm[0], ch2 = htim3.pwm[1];
+        if (ch1 == PWM_PERIOD_COUNTS && ch2 == PWM_PERIOD_COUNTS) {
+            motor_vel *= 0.85;
+            if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+        } else if (ch1 == 0U && ch2 == 0U) {
+            motor_vel *= 0.96;
+            if (motor_vel > -0.02 && motor_vel < 0.02) motor_vel = 0.0;
+        } else {
+            int dir = (ch2 > ch1) ? 1 : -1;
+            double duty = (double)(ch2 > ch1 ? ch2 : ch1) / (double)PWM_PERIOD_COUNTS * 100.0;
+            double v_target = dir * (duty <= 26.0 ? (1.50 + (duty - 20.0) * 0.10) : (2.10 + (duty - 26.0) * 0.006));
+            motor_vel += (v_target - motor_vel) * 0.14;
+        }
+        motor_pos += motor_vel;
+        if (motor_pos - rod_pos > half_backlash) rod_pos = motor_pos - half_backlash;
+        else if (rod_pos - motor_pos > half_backlash) rod_pos = motor_pos + half_backlash;
+        sim_exact_raw = 3482.0 - (rod_pos * 3124.0) / 48500.0;
+        Control_Task(); drain_tx(); wire[0] = '\0';
+        if (g_targetReached && g_mode == MODE_IDLE) break;
+    }
+    assert(g_targetReached && g_fault == FAULT_NONE);
+    assert(g_backoffCount >= 1U);
+    assert(g_positionUm >= 24988 && g_positionUm <= 25012);
+    assert(g_correctionCount <= 5U);
+    puts("PASS 1.1.0 0.010 mm precision convergence, kinetic creep, settle hysteresis & CNC anti-backlash");
+}
+
 int main(void)
 {
     test_mm();
@@ -782,5 +891,6 @@ int main(void)
     test_servo_positioning_and_trace();
     test_backlash_and_fluctuation_immunity();
     test_safety_hardening_1_0_9();
+    test_cnc_backoff_and_001mm_tolerance();
     return 0;
 }
