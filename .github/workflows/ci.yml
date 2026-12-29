@@ -85,9 +85,10 @@ jobs:
           VER="${TAG#v}"
           mkdir -p release-assets
           cp dist-raw/desktop-artifacts/StrokeLink.exe "release-assets/StrokeLink-${VER}.exe"
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.elf "release-assets/AP_Control_3Terminal-${VER}.elf"
           cp dist-raw/firmware-artifacts/AP_Control_3Terminal.hex "release-assets/AP_Control_3Terminal-${VER}.hex"
           cp dist-raw/firmware-artifacts/AP_Control_3Terminal.bin "release-assets/AP_Control_3Terminal-${VER}.bin"
-          (cd release-assets && sha256sum "StrokeLink-${VER}.exe" "AP_Control_3Terminal-${VER}.hex" "AP_Control_3Terminal-${VER}.bin" > SHA256SUMS.txt)
+          (cd release-assets && sha256sum "StrokeLink-${VER}.exe" "AP_Control_3Terminal-${VER}.elf" "AP_Control_3Terminal-${VER}.hex" "AP_Control_3Terminal-${VER}.bin" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           python3 - "$VER" << 'PY'
