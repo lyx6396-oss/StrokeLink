@@ -2,8 +2,8 @@
 
 STM32F030F4P6（16 KB Flash / 4 KB SRAM）三端位置传感器行程控制板固件工程。
 
-- **当前固件版本**：**`1.0.6`**（定义于 `Core/Inc/control.h` `FIRMWARE_VERSION`，与根目录 Windows 上位机 `StrokeLink 1.0.6` 同步发布）
-- **串口通信协议**：**`Protocol Rev 8`**（握手应答 `A,OK,READY_3PIN_V8`，版本查询应答 `A,OK,VERSION,1.0.6,PROTOCOL_V8,FLASH_V5`）
+- **当前固件版本**：**`1.0.7`**（定义于 `Core/Inc/control.h` `FIRMWARE_VERSION`，与根目录 Windows 上位机 `StrokeLink 1.0.7` 同步发布）
+- **串口通信协议**：**`Protocol Rev 8`**（握手应答 `A,OK,READY_3PIN_V8`，版本查询应答 `A,OK,VERSION,1.0.7,PROTOCOL_V8,FLASH_V5`）
 - **Flash 参数页格式**：**`Layout Rev 5`**（位于末尾 1 KiB 页 `0x08003C00`，魔数 `"3POS"`）
 
 本工程从早期两线 Demo 控制状态机独立派生，拥有独立的源码、参数页布局和串口协议；请勿将本工程生成的固件烧录到两线 `AP_Control` Demo 板，也不要使用两线客户端或旧版 `Protocol Rev 7`（`1.0.0`）上位机连接本板。
@@ -56,7 +56,7 @@ UART 参数为 `115200 8N1`（`3.3V TTL`）：
 | 指令示例 | 说明 |
 | --- | --- |
 | `PING` / `STATUS` | 返回 `A,OK,READY_3PIN_V8` |
-| `VERSION` | 返回 `A,OK,VERSION,1.0.6,PROTOCOL_V8,FLASH_V5` |
+| `VERSION` | 返回 `A,OK,VERSION,1.0.7,PROTOCOL_V8,FLASH_V5` |
 | `SET SPAN 100.125` | 设置总行程 `1..500 mm`（行程改变时自动清空当前标定表） |
 | `SET TOL 0.025` | 设置到位容差 `0..5 mm` |
 | `SET APPROACH 2.505 55` | 设置接近减速距离 `0.001..10 mm` 与接近 PWM `25..100%` |

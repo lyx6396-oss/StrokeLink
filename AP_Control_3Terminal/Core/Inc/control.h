@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define FIRMWARE_VERSION      "1.0.6"
+#define FIRMWARE_VERSION      "1.0.7"
 #define PROTOCOL_REVISION     8U
 #define PARAM_LAYOUT_REVISION 5U
 
