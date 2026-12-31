@@ -254,6 +254,16 @@ namespace StrokeController
         internal float tableScrollOffset = 0f;
         internal float tableMaxScroll = 0f;
         private string jogCommand, operation;
+        private enum AutoCalStage { None, PrepRetract, PauseBeforePass, SweepExtend, SweepRetract }
+        private AutoCalStage autoCalStage = AutoCalStage.None;
+        private const int AutoCalTotalPasses = 4;
+        private int autoCalPassIndex, autoCalSpanUm, autoCalAdcMin, autoCalAdcMax;
+        private DateTime autoCalStageStartedUtc, autoCalPauseUntilUtc;
+        private bool autoCalSawMotion;
+        private readonly List<List<AutoCalSample>> autoCalExtendPasses = new List<List<AutoCalSample>>();
+        private readonly List<List<AutoCalSample>> autoCalRetractPasses = new List<List<AutoCalSample>>();
+        private List<AutoCalSample> autoCalCurrentSamples = new List<AutoCalSample>();
+        internal bool AutoCalActive { get { return autoCalStage != AutoCalStage.None; } }
         private int demoDirty;
         private decimal demoPosition = 28.4m, demoTarget = -1m;
         private string demoState = "IDLE";
@@ -514,7 +524,7 @@ namespace StrokeController
         }
         private void Disconnect(bool stop)
         {
-            jogTimer.Stop(); jogCommand = null; jogSawActiveState = false; CancelCommands(); if (stop && Connected) WriteCommand("STOP", false);
+            ResetAutoCalibrationState(); jogTimer.Stop(); jogCommand = null; jogSawActiveState = false; CancelCommands(); if (stop && Connected) WriteCommand("STOP", false);
             SerialPort sp;
             lock (serialRxLock) { sp = serial; serial = null; }
             if (sp != null)
@@ -605,15 +615,15 @@ namespace StrokeController
             connectText = Connected && !demoOrTest ? "断开连接" : "连接实机";
             stopEnabled = Connected;
             gaugeInteractive = !confirmationActive;
-            moveEnabled = ready && targetValid && noFault && free && SpanMatches && device.Mask == 3 && device.PositionValid && (idle || device.State == "MOVE") && jogCommand == null && !moveAckPending && !confirmationActive;
-            bool canStartJog = idle && jogCommand == null;
-            bool canHoldJog = ready && noFault && free && device.Status != "ADC_ERROR";
+            moveEnabled = !AutoCalActive && ready && targetValid && noFault && free && SpanMatches && device.Mask == 3 && device.PositionValid && (idle || device.State == "MOVE") && jogCommand == null && !moveAckPending && !confirmationActive;
+            bool canStartJog = !AutoCalActive && idle && jogCommand == null;
+            bool canHoldJog = !AutoCalActive && ready && noFault && free && device.Status != "ADC_ERROR";
             jogExtendEnabled = canHoldJog && (canStartJog || jogCommand == "JOG EXTEND") && !confirmationActive;
             jogRetractEnabled = canHoldJog && (canStartJog || jogCommand == "JOG RETRACT") && !confirmationActive;
             moveText = moveAckPending ? "等待控制板确认…" :
                 ready && !device.PositionValid && device.Status == "SENSOR_INVALID" ? "位置反馈无效，无法定位" :
                 ready && device.State == "MOVE" ? "更新目标位置" : "移动到目标位置";
-            canEditPoints = idle && noFault && free && SpanMatches && listReceived && !moveAckPending && !confirmationActive;
+            canEditPoints = !AutoCalActive && idle && noFault && free && SpanMatches && listReceived && !moveAckPending && !confirmationActive;
             calMinEnabled = calMaxEnabled = canEditPoints && sampleValid;
             int effectiveCount = points.Count - calSoftDeleted.Count;
             addPointEnabled = canEditPoints && addPointValid &&
@@ -1763,6 +1773,208 @@ namespace StrokeController
             if (wasLocked) Feedback("已解锁点动，推杆已停止。", false);
             RequestFrame();
         }
+        private void ResetAutoCalibrationState()
+        {
+            autoCalStage = AutoCalStage.None;
+            autoCalPassIndex = 0;
+            autoCalSawMotion = false;
+            autoCalExtendPasses.Clear();
+            autoCalRetractPasses.Clear();
+            autoCalCurrentSamples = new List<AutoCalSample>();
+        }
+
+        private bool HasEndpointDraftChanges()
+        {
+            if (device == null) return true;
+            CalibrationPoint pMin = PointAt(0);
+            CalibrationPoint pMax = PointAt(device.Span);
+            if (pMin == null || pMax == null) return true;
+            if (IsCalibrationRowSoftDeleted(pMin) || IsCalibrationRowSoftDeleted(pMax)) return true;
+            if (IsCalibrationPointModified(pMin) || IsCalibrationPointNew(pMin)) return true;
+            if (IsCalibrationPointModified(pMax) || IsCalibrationPointNew(pMax)) return true;
+            return false;
+        }
+
+        internal string AutoCalibrationButtonText()
+        {
+            if (!AutoCalActive) return "一键校准";
+            if (autoCalStage == AutoCalStage.PrepRetract) return "归位中 · 停止";
+            int shown = Math.Min(AutoCalTotalPasses, autoCalPassIndex + 1);
+            return "校准 " + shown + "/" + AutoCalTotalPasses + " · 停止";
+        }
+
+        internal void StartOrStopAutoCalibration()
+        {
+            if (AutoCalActive)
+            {
+                AbortAutoCalibration("已手动停止一键校准，原有标定表保持不变。", false);
+                return;
+            }
+            if (!Fresh || device == null || device.Fault != "NONE" || Busy || !Idle || jogCommand != null || confirmationActive)
+            {
+                Feedback("请确保设备空闲、无故障且已连接后再启动一键校准。", true);
+                return;
+            }
+            CalibrationPoint pMin = PointAt(0);
+            CalibrationPoint pMax = PointAt(device.Span);
+            if (pMin == null || pMax == null || IsCalibrationRowSoftDeleted(pMin) || IsCalibrationRowSoftDeleted(pMax))
+            {
+                Feedback("请先标定缩回端 (0.00 mm) 与伸出端 (" + Mm(Distance.Mm(device.Span)) + " mm) 两个首尾端点。", true);
+                return;
+            }
+            if (device.Mask != 3 || HasEndpointDraftChanges())
+            {
+                Feedback("请先点击底部“保存到控制板”写入首尾端点，再执行一键校准。", true);
+                return;
+            }
+
+            CancelField();
+            ResetAutoCalibrationState();
+            autoCalSpanUm = device.Span;
+            autoCalAdcMin = pMin.Raw;
+            autoCalAdcMax = pMax.Raw;
+            autoCalStageStartedUtc = DateTime.UtcNow;
+
+            if (device.PositionValid && device.Position <= 500)
+            {
+                autoCalStage = AutoCalStage.PauseBeforePass;
+                autoCalPauseUntilUtc = DateTime.UtcNow.AddMilliseconds(350);
+                Feedback("一键校准已启动：准备进行 2 往返（4 趟）匀速双向扫描…", false);
+            }
+            else
+            {
+                autoCalStage = AutoCalStage.PrepRetract;
+                autoCalSawMotion = false;
+                jogCommand = "JOG RETRACT";
+                WriteCommand(jogCommand, true);
+                jogTimer.Start();
+                Feedback("一键校准已启动：正在归位至缩回端 (0.00 mm)…", false);
+            }
+            UpdateControls();
+            RequestFrame();
+        }
+
+        private void AbortAutoCalibration(string reason, bool isError)
+        {
+            ResetAutoCalibrationState();
+            jogTimer.Stop();
+            jogCommand = null;
+            jogSawActiveState = false;
+            if (Connected) WriteCommand("STOP", true);
+            Feedback(reason, isError);
+            UpdateControls();
+            RequestFrame();
+        }
+
+        private void TickAutoCalibration(Telemetry next)
+        {
+            if (next.Fault != "NONE" || !next.PositionValid)
+            {
+                AbortAutoCalibration("检测到保护故障或位置反馈异常，已安全中止一键校准。", true);
+                return;
+            }
+            DateTime now = DateTime.UtcNow;
+            if ((now - autoCalStageStartedUtc).TotalSeconds > 45.0)
+            {
+                AbortAutoCalibration("一键校准单程超时，已停止驱动并保留原标定表。", true);
+                return;
+            }
+
+            if (autoCalStage == AutoCalStage.PrepRetract)
+            {
+                if (next.State == "JOG_RET") autoCalSawMotion = true;
+                bool reachedStart = (autoCalSawMotion && next.State == "IDLE") || next.Position <= 400;
+                if (reachedStart)
+                {
+                    jogTimer.Stop(); jogCommand = null; WriteCommand("STOP", false);
+                    autoCalStage = AutoCalStage.PauseBeforePass;
+                    autoCalStageStartedUtc = now;
+                    autoCalPauseUntilUtc = now.AddMilliseconds(450);
+                    Feedback("已到达缩回端，正在稳定后开始第 1/4 趟扫描…", false);
+                    RequestFrame();
+                }
+                return;
+            }
+
+            if (autoCalStage == AutoCalStage.PauseBeforePass)
+            {
+                if (now >= autoCalPauseUntilUtc)
+                {
+                    bool isExtend = (autoCalPassIndex % 2) == 0;
+                    autoCalStage = isExtend ? AutoCalStage.SweepExtend : AutoCalStage.SweepRetract;
+                    autoCalStageStartedUtc = now;
+                    autoCalSawMotion = false;
+                    autoCalCurrentSamples = new List<AutoCalSample>();
+                    autoCalCurrentSamples.Add(new AutoCalSample { TimeMs = 0.0, RawAdc = next.Raw });
+                    jogCommand = isExtend ? "JOG EXTEND" : "JOG RETRACT";
+                    WriteCommand(jogCommand, true);
+                    jogTimer.Start();
+                    Feedback("一键校准进行中：第 " + (autoCalPassIndex + 1) + "/" + AutoCalTotalPasses + " 趟（" + (isExtend ? "匀速伸出" : "匀速缩回") + "）…", false);
+                    RequestFrame();
+                }
+                return;
+            }
+
+            if (autoCalStage == AutoCalStage.SweepExtend || autoCalStage == AutoCalStage.SweepRetract)
+            {
+                bool isExtend = autoCalStage == AutoCalStage.SweepExtend;
+                double elapsedMs = (now - autoCalStageStartedUtc).TotalMilliseconds;
+                autoCalCurrentSamples.Add(new AutoCalSample { TimeMs = elapsedMs, RawAdc = next.Raw });
+                if (isExtend && next.State == "JOG_EXT") autoCalSawMotion = true;
+                if (!isExtend && next.State == "JOG_RET") autoCalSawMotion = true;
+
+                bool arrived = (autoCalSawMotion && next.State == "IDLE") ||
+                               (isExtend && next.Position >= autoCalSpanUm - 350 && elapsedMs > 300.0) ||
+                               (!isExtend && next.Position <= 350 && elapsedMs > 300.0);
+                if (arrived)
+                {
+                    jogTimer.Stop(); jogCommand = null; WriteCommand("STOP", false);
+                    if (isExtend) autoCalExtendPasses.Add(autoCalCurrentSamples);
+                    else autoCalRetractPasses.Add(autoCalCurrentSamples);
+                    autoCalPassIndex++;
+                    if (autoCalPassIndex < AutoCalTotalPasses)
+                    {
+                        autoCalStage = AutoCalStage.PauseBeforePass;
+                        autoCalStageStartedUtc = now;
+                        autoCalPauseUntilUtc = now.AddMilliseconds(450);
+                        Feedback("已完成第 " + autoCalPassIndex + "/" + AutoCalTotalPasses + " 趟，稳态停顿后换向…", false);
+                        RequestFrame();
+                    }
+                    else
+                    {
+                        CompleteAutoCalibration();
+                    }
+                }
+            }
+        }
+
+        private void CompleteAutoCalibration()
+        {
+            AutoCalResult result = AutoCalibrationBuilder.BuildTable(
+                autoCalSpanUm, autoCalAdcMin, autoCalAdcMax,
+                autoCalExtendPasses, autoCalRetractPasses, 32);
+            ResetAutoCalibrationState();
+            if (result == null || result.Points == null || result.Points.Count < 3)
+            {
+                Feedback("一键校准采样不足，未能生成有效标定表；原有标定表保持不变。", true);
+                UpdateControls();
+                RequestFrame();
+                return;
+            }
+            calSoftDeleted.Clear();
+            points.Clear();
+            points.AddRange(result.Points);
+            selectedPoint = 0;
+            calFirstRow = 0;
+            tableScrollOffset = 0f;
+            Feedback(
+                "一键校准完成（" + result.ExtendPassCount + "伸/" + result.RetractPassCount + "缩融合，生成 " +
+                result.Points.Count + " 点，非线性修正 " + result.MaxNonlinearityMm.ToString("0.00", CultureInfo.InvariantCulture) +
+                " mm）；请核对后点击“保存到控制板”。", false);
+            UpdateControls();
+            RequestFrame();
+        }
+
         private void BeginJog(string command)
         {
             if (jogLocked) { UnlockJog(); return; }
@@ -1801,20 +2013,23 @@ namespace StrokeController
                 jogSlideProgress = 0f;
                 StartJogLockAnimation(lid, "unlock");
             }
+            bool wasAutoCal = AutoCalActive;
+            ResetAutoCalibrationState();
             jogTimer.Stop(); jogCommand = null; moveAckPending = false; lastKnownTargetUm = -1; CancelCommands(); ClosePopup();
             bool sent = Connected && WriteCommand("STOP", true);
             if (activeMotionRun != null && !activeMotionRun.Completed && !activeMotionRun.SawFirmwareTrace)
                 FinalizeActiveMotionRun("STOPPED", -1);
             FinishConfirmation(DialogResult.Cancel);
             CancelField();
-            if (sent) Feedback("停止请求已发出，等待控制板确认。", false);
+            if (wasAutoCal) Feedback("已中止一键校准并停止驱动，原有标定表保持不变。", false);
+            else if (sent) Feedback("停止请求已发出，等待控制板确认。", false);
             UpdateControls();
         }
         private void ClearFaultNow()
         {
             if (!Connected || clearFaultPending || clearFaultFadeActive) return;
             FinishConfirmation(DialogResult.Cancel);
-            jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands();
+            ResetAutoCalibrationState(); jogTimer.Stop(); jogCommand = null; moveAckPending = false; CancelCommands();
             clearFaultPending = true; clearFaultAt = DateTime.UtcNow;
             clearFaultSawFaultTelemetryAfterRequest = false;
             clearFaultHidden = false; clearFaultFadeActive = false; clearFaultAlpha = 1f; clearFaultOffsetX = 0f;
@@ -2101,6 +2316,7 @@ namespace StrokeController
                     }
                 }
                 lastFaultCode = next.Fault;
+                if (AutoCalActive) TickAutoCalibration(next);
                 if (moveAckPending && (next.State == "MOVE" || next.State == "SETTLE"))
                 { moveAckPending = false; Feedback("控制板已进入目标运动流程，正在根据位置反馈闭环控制。", false); }
                 if (!syncedSettings)

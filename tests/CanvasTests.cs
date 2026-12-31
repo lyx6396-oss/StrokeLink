@@ -2420,6 +2420,70 @@ internal static class CanvasTests
                 "stale TARGET_REACHED telemetry from prior move does not spawn a phantom 0 ms motion run");
         }
 
+
+        // 5) 1.1.2 One-Click Bidirectional Constant-Speed Auto-Calibration (nonlinear FPC + backlash cancellation)
+        {
+            const int spanUm = 48500;
+            const int adcMin = 3694;
+            const int adcMax = 360;
+            // Realistic FPC truth: +220 ADC endpoint contact jump near 0 mm + 5.8% bend in 36..44 mm
+            Func<double, double> trueAdc = delegate(double mm)
+            {
+                if (mm <= 0.70) return 3694.0 - (3694.0 - 3422.0) * (mm / 0.70);
+                double baseVal = 3422.0 - 63.87 * (mm - 0.70);
+                if (mm > 36.0 && mm < 44.0) baseVal += 24.0 * Math.Sin((mm - 36.0) / 8.0 * Math.PI);
+                return Math.Max(adcMax, Math.Min(adcMin, baseVal));
+            };
+            var extPasses = new List<List<AutoCalSample>>();
+            var retPasses = new List<List<AutoCalSample>>();
+            for (int p = 0; p < 2; p++)
+            {
+                var ep = new List<AutoCalSample>();
+                var rp = new List<AutoCalSample>();
+                for (int i = 0; i <= 180; i++)
+                {
+                    double t = i * 100.0;
+                    double s = i / 180.0;
+                    double mmExt = 0.20 + (48.10 * s);
+                    double mmRet = 48.30 - (48.10 * s);
+                    int noise = ((i + p) % 3) - 1;
+                    ep.Add(new AutoCalSample { TimeMs = t, RawAdc = (int)Math.Round(trueAdc(Math.Max(0.0, mmExt - 0.25))) + noise * 2 });
+                    rp.Add(new AutoCalSample { TimeMs = t, RawAdc = (int)Math.Round(trueAdc(Math.Min(48.5, mmRet + 0.25))) - noise * 2 });
+                }
+                extPasses.Add(ep);
+                retPasses.Add(rp);
+            }
+            AutoCalResult res = AutoCalibrationBuilder.BuildTable(spanUm, adcMin, adcMax, extPasses, retPasses, 32);
+            Check(res != null && res.Points.Count == 33 && res.ExtendPassCount == 2 && res.RetractPassCount == 2,
+                "auto-calibration synthesizes 33-point full table from 2 extend + 2 retract passes");
+            Check(res.Points[0].Position == 0 && res.Points[0].Raw == adcMin &&
+                  res.Points[res.Points.Count - 1].Position == spanUm && res.Points[res.Points.Count - 1].Raw == adcMax,
+                "auto-calibration preserves exact user-measured endpoints");
+            bool spacingOk = true;
+            double maxErrMm = 0.0;
+            for (int i = 1; i < res.Points.Count; i++)
+            {
+                if (res.Points[i].Position - res.Points[i - 1].Position < 500 ||
+                    res.Points[i - 1].Raw - res.Points[i].Raw < 8)
+                    spacingOk = false;
+                if (i < res.Points.Count - 1)
+                {
+                    double mm = res.Points[i].Position / 1000.0;
+                    double errMm = Math.Abs(res.Points[i].Raw - trueAdc(mm)) / 63.87;
+                    if (errMm > maxErrMm) maxErrMm = errMm;
+                }
+            }
+            Check(spacingOk, "auto-calibration output strictly obeys firmware >= 0.500 mm and >= 8 ADC monotone spacing");
+            Check(maxErrMm < 0.20 && res.MaxNonlinearityMm > 1.5,
+                "bidirectional fusion cancels backlash and recovers nonlinear FPC curve (maxErr=" + maxErrMm.ToString("0.000", CultureInfo.InvariantCulture) + " mm, nonlin=" + res.MaxNonlinearityMm.ToString("0.00", CultureInfo.InvariantCulture) + " mm)");
+
+            using (MainForm f = NewConnected(out writes))
+            {
+                f.SwitchDrawer(0); Refresh(f); Render(f);
+                Check(HasZone(f, "autoCal"), "calibration header exposes autoCal button when both endpoints are ready");
+            }
+        }
+
         // 4) Settings 3x3 capsule redesign: per-group dirty counters & capsule pill styling
         using (MainForm f = NewConnected(out writes))
         {

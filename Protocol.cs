@@ -85,4 +85,220 @@ namespace StrokeController
         public string Text, Expected;
         public PendingCommand(string text, string expected) { Text = text; Expected = expected; }
     }
+
+    internal struct AutoCalSample
+    {
+        internal double TimeMs;
+        internal int RawAdc;
+    }
+
+    internal sealed class AutoCalResult
+    {
+        internal List<CalibrationPoint> Points;
+        internal int ExtendPassCount;
+        internal int RetractPassCount;
+        internal int MaxBidirectionalDiffAdc;
+        internal double MaxNonlinearityMm;
+    }
+
+    internal static class AutoCalibrationBuilder
+    {
+        private const int FirmwareMinPosStepUm = 500;
+        private const int FirmwareMinAdcStep = 8;
+        private const double FirmwareJogMarginUm = 200.0;
+
+        internal static AutoCalResult BuildTable(
+            int spanUm,
+            int adcMin,
+            int adcMax,
+            IList<List<AutoCalSample>> extendPasses,
+            IList<List<AutoCalSample>> retractPasses,
+            int targetSegments)
+        {
+            if (spanUm < 1000) return null;
+            int totalAdcSpan = Math.Abs(adcMax - adcMin);
+            if (totalAdcSpan < FirmwareMinAdcStep * 2) return null;
+
+            bool ascending = adcMax > adcMin;
+            int maxByPos = Math.Max(2, spanUm / 600);
+            int maxByAdc = Math.Max(2, totalAdcSpan / 16);
+            int seg = Math.Max(2, Math.Min(Math.Max(2, targetSegments), Math.Min(maxByPos, maxByAdc)));
+            double uMargin = Math.Min(0.05, FirmwareJogMarginUm / Math.Max(1000.0, (double)spanUm));
+
+            List<double[]> extResampled = new List<double[]>();
+            if (extendPasses != null)
+            {
+                for (int i = 0; i < extendPasses.Count; i++)
+                {
+                    double[] arr = ResamplePass(extendPasses[i], seg, uMargin, false);
+                    if (arr != null) extResampled.Add(arr);
+                }
+            }
+            List<double[]> retResampled = new List<double[]>();
+            if (retractPasses != null)
+            {
+                for (int i = 0; i < retractPasses.Count; i++)
+                {
+                    double[] arr = ResamplePass(retractPasses[i], seg, uMargin, true);
+                    if (arr != null) retResampled.Add(arr);
+                }
+            }
+            if (extResampled.Count == 0 && retResampled.Count == 0) return null;
+
+            double[] fused = new double[seg + 1];
+            fused[0] = adcMin;
+            fused[seg] = adcMax;
+            int maxBiDiff = 0;
+            double maxNonlinAdc = 0.0;
+
+            for (int k = 1; k < seg; k++)
+            {
+                bool hasExt = extResampled.Count > 0;
+                bool hasRet = retResampled.Count > 0;
+                double extVal = hasExt ? MedianAt(extResampled, k) : 0.0;
+                double retVal = hasRet ? MedianAt(retResampled, k) : 0.0;
+                double val;
+                if (hasExt && hasRet)
+                {
+                    val = 0.5 * (extVal + retVal);
+                    int diff = (int)Math.Round(Math.Abs(extVal - retVal));
+                    if (diff > maxBiDiff) maxBiDiff = diff;
+                }
+                else
+                {
+                    val = hasExt ? extVal : retVal;
+                }
+                fused[k] = val;
+
+                double linearAdc = adcMin + (adcMax - adcMin) * (k / (double)seg);
+                double nonlin = Math.Abs(val - linearAdc);
+                if (nonlin > maxNonlinAdc) maxNonlinAdc = nonlin;
+            }
+
+            // Enforce monotonicity & endpoint bounds using bidirectional isotonic clamp
+            int[] rawInt = new int[seg + 1];
+            rawInt[0] = adcMin;
+            rawInt[seg] = adcMax;
+            int lowBound = Math.Min(adcMin, adcMax);
+            int highBound = Math.Max(adcMin, adcMax);
+            for (int k = 1; k < seg; k++)
+            {
+                int r = (int)Math.Round(fused[k]);
+                if (r < lowBound) r = lowBound;
+                if (r > highBound) r = highBound;
+                rawInt[k] = r;
+            }
+
+            // Build strictly valid CalibrationPoint list obeying >= 500 um and >= 8 ADC spacing
+            List<CalibrationPoint> points = new List<CalibrationPoint>();
+            points.Add(new CalibrationPoint(0, adcMin));
+            int lastPos = 0;
+            int lastRaw = adcMin;
+
+            for (int k = 1; k < seg; k++)
+            {
+                int posUm = (int)Math.Round(spanUm * (k / (double)seg));
+                if (posUm - lastPos < FirmwareMinPosStepUm || spanUm - posUm < FirmwareMinPosStepUm)
+                    continue;
+                int raw = rawInt[k];
+                if (ascending)
+                {
+                    if (raw < lastRaw + FirmwareMinAdcStep) continue;
+                    if (adcMax - raw < FirmwareMinAdcStep) continue;
+                }
+                else
+                {
+                    if (raw > lastRaw - FirmwareMinAdcStep) continue;
+                    if (raw - adcMax < FirmwareMinAdcStep) continue;
+                }
+                points.Add(new CalibrationPoint(posUm, raw));
+                lastPos = posUm;
+                lastRaw = raw;
+            }
+            points.Add(new CalibrationPoint(spanUm, adcMax));
+
+            double adcPerMm = totalAdcSpan / Math.Max(1.0, spanUm / 1000.0);
+            return new AutoCalResult
+            {
+                Points = points,
+                ExtendPassCount = extResampled.Count,
+                RetractPassCount = retResampled.Count,
+                MaxBidirectionalDiffAdc = maxBiDiff,
+                MaxNonlinearityMm = adcPerMm > 0.1 ? (maxNonlinAdc / adcPerMm) : 0.0
+            };
+        }
+
+        private static double[] ResamplePass(List<AutoCalSample> samples, int seg, double uMargin, bool reversed)
+        {
+            if (samples == null || samples.Count < 4) return null;
+            int startRaw = samples[0].RawAdc;
+            int endRaw = samples[samples.Count - 1].RawAdc;
+            if (Math.Abs(endRaw - startRaw) < FirmwareMinAdcStep * 2) return null;
+
+            int i0 = 0;
+            for (int i = 1; i < samples.Count; i++)
+            {
+                if (Math.Abs(samples[i].RawAdc - startRaw) >= 6)
+                {
+                    i0 = Math.Max(0, i - 1);
+                    break;
+                }
+            }
+            int i1 = samples.Count - 1;
+            for (int i = samples.Count - 2; i >= i0; i--)
+            {
+                if (Math.Abs(samples[i].RawAdc - endRaw) >= 6)
+                {
+                    i1 = Math.Min(samples.Count - 1, i + 1);
+                    break;
+                }
+            }
+            if (i1 <= i0 + 1) return null;
+            double t0 = samples[i0].TimeMs;
+            double t1 = samples[i1].TimeMs;
+            double dur = t1 - t0;
+            if (dur < 250.0) return null;
+
+            double activeSpan = Math.Max(0.5, 1.0 - 2.0 * uMargin);
+            double[] grid = new double[seg + 1];
+            for (int k = 1; k < seg; k++)
+            {
+                double u = k / (double)seg;
+                double s = reversed ? ((1.0 - u) - uMargin) / activeSpan : (u - uMargin) / activeSpan;
+                if (s < 0.0) s = 0.0;
+                if (s > 1.0) s = 1.0;
+                double targetT = t0 + s * dur;
+                grid[k] = InterpolateAtTime(samples, i0, i1, targetT);
+            }
+            return grid;
+        }
+
+        private static double InterpolateAtTime(List<AutoCalSample> samples, int i0, int i1, double t)
+        {
+            if (t <= samples[i0].TimeMs) return samples[i0].RawAdc;
+            if (t >= samples[i1].TimeMs) return samples[i1].RawAdc;
+            int lo = i0, hi = i1;
+            while (hi - lo > 1)
+            {
+                int mid = (lo + hi) / 2;
+                if (samples[mid].TimeMs <= t) lo = mid;
+                else hi = mid;
+            }
+            double dt = samples[hi].TimeMs - samples[lo].TimeMs;
+            if (dt <= 1e-6) return samples[lo].RawAdc;
+            double frac = (t - samples[lo].TimeMs) / dt;
+            return samples[lo].RawAdc + (samples[hi].RawAdc - samples[lo].RawAdc) * frac;
+        }
+
+        private static double MedianAt(List<double[]> arrays, int idx)
+        {
+            int n = arrays.Count;
+            if (n == 1) return arrays[0][idx];
+            if (n == 2) return 0.5 * (arrays[0][idx] + arrays[1][idx]);
+            double[] tmp = new double[n];
+            for (int i = 0; i < n; i++) tmp[i] = arrays[i][idx];
+            Array.Sort(tmp);
+            return (n % 2 == 1) ? tmp[n / 2] : 0.5 * (tmp[n / 2 - 1] + tmp[n / 2]);
+        }
+    }
 }

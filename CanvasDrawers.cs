@@ -486,6 +486,14 @@ namespace StrokeController
                 using (Brush dot = new SolidBrush(theme.Success))
                     g.FillEllipse(dot, pill.X + 8f, pill.Y + (pill.Height - 5.5f) / 2f, 5.5f, 5.5f);
                 Dp.Text(g, readyLabel, UiFonts.Small, theme.Success, new RectangleF(pill.X + 17f, pill.Y, pill.Width - 21f, pill.Height), Dp.LeftMid);
+
+                string autoLabel = AutoCalibrationButtonText();
+                float autoW = Math.Min(Math.Max(78f, Dp.Measure(g, autoLabel, UiFonts.Small).Width + 28f), Math.Max(78f, pill.X - (x + 76f) - 8f));
+                RectangleF autoR = new RectangleF(pill.X - 6f - autoW, titleY - 1f, autoW, 25f);
+                bool autoEnabled = AutoCalActive || canEditPoints;
+                DrawButton(g, "autoCal", autoR, autoLabel, AutoCalActive ? "stop" : "refresh",
+                    AutoCalActive ? BtnTone.SoftDanger : BtnTone.PrimaryOutline, autoEnabled, StartOrStopAutoCalibration,
+                    999f, UiFonts.Small, false, null, false, null, theme.Panel);
                 return;
             }
             float rightX = x + W;
