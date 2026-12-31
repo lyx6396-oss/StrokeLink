@@ -49,8 +49,17 @@ void MX_ADC_Init(void)
   }
   ADC1->CFGR2 = 0U;
   ADC1->CFGR1 = 0U;
+  /* STM32F030 RM0360: run internal capacitor-array self-calibration while ADEN=0. */
+  ADC1->CR |= ADC_CR_ADCAL;
+  {
+    uint32_t timeout = 100000U;
+    while ((ADC1->CR & ADC_CR_ADCAL) != 0U)
+    {
+      if (--timeout == 0U) { Error_Handler(); }
+    }
+  }
   ADC1->SMPR = ADC_SMPR_SMP;
-  ADC1->CHSELR = ADC_CHSELR_CHSEL0 | ADC_CHSELR_CHSEL1;
+  ADC1->CHSELR = ADC_CHSELR_CHSEL0;
 #else
   /* USER CODE END ADC_Init 0 */
 
@@ -80,6 +89,7 @@ void MX_ADC_Init(void)
   {
     Error_Handler();
   }
+  (void)HAL_ADCEx_Calibration_Start(&hadc);
 
   /** Configure for the selected ADC regular channel to be converted.
   */

@@ -1394,51 +1394,6 @@ namespace StrokeController
             {
                 g.SetClip(clipPath, CombineMode.Intersect);
 
-                if (hasTarget && gaugeValid && Fresh && device != null && device.NearTargetUm > 0 &&
-                    Math.Abs(tx - px) > 2.5f && (!isTargetLocked || isMoving))
-                {
-                    // 仅在“当前位置 -> 目标位置”的接近侧绘制减速区淡蓝带，绝不越过目标刻度向远侧溢出。
-                    float nearPx = gaugeTrackRect.Width * Math.Min(0.25f, (float)Distance.Mm(device.NearTargetUm) / (float)span);
-                    float nx0 = tx > px ? Math.Max(px, tx - nearPx) : tx;
-                    float nx1 = tx > px ? tx : Math.Min(px, tx + nearPx);
-                    nx0 = Math.Max(railInnerX, nx0);
-                    nx1 = Math.Min(railInnerX + railInnerW, nx1);
-                    if (nx1 > nx0 + 1f)
-                    {
-                        using (Brush nb = new SolidBrush(CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.10f : 0.12f)))
-                            g.FillRectangle(nb, nx0, railInnerY, nx1 - nx0, railInnerH);
-                    }
-                }
-
-                if (hasTarget && gaugeValid && Math.Abs(tx - px) > 2.5f)
-                {
-                    float dx0 = Math.Min(px, tx), dx1 = Math.Max(px, tx);
-                    Color bandStart = CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.12f : 0.14f);
-                    Color bandEnd = CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.32f : 0.36f);
-                    Color cL = tx > px ? bandStart : bandEnd;
-                    Color cR = tx > px ? bandEnd : bandStart;
-                    using (LinearGradientBrush bandBrush = new LinearGradientBrush(
-                        new PointF(dx0 - 1f, railInnerY), new PointF(dx1 + 1f, railInnerY), cL, cR))
-                    {
-                        g.FillRectangle(bandBrush, dx0, railInnerY, dx1 - dx0, railInnerH);
-                    }
-                    float dir = tx > px ? 1f : -1f;
-                    using (Pen stripePen = new Pen(CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.36f : 0.42f), 1.1f)
-                        { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    {
-                        float step = 9.5f;
-                        for (float sx = dx0 + 5f; sx < dx1 - 4f; sx += step)
-                        {
-                            g.DrawLines(stripePen, new PointF[]
-                            {
-                                new PointF(sx - 1.8f * dir, trackY - 2.6f),
-                                new PointF(sx + 1.4f * dir, trackY),
-                                new PointF(sx - 1.8f * dir, trackY + 2.6f)
-                            });
-                        }
-                    }
-                }
-
                 if (gaugeHasSpan && gaugeValid && pf > 0.002f)
                 {
                     float fillW = Math.Max(railInnerH, px - railInnerX);
@@ -1467,6 +1422,69 @@ namespace StrokeController
                     {
                         g.DrawLine(spec, fillRect.X + 3f, fillRect.Y + 1.2f, Math.Max(fillRect.X + 3f, fillRect.Right - 3f), fillRect.Y + 1.2f);
                     }
+                }
+
+                bool targetInsideFill = hasTarget && gaugeValid && tx < px;
+                if (hasTarget && gaugeValid && Fresh && device != null && device.NearTargetUm > 0 &&
+                    Math.Abs(tx - px) > 2.5f && (!isTargetLocked || isMoving))
+                {
+                    // 仅在“当前位置 -> 目标位置”的接近侧绘制减速区高亮带，绝不越过目标刻度向远侧溢出。
+                    float nearPx = gaugeTrackRect.Width * Math.Min(0.25f, (float)Distance.Mm(device.NearTargetUm) / (float)span);
+                    float nx0 = tx > px ? Math.Max(px, tx - nearPx) : tx;
+                    float nx1 = tx > px ? tx : Math.Min(px, tx + nearPx);
+                    nx0 = Math.Max(railInnerX, nx0);
+                    nx1 = Math.Min(railInnerX + railInnerW, nx1);
+                    if (nx1 > nx0 + 1f)
+                    {
+                        Color nearColor = targetInsideFill
+                            ? CanvasTheme.Alpha(Color.White, theme.IsLight ? 0.16f : 0.20f)
+                            : CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.10f : 0.12f);
+                        using (Brush nb = new SolidBrush(nearColor))
+                            g.FillRectangle(nb, nx0, railInnerY, nx1 - nx0, railInnerH);
+                    }
+                }
+
+                if (hasTarget && gaugeValid && Math.Abs(tx - px) > 2.5f)
+                {
+                    float dx0 = Math.Min(px, tx), dx1 = Math.Max(px, tx);
+                    Color bandStart = targetInsideFill
+                        ? CanvasTheme.Alpha(Color.White, theme.IsLight ? 0.08f : 0.10f)
+                        : CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.12f : 0.14f);
+                    Color bandEnd = targetInsideFill
+                        ? CanvasTheme.Alpha(Color.White, theme.IsLight ? 0.30f : 0.34f)
+                        : CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.32f : 0.36f);
+                    Color cL = tx > px ? bandStart : bandEnd;
+                    Color cR = tx > px ? bandEnd : bandStart;
+                    using (LinearGradientBrush bandBrush = new LinearGradientBrush(
+                        new PointF(dx0 - 1f, railInnerY), new PointF(dx1 + 1f, railInnerY), cL, cR))
+                    {
+                        g.FillRectangle(bandBrush, dx0, railInnerY, dx1 - dx0, railInnerH);
+                    }
+                    float dir = tx > px ? 1f : -1f;
+                    Color chevronColor = targetInsideFill
+                        ? CanvasTheme.Alpha(Color.White, theme.IsLight ? 0.82f : 0.88f)
+                        : CanvasTheme.Alpha(theme.Primary, theme.IsLight ? 0.42f : 0.50f);
+                    float chevronWidth = targetInsideFill ? 1.25f : 1.15f;
+                    float step = 9.5f;
+                    int cycleMs = isMoving ? 520 : 960;
+                    float phase = motionEnabled ? (float)((Environment.TickCount & 0x7FFFFFFF) % cycleMs) / cycleMs : 0f;
+                    float shift = dir > 0f ? (phase * step) : ((1f - phase) * step);
+                    GraphicsState bandClip = g.Save();
+                    g.SetClip(new RectangleF(dx0 + 1.5f, railInnerY, Math.Max(0f, dx1 - dx0 - 3f), railInnerH), CombineMode.Intersect);
+                    using (Pen stripePen = new Pen(chevronColor, chevronWidth)
+                        { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        for (float sx = dx0 - step + shift; sx < dx1 + step; sx += step)
+                        {
+                            g.DrawLines(stripePen, new PointF[]
+                            {
+                                new PointF(sx - 1.8f * dir, trackY - 2.6f),
+                                new PointF(sx + 1.4f * dir, trackY),
+                                new PointF(sx - 1.8f * dir, trackY + 2.6f)
+                            });
+                        }
+                    }
+                    g.Restore(bandClip);
                 }
             }
             g.Restore(railClip);
@@ -1503,6 +1521,10 @@ namespace StrokeController
             {
                 Color targetColor = isFault ? theme.DangerText : isTargetLocked ? theme.Success : (Math.Abs(tx - px) > 2f ? theme.Primary : theme.Muted);
                 Dp.Line(g, CanvasTheme.Alpha(targetColor, 0.85f), tx, gaugeTrackRect.Y - 1.5f, tx, gaugeTrackRect.Bottom + 1.5f, 1.4f);
+                if (gaugeValid && pf > 0.002f && tx < px - 1f && tx > railInnerX)
+                {
+                    Dp.Line(g, CanvasTheme.Alpha(Color.White, 0.92f), tx, railInnerY, tx, railInnerY + railInnerH, 1.5f);
+                }
                 using (Brush tb = new SolidBrush(targetColor))
                 {
                     PointF[] topJaw =

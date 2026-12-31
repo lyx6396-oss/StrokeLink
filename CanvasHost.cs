@@ -115,6 +115,7 @@ namespace StrokeController
 
         private readonly LayeredSurface surface = new LayeredSurface();
         private Timer frameTimer;
+        private Icon appIcon;
         private bool frameDirty = true, hostMaximized;
         private Rectangle normalWindowBounds = Rectangle.Empty, restoreBoundsTarget = Rectangle.Empty;
         private bool wasMaximized, wasMinimized, restoringNormalBounds, hasShownOnce;
@@ -149,6 +150,12 @@ namespace StrokeController
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             if (!snapshot)
             {
+                try
+                {
+                    appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    if (appIcon != null) Icon = appIcon;
+                }
+                catch { }
                 try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) startupDpiScale = Math.Max(1f, g.DpiX / 96f); }
                 catch { startupDpiScale = 1f; }
             }
@@ -209,6 +216,7 @@ namespace StrokeController
                 try { if (restoreGuardTimer != null) restoreGuardTimer.Dispose(); } catch { }
                 try { if (pollTimer != null) pollTimer.Dispose(); } catch { }
                 try { if (jogTimer != null) jogTimer.Dispose(); } catch { }
+                try { if (appIcon != null) { appIcon.Dispose(); appIcon = null; } } catch { }
             }
             base.Dispose(disposing);
         }
@@ -234,7 +242,10 @@ namespace StrokeController
         {
             bool hasSelection = selectAll && activeInput != null && !String.IsNullOrEmpty(activeInput.Text);
             bool editing = activeField != null && (hasSelection ? motionEnabled : paintedCaret != CaretVisible());
-            return editing || popupOpen || clearFaultFadeActive || (Connected && !Fresh && !protocolMismatch && !serialError) ||
+            bool gaugeFlow = motionEnabled && gaugeHasSpan && gaugeValid && gaugeTarget >= 0m &&
+                             Math.Abs(gaugeTarget - gaugePosition) > 0.02m;
+            return editing || popupOpen || clearFaultFadeActive || gaugeFlow ||
+                   (Connected && !Fresh && !protocolMismatch && !serialError) ||
                    (toastUntil != DateTime.MinValue && DateTime.UtcNow < toastUntil) ||
                    (restoringNormalBounds);
         }

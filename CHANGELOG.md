@@ -4,6 +4,28 @@
 
 > **版本与技术代号约定**：对外产品语义化版本号（如 `1.1.0`）由上位机与固件同步共用；串口通信协议代号记作 **`Protocol Rev 8`**（握手标识 `READY_3PIN_V8`，微米量纲）；STM32 Flash 参数页存储结构记作 **`Layout Rev 5`**（`0x08003C00` 起始 `1 KiB` 页，兼容 RAM 迁移旧 `Rev 1–4`）。界面状态栏仅显示产品语义化版本号。
 
+## 1.1.1 (2026-12-31)
+
+### 版本同步
+
+- **双端统一升级至 `1.1.1`**：上位机 `Program.cs`（`AppInfo.Version = "1.1.1"` / 程序集版本 `1.1.1.0`）与固件 `AP_Control_3Terminal/Core/Inc/control.h`（`FIRMWARE_VERSION "1.1.1"`）同步升级，`VERSION` 查询应答更新为 `A,OK,VERSION,1.1.1,PROTOCOL_V8,FLASH_V5`（完全兼容 `Protocol Rev 8` 与 `Layout Rev 5`）。
+
+### 上位机行程进度条反向目标动画与全新软件图标
+
+- **进度条内部目标点位（回缩方向）高对比度动画提示**：重构 `CanvasPaint.cs` `PaintGaugeBlock` 图层顺序，将目标接近区、方向渐变带与流动箭头 `<<<` / `>>>` 绘制于已填充进度条之上；当目标点位位于当前进度条之内（`target < current`）时，在蓝色已填充条上层叠加高对比度半透明白色渐变带、白色近目标减速区高亮、白色流动方向箭头 `<<<` 及白色内标线，并在 `CanvasHost.cs` `HasContinuousAnimation()` 中接入目标流动相位驱动，使伸出与回缩双方向均具备一致且清晰流畅的动态视觉引导。
+- **全新多分辨率 Windows 应用图标（`StrokeLink.ico`）**：依据应用左上角双滑块品牌徽章重新设计 `16/24/32/48/64/128/256 px` 多尺寸透明底圆角徽章图标（浅冰蓝渐变圆角底 + 柔蓝描边 + 皇家蓝精密双滑块），已集成至 `build.ps1` 与 `.github/workflows/ci.yml`（`/win32icon:StrokeLink.ico`），并在 `CanvasHost.cs` 启动时自动挂载为运行时窗口与任务栏图标。
+
+### 固件 `1.1.1` ADC 抗漂移与空闲稳态加固（`AP_Control_3Terminal`）
+
+- **上电 ADC 自校准（`ADCAL`）与 `CH0/CH1` 硬件采样解耦**：`Core/Src/adc.c` 在 `ADEN` 使能前执行 STM32F030 `ADC_CR_ADCAL` 自校准；`Core/Src/control.c` 将位置通道 `CH0`（1 次丢弃 + 16 次连续转换）与电流通道 `CH1`（1 次丢弃 + 4 次连续转换）硬件解耦，消除 `CH1 (0 V) → CH0 (3 V)` 采样保持电容串扰。
+- **空闲态毛刺限幅与两级稳态滞回锁死**：将斜率限幅（`IDLE_MAX_STEP_Q8 = 4 LSB`）扩展至 `MODE_IDLE`，修复 `MODE_IDLE` 下误差 `>= 3 LSB` 误切 `shift=1` 导致静止跳字的问题（到位锁定时 `shift=4`，空闲态 `shift=3`），并新增两级稳态死区与持续确认（到位锁定 `STATIC_HYST_HOLD_Q8 = 256` / `150 ms`，常规空闲 `STATIC_HYST_IDLE_Q8 = 128` / `50 ms`），彻底消除静止 `0.00 mm` 微抖与毛刺漂移。
+- **Flash 空间精简**：新增紧凑 Cortex-M0 内存/字符串例程并在 `Makefile` 启用 `-nostartfiles`，为 STM32F030F4P6 `15 KiB` 代码区留出充足余量。
+
+### 自动化回归测试
+
+- **`tests/CanvasTests.cs` 扩充**：新增像素级断言验证目标点位位于已填充进度条内部时，回缩区间具备明显高亮对比度与白色方向箭头渲染。
+- **`tests/firmware/test_control.c` 扩充至 `11` 组**：新增 `test_idle_adc_stability_and_zero_mm_drift()`，验证空闲态 ADC 抗漂移与零毫米稳态锁死行为。
+
 ## 1.1.0 (2026-12-29)
 
 ### 版本同步

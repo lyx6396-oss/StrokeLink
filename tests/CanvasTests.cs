@@ -2380,6 +2380,31 @@ internal static class CanvasTests
             }
         }
 
+        // 2c) In-fill target (target < current) renders a visible luminous retraction band & chevrons on top of the filled bar.
+        using (MainForm f = NewConnected(out writes))
+        {
+            f.SetTheme(true);
+            Feed(f, Frame(2600, 33000, 12000, "MOVE", "OK", "NONE", 15, 3, 48500, 100, 10, 116, 0, 7, 0, 249, 3000, 75, 0, 80));
+            using (Bitmap bmp = f.RenderSceneBitmap(1136, 696, false))
+            {
+                RectangleF track = (RectangleF)Get(f, "gaugeTrackRect");
+                int txPx = (int)Math.Round(track.X + track.Width * (12000f / 48500f)) + 8;
+                int pxPx = (int)Math.Round(track.X + track.Width * (33000f / 48500f)) + 8;
+                int midY = (int)Math.Round(track.Y + track.Height / 2f) + 8;
+                Color plainFill = bmp.GetPixel(Math.Max((int)track.X + 16, txPx - 28), midY);
+                int maxBright = 0;
+                for (int sx = txPx + 8; sx < pxPx - 14; sx++)
+                {
+                    Color c = bmp.GetPixel(sx, midY);
+                    int lum = (c.R + c.G + c.B) / 3;
+                    if (lum > maxBright) maxBright = lum;
+                }
+                int plainLum = (plainFill.R + plainFill.G + plainFill.B) / 3;
+                Check(maxBright > plainLum + 35,
+                    "in-fill target renders visible luminous retraction band and white chevrons over the filled progress bar (maxLum=" + maxBright + ", plainLum=" + plainLum + ")");
+            }
+        }
+
         // 3) Motion logger ignores stale TARGET_REACHED telemetry from a previous move before M,START arrives
         using (MainForm f = NewConnected(out writes))
         {

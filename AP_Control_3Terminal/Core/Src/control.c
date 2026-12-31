@@ -7,6 +7,46 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(TEST_STM32F0XX_HAL_H) && !defined(SERIAL_DIAGNOSTIC)
+/* Compact Cortex-M0 size-optimized replacements for newlib-nano speed-unrolled
+   routines (~500 B Flash savings on 15 KiB STM32F030F4P6). */
+void *memset(void *dst, int val, size_t n)
+{
+  uint8_t *d = (uint8_t *)dst;
+  while (n-- != 0U) { *d++ = (uint8_t)val; }
+  return dst;
+}
+void *memcpy(void *dst, const void *src, size_t n)
+{
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  while (n-- != 0U) { *d++ = *s++; }
+  return dst;
+}
+int memcmp(const void *a, const void *b, size_t n)
+{
+  const uint8_t *pa = (const uint8_t *)a;
+  const uint8_t *pb = (const uint8_t *)b;
+  while (n-- != 0U)
+  {
+    if (*pa != *pb) { return (int)*pa - (int)*pb; }
+    pa++; pb++;
+  }
+  return 0;
+}
+int strcmp(const char *a, const char *b)
+{
+  while (*a != '\0' && *a == *b) { a++; b++; }
+  return (int)(uint8_t)*a - (int)(uint8_t)*b;
+}
+size_t strlen(const char *s)
+{
+  const char *p = s;
+  while (*p != '\0') { p++; }
+  return (size_t)(p - s);
+}
+#endif
+
 #define PARAM_MAGIC          0x33504F53UL
 #define PARAM_VERSION        PARAM_LAYOUT_REVISION
 #ifndef PARAM_FLASH_ADDRESS
@@ -17,14 +57,19 @@
 #define TELEMETRY_PERIOD_MS  100U
 #define JOG_LEASE_MS         350U
 #define ADC_BURST_COUNT      16U
+#define ADC_CUR_BURST_COUNT  4U
 #define ADC_BURST_MAX_SPREAD 48U
 #define ADC_FAIL_CONFIRM_TICKS 3U
 #define SENSOR_INVALID_CONFIRM_TICKS 8U
 #define SPIKE_CONFIRM_TICKS  8U
 #define MOVE_MAX_STEP_Q8     (16UL << 8)
 #define SETTLE_MAX_STEP_Q8   (8UL << 8)
-#define STATIC_HYST_IDLE_Q8  90U
+#define IDLE_MAX_STEP_Q8     (4UL << 8)
+#define STATIC_HYST_IDLE_Q8  128U
+#define STATIC_HYST_HOLD_Q8  256U
 #define STATIC_HYST_SETTLE_Q8 44U
+#define IDLE_DRIFT_CONFIRM_TICKS 5U
+#define HOLD_DRIFT_CONFIRM_TICKS 15U
 #define BRAKE_HOLD_MS        60U
 /* Set to 0 for coast-stop drivers (e.g. L9110S); keep 1 for IN1=1/IN2=1 active brake (e.g. DRV8833/RZ7889). */
 #ifndef MOTOR_BRAKE_HIGH_HIGH
@@ -321,6 +366,7 @@ static uint8_t g_subLsbActive;
 static uint8_t g_adcFailCount;
 static uint8_t g_sensorInvalidCount;
 static uint8_t g_spikeRejectCount;
+static uint8_t g_idleDriftCount;
 
 /* 3-stage adaptive servo positioning, 1 ms predictive short-brake & CNC anti-backlash state */
 static int32_t g_prevPositionUm;
@@ -1036,47 +1082,26 @@ CONTROL_NOINLINE static void EmitMotionDone(uint32_t now, const char *reason)
   SendLineEnd();
 }
 
-static uint8_t ReadAdcPair(uint16_t *posRaw, uint16_t *curRaw)
+#ifndef TEST_STM32F0XX_HAL_H
+CONTROL_NOINLINE static uint8_t ReadAdcSingle(uint16_t *out)
 {
-#ifdef TEST_STM32F0XX_HAL_H
-  return MockReadAdcPair(&hadc, posRaw, curRaw);
-#else
-  uint32_t spin;
-  if ((ADC1->CR & ADC_CR_ADEN) == 0U)
-  {
-    ADC1->ISR = ADC_ISR_ADRDY;
-    spin = 16000U;
-    do
-    {
-      ADC1->CR |= ADC_CR_ADEN;
-    } while ((ADC1->ISR & ADC_ISR_ADRDY) == 0U && --spin != 0U);
-    if (spin == 0U) { return 0U; }
-  }
+  uint32_t spin = 8000U;
   ADC1->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
   ADC1->CR |= ADC_CR_ADSTART;
+  while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
   {
-    uint16_t vals[2];
-    uint8_t ch;
-    for (ch = 0U; ch < 2U; ch++)
-    {
-      spin = 8000U;
-      while ((ADC1->ISR & ADC_ISR_EOC) == 0U)
-      {
-        if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
-      }
-      vals[ch] = (uint16_t)ADC1->DR;
-    }
-    *posRaw = vals[0];
-    *curRaw = vals[1];
+    if (--spin == 0U) { ADC1->CR |= ADC_CR_ADSTP; return 0U; }
   }
-  ADC1->ISR = ADC_ISR_EOS | ADC_ISR_OVR;
+  *out = (uint16_t)ADC1->DR;
   return 1U;
-#endif
 }
+#endif
 
 /* 16x rapid burst oversampling: drop the 2 lowest and 2 highest position outliers,
    then scale the middle 12 samples into Q8 fixed-point (raw * 256) for sub-LSB precision.
-   Also flags excessive intra-burst wiper contact chatter (max2 - min2 > ADC_BURST_MAX_SPREAD). */
+   On hardware, CH0 (position) and CH1 (current) are sampled in separate blocks with a
+   discarded dummy conversion after each channel switch to eliminate CH1(0V)->CH0(3V)
+   S&H charge-injection crosstalk on the high-impedance FPC track. */
 CONTROL_NOINLINE static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burstRawOut,
                             uint16_t *currentOut, uint8_t *plausibleOut,
                             uint8_t *chatterOut)
@@ -1088,25 +1113,54 @@ CONTROL_NOINLINE static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burst
   uint8_t invalidCount = 0U;
   uint8_t sample;
 
+#ifndef TEST_STM32F0XX_HAL_H
+  uint16_t dummy = 0U;
+  if ((ADC1->CR & ADC_CR_ADEN) == 0U)
+  {
+    uint32_t spin = 16000U;
+    ADC1->ISR = ADC_ISR_ADRDY;
+    do
+    {
+      ADC1->CR |= ADC_CR_ADEN;
+    } while ((ADC1->ISR & ADC_ISR_ADRDY) == 0U && --spin != 0U);
+    if (spin == 0U) { return 0U; }
+  }
+  ADC1->CHSELR = ADC_CHSELR_CHSEL0;
+  if (!ReadAdcSingle(&dummy)) { return 0U; }
+#endif
+
   for (sample = 0U; sample < ADC_BURST_COUNT; sample++)
   {
     uint16_t pRaw = 0U;
+#ifdef TEST_STM32F0XX_HAL_H
     uint16_t cRaw = 0U;
-    if (!ReadAdcPair(&pRaw, &cRaw))
-    {
-      return 0U;
-    }
+    if (!MockReadAdcPair(&hadc, &pRaw, &cRaw)) { return 0U; }
+    curSum += cRaw;
+#else
+    if (!ReadAdcSingle(&pRaw)) { return 0U; }
+#endif
     if (pRaw > SENSOR_RAW_MAX || !IsRawPositionPlausible(pRaw))
     {
       invalidCount++;
     }
     posSum += pRaw;
-    curSum += cRaw;
     if (pRaw <= min1) { min2 = min1; min1 = pRaw; }
     else if (pRaw < min2) { min2 = pRaw; }
     if (pRaw >= max1) { max2 = max1; max1 = pRaw; }
     else if (pRaw > max2) { max2 = pRaw; }
   }
+
+#ifndef TEST_STM32F0XX_HAL_H
+  ADC1->CHSELR = ADC_CHSELR_CHSEL1;
+  if (!ReadAdcSingle(&dummy)) { return 0U; }
+  for (sample = 0U; sample < ADC_CUR_BURST_COUNT; sample++)
+  {
+    uint16_t cRaw = 0U;
+    if (!ReadAdcSingle(&cRaw)) { return 0U; }
+    curSum += cRaw;
+  }
+  ADC1->CHSELR = ADC_CHSELR_CHSEL0;
+#endif
 
   {
     uint32_t sum12 = posSum - min1 - min2 - max1 - max2;
@@ -1114,7 +1168,11 @@ CONTROL_NOINLINE static uint8_t ReadAdcBurst(uint32_t *posQ8Out, uint16_t *burst
     uint16_t burstRaw = (uint16_t)((posQ8 + 128U) >> 8);
     *posQ8Out = posQ8;
     *burstRawOut = burstRaw;
+#ifdef TEST_STM32F0XX_HAL_H
     *currentOut = (uint16_t)((curSum + (ADC_BURST_COUNT / 2U)) / ADC_BURST_COUNT);
+#else
+    *currentOut = (uint16_t)((curSum + (ADC_CUR_BURST_COUNT / 2U)) / ADC_CUR_BURST_COUNT);
+#endif
     *plausibleOut = (uint8_t)(invalidCount <= 2U && IsRawPositionPlausible(burstRaw));
     *chatterOut = (uint8_t)(max2 > min2 && (uint16_t)(max2 - min2) > ADC_BURST_MAX_SPREAD);
   }
@@ -1240,6 +1298,7 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
     g_filterInitialized = 1U;
     g_subLsbActive = 1U;
     g_spikeRejectCount = 0U;
+    g_idleDriftCount = 0U;
   }
   else
   {
@@ -1252,10 +1311,11 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
     if (g_medianIndex >= 3U) { g_medianIndex = 0U; }
     medianQ8 = Median3U32(g_medianBufQ8[0], g_medianBufQ8[1], g_medianBufQ8[2]);
 
-    /* Tight state-aware slew-rate + wiper-chatter gate during MOVE / SETTLE. */
-    if (g_mode == MODE_MOVE || g_mode == MODE_SETTLE)
+    /* State-aware slew-rate + wiper-chatter gate across MOVE, SETTLE and IDLE. */
+    if (g_mode != MODE_JOG_EXTEND && g_mode != MODE_JOG_RETRACT)
     {
-      uint32_t maxStepQ8 = (g_mode == MODE_SETTLE) ? SETTLE_MAX_STEP_Q8 : MOVE_MAX_STEP_Q8;
+      uint32_t maxStepQ8 = (g_mode == MODE_IDLE) ? IDLE_MAX_STEP_Q8 :
+                           (g_mode == MODE_SETTLE) ? SETTLE_MAX_STEP_Q8 : MOVE_MAX_STEP_Q8;
       diff = (int32_t)medianQ8 - (int32_t)g_iirRawQ8;
       absDiff = (uint32_t)(diff < 0 ? -diff : diff);
       if ((burstChatter || absDiff > maxStepQ8) && g_spikeRejectCount < SPIKE_CONFIRM_TICKS)
@@ -1282,15 +1342,17 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
     }
 
     diff = (int32_t)medianQ8 - (int32_t)g_iirRawQ8;
-    absDiff = (uint32_t)(diff < 0 ? -diff : diff);
-    if (g_mode == MODE_MOVE || g_mode == MODE_JOG_EXTEND || g_mode == MODE_JOG_RETRACT ||
-        (g_mode == MODE_IDLE && absDiff >= (3UL << 8)))
+    if (g_mode == MODE_MOVE || g_mode == MODE_JOG_EXTEND || g_mode == MODE_JOG_RETRACT)
     {
       shift = 1U;
     }
     else if (g_brakingActive || (g_mode == MODE_SETTLE && (uint32_t)(now - g_settleStartTick) < 180U))
     {
       shift = 2U;
+    }
+    else if (g_mode == MODE_IDLE && g_targetReached)
+    {
+      shift = 4U;
     }
     else
     {
@@ -1306,14 +1368,26 @@ CONTROL_NOINLINE static void UpdateFilteredPosition(uint32_t burstQ8, uint8_t bu
     if (g_mode == MODE_MOVE || g_mode == MODE_JOG_EXTEND || g_mode == MODE_JOG_RETRACT)
     {
       g_stableRawQ8 = g_iirRawQ8;
+      g_idleDriftCount = 0U;
     }
     else
     {
-      uint32_t hystQ8 = (g_mode == MODE_SETTLE) ? STATIC_HYST_SETTLE_Q8 : STATIC_HYST_IDLE_Q8;
+      uint32_t hystQ8 = (g_mode == MODE_SETTLE) ? STATIC_HYST_SETTLE_Q8 :
+                        g_targetReached ? STATIC_HYST_HOLD_Q8 : STATIC_HYST_IDLE_Q8;
+      uint8_t confirmTicks = (g_mode == MODE_SETTLE) ? 1U :
+                             g_targetReached ? HOLD_DRIFT_CONFIRM_TICKS : IDLE_DRIFT_CONFIRM_TICKS;
       int32_t hDiff = (int32_t)g_iirRawQ8 - (int32_t)g_stableRawQ8;
       if ((uint32_t)(hDiff < 0 ? -hDiff : hDiff) >= hystQ8)
       {
-        g_stableRawQ8 = g_iirRawQ8;
+        if (++g_idleDriftCount >= confirmTicks)
+        {
+          g_stableRawQ8 = g_iirRawQ8;
+          g_idleDriftCount = confirmTicks;
+        }
+      }
+      else
+      {
+        g_idleDriftCount = 0U;
       }
     }
   }

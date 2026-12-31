@@ -6,15 +6,15 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("StrokeLink")]
 [assembly: System.Reflection.AssemblyProduct("StrokeLink")]
 [assembly: System.Reflection.AssemblyDescription("StrokeLink 三端行程控制上位机")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.1")]
 
 namespace StrokeController
 {
     internal static class AppInfo
     {
-        internal const string Version = "1.1.0";
+        internal const string Version = "1.1.1";
     }
 
     internal static class Program

@@ -881,6 +881,110 @@ static void test_cnc_backoff_and_001mm_tolerance(void)
     puts("PASS 1.1.0 0.010 mm precision convergence, kinetic creep, settle hysteresis & CNC anti-backlash");
 }
 
+static int sim_idle_chatter;
+
+static uint8_t idle_drift_adc_pair(ADC_HandleTypeDef *adc, uint16_t *pos, uint16_t *cur)
+{
+    unsigned idx = sim_sample_idx++ & 15U;
+    *cur = adc->current;
+    if (sim_idle_chatter) {
+        /* Wide intra-burst wiper contact chatter (spread = 80 > ADC_BURST_MAX_SPREAD=48). */
+        *pos = (uint16_t)(sim_exact_raw + ((idx & 1U) ? 40.0 : -40.0));
+        return 1U;
+    }
+    /* Sub-LSB dither around sim_exact_raw */
+    double sub = ((double)idx - 7.5) / 16.0;
+    double v = sim_exact_raw + sub;
+    if (v < 0.0) v = 0.0;
+    if (v > 4095.0) v = 4095.0;
+    *pos = (uint16_t)(v + 0.5);
+    return 1U;
+}
+
+static void test_idle_adc_stability_and_zero_mm_drift(void)
+{
+    /* Reproduce real 0..5 mm high-slope (24.3 um/LSB, inverted raw 3461..3256) post-settle
+       IDLE stability: verify thermal flicker, short 3-5 LSB excursions, 12 LSB spikes and
+       intra-burst chatter never break 0.00 mm hold, while sustained real motion still tracks. */
+    memset(flash_page, 0xff, sizeof(flash_page));
+    memset(&hadc, 0, sizeof(hadc));
+    ticks = 120000U;
+    double base_raw = 3440.5; /* ~0.500 mm near 0 mm origin */
+    sim_exact_raw = base_raw;
+    sim_idle_chatter = 0;
+    hadc.read_pair = idle_drift_adc_pair;
+
+    mock_rcc.CSR = 0U;
+    Control_Init();
+    expect_wire("A,OK,BOOT\r\n");
+    command("SET TRACE 0", "A,OK,TRACE_SET\r\n");
+    command("SET SPAN 48.500", "A,OK,SPAN_SET_CAL_CLEARED\r\n");
+    command("SET TOL 0.020", "A,OK,TOL_SET\r\n");
+    command("CAL_SET 0 3461", "A,OK,CAL_SET\r\n");
+    command("CAL_SET 5.000 3256", "A,OK,CAL_SET\r\n");
+    command("CAL_SET 48.500 360", "A,OK,CAL_SET\r\n");
+
+    for (int i = 0; i < 30; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+    }
+    int32_t targetUm = g_positionUm;
+    char moveCmd[32];
+    snprintf(moveCmd, sizeof(moveCmd), "MOVE %d.%03d", targetUm / 1000, targetUm % 1000);
+    command(moveCmd, "A,OK,MOVE_ACCEPTED\r\n");
+    ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+    ticks += 300U; Control_Task(); drain_tx(); wire[0] = '\0';
+    assert(g_mode == MODE_IDLE && g_targetReached);
+    int32_t lockedUm = g_positionUm;
+
+    /* 1) 100 ticks of +/-0.9 LSB flicker (~22 um raw noise): must stay 100% locked at 0.00 mm! */
+    for (int i = 0; i < 100; ++i) {
+        sim_exact_raw = base_raw + ((i % 4 < 2) ? 0.85 : -0.85);
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+
+    /* 2) Transient 3.5 LSB excursion for 8 ticks (80 ms < 150 ms hold confirm): must stay locked! */
+    sim_exact_raw = base_raw + 3.5;
+    for (int i = 0; i < 8; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+    sim_exact_raw = base_raw;
+    for (int i = 0; i < 20; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+
+    /* 3) Sharp 12 LSB wiper spike for 5 ticks (50 ms) + intra-burst chatter for 5 ticks: must stay locked! */
+    sim_exact_raw = base_raw + 12.0;
+    for (int i = 0; i < 5; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+    sim_exact_raw = base_raw + 6.0;
+    sim_idle_chatter = 1;
+    for (int i = 0; i < 5; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+    sim_idle_chatter = 0;
+    sim_exact_raw = base_raw;
+    for (int i = 0; i < 20; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+        assert(g_positionUm == lockedUm && g_targetReached);
+    }
+
+    /* 4) Genuine sustained physical displacement of -2.5 LSB (~+61 um) for 45 ticks (450 ms):
+       must cleanly unlock hold and track the real physical move. */
+    sim_exact_raw = base_raw - 2.5;
+    for (int i = 0; i < 45; ++i) {
+        ticks += 10U; Control_Task(); drain_tx(); wire[0] = '\0';
+    }
+    assert(g_positionUm > lockedUm + 45);
+    assert(!g_targetReached);
+    puts("PASS 1.1.1 IDLE hold stability near 0 mm: flicker/spike/chatter immunity + sustained move unlock");
+}
+
 int main(void)
 {
     test_mm();
@@ -893,5 +997,6 @@ int main(void)
     test_backlash_and_fluctuation_immunity();
     test_safety_hardening_1_0_9();
     test_cnc_backoff_and_001mm_tolerance();
+    test_idle_adc_stability_and_zero_mm_drift();
     return 0;
 }
