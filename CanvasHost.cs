@@ -569,5 +569,49 @@ namespace StrokeController
                 return null;
             }
         }
+
+        internal string PickCalibrationExportFile(string defaultFileName, string initialDir, out bool cancelled)
+        {
+            cancelled = false;
+            using (SaveFileDialog dlg = new SaveFileDialog())
+            {
+                dlg.Title = "导出标定表";
+                dlg.Filter = "标定表文件 (*.txt)|*.txt|CSV 表格 (*.csv)|*.csv|所有文件 (*.*)|*.*";
+                dlg.DefaultExt = "txt";
+                dlg.AddExtension = true;
+                dlg.OverwritePrompt = true;
+                dlg.FileName = String.IsNullOrEmpty(defaultFileName) ? "StrokeLink_Calibration.txt" : defaultFileName;
+                if (!String.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir))
+                {
+                    try { dlg.InitialDirectory = initialDir; } catch { }
+                }
+                DialogResult dr = IsHandleCreated ? dlg.ShowDialog(this) : dlg.ShowDialog();
+                if (dr == DialogResult.OK && !String.IsNullOrWhiteSpace(dlg.FileName))
+                    return dlg.FileName;
+                cancelled = true;
+                return null;
+            }
+        }
+
+        internal string PickCalibrationImportFile(string initialDir, out bool cancelled)
+        {
+            cancelled = false;
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "导入标定表";
+                dlg.Filter = "标定表文件 (*.txt;*.csv)|*.txt;*.csv|文本文件 (*.txt)|*.txt|CSV 表格 (*.csv)|*.csv|所有文件 (*.*)|*.*";
+                dlg.CheckFileExists = true;
+                dlg.Multiselect = false;
+                if (!String.IsNullOrEmpty(initialDir) && System.IO.Directory.Exists(initialDir))
+                {
+                    try { dlg.InitialDirectory = initialDir; } catch { }
+                }
+                DialogResult dr = IsHandleCreated ? dlg.ShowDialog(this) : dlg.ShowDialog();
+                if (dr == DialogResult.OK && !String.IsNullOrWhiteSpace(dlg.FileName))
+                    return dlg.FileName;
+                cancelled = true;
+                return null;
+            }
+        }
     }
 }

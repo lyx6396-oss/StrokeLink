@@ -466,11 +466,22 @@ namespace StrokeController
             // 底部状态 + 清空/保存操作栏：仅在存在未保存草稿时绘制琥珀色提示，无草稿时静默隐藏。
             if (showSavedBadge)
                 Dp.Text(g, "● 有未保存更改", UiFonts.Small, theme.Warning, x + 2f, savedTop, W - 4f, 18f, Dp.LeftMidEllipsis);
-            float btnGap = 8f;
-            float clearW = (W - btnGap) * 0.30f;
-            RectangleF clearR = new RectangleF(x, btnY, clearW, 40f);
-            RectangleF saveR = new RectangleF(clearR.Right + btnGap, btnY, W - clearW - btnGap, 40f);
-            DrawButton(g, "clearCal", clearR, "清空标定", null, BtnTone.SoftDanger, clearCalEnabled, RequestClearCalibration,
+            float btnGap = 6f;
+            bool compactBottom = W < 380f;
+            float ioW = compactBottom ? 58f : 68f;
+            float clearW = compactBottom ? 58f : 86f;
+            float saveW = Math.Max(104f, W - ioW * 2f - clearW - btnGap * 3f);
+            RectangleF exportR = new RectangleF(x, btnY, ioW, 40f);
+            RectangleF importR = new RectangleF(exportR.Right + btnGap, btnY, ioW, 40f);
+            RectangleF clearR = new RectangleF(importR.Right + btnGap, btnY, clearW, 40f);
+            RectangleF saveR = new RectangleF(clearR.Right + btnGap, btnY, saveW, 40f);
+            bool exportCalEnabled = !AutoCalActive && !confirmationActive && EffectivePoints().Count >= 2;
+            bool importCalEnabled = canEditPoints && !AutoCalActive && !confirmationActive;
+            DrawButton(g, "exportCal", exportR, "导出", "export", BtnTone.Neutral, exportCalEnabled, delegate { ExportCalibrationTable(); },
+                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "importCal", importR, "导入", "import", BtnTone.Neutral, importCalEnabled, delegate { ImportCalibrationTable(); },
+                14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
+            DrawButton(g, "clearCal", clearR, compactBottom ? "清空" : "清空标定", null, BtnTone.SoftDanger, clearCalEnabled, RequestClearCalibration,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);
             DrawButton(g, "saveCal", saveR, "保存到控制板", null, HasCalibrationChanges ? BtnTone.Primary : BtnTone.Inactive, saveCalEnabled, SaveCalibrationToBoard,
                 14f, UiFonts.SmallBold, false, null, false, null, theme.Panel);

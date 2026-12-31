@@ -1930,6 +1930,316 @@ namespace StrokeController
             RequestFrame();
         }
 
+        private string lastCalibrationFileDir = null;
+
+        private string ResolveDefaultCalibrationFileDir()
+        {
+            if (!String.IsNullOrEmpty(lastCalibrationFileDir) && Directory.Exists(lastCalibrationFileDir))
+                return lastCalibrationFileDir;
+            try
+            {
+                string backupPath = ResolveAutoCalBackupPath();
+                if (!String.IsNullOrEmpty(backupPath))
+                {
+                    string dir = Path.GetDirectoryName(backupPath);
+                    if (!String.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
+                }
+            }
+            catch { }
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (!String.IsNullOrEmpty(desktop) && Directory.Exists(desktop)) return desktop;
+            }
+            catch { }
+            return AppDomain.CurrentDomain.BaseDirectory;
+        }
+
+        internal bool ExportCalibrationTable()
+        {
+            if (activeField == "tableCell") CommitCalibrationEdit();
+            List<CalibrationPoint> effective = EffectivePoints();
+            if (effective.Count < 2)
+            {
+                Feedback("当前标定表有效点位不足 2 个，无法导出。", true);
+                return false;
+            }
+            string defaultName = "StrokeLink_Cal_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".txt";
+            bool cancelled;
+            string targetPath = PickCalibrationExportFile(defaultName, ResolveDefaultCalibrationFileDir(), out cancelled);
+            if (cancelled || String.IsNullOrWhiteSpace(targetPath)) return false;
+            return ExportCalibrationTableToFile(targetPath);
+        }
+
+        internal bool ExportCalibrationTableToFile(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path))
+            {
+                Feedback("导出路径无效。", true);
+                return false;
+            }
+            if (activeField == "tableCell") CommitCalibrationEdit();
+            List<CalibrationPoint> effective = EffectivePoints();
+            effective.Sort(CompareCalibrationPoints);
+            if (effective.Count < 2)
+            {
+                Feedback("当前标定表有效点位不足 2 个，无法导出。", true);
+                return false;
+            }
+            int spanUm = device != null && device.Span >= 1000
+                ? device.Span
+                : effective[effective.Count - 1].Position;
+            string timeText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            bool isCsv = path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                StringBuilder sb = new StringBuilder();
+                if (isCsv)
+                {
+                    sb.AppendLine("# StrokeLink Calibration Table");
+                    sb.AppendLine("# SPAN=" + spanUm.ToString(CultureInfo.InvariantCulture));
+                    sb.AppendLine("# TIME=" + timeText);
+                    sb.AppendLine("Position_mm,Raw_ADC");
+                    for (int i = 0; i < effective.Count; i++)
+                    {
+                        string mmText = Distance.Exact(Distance.Mm(effective[i].Position));
+                        sb.AppendLine(mmText + "," + effective[i].Raw.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("SPAN=" + spanUm.ToString(CultureInfo.InvariantCulture));
+                    sb.AppendLine("TIME=" + timeText);
+                    for (int i = 0; i < effective.Count; i++)
+                    {
+                        sb.AppendLine(effective[i].Position.ToString(CultureInfo.InvariantCulture) + "," +
+                            effective[i].Raw.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                if (!String.IsNullOrEmpty(dir)) lastCalibrationFileDir = dir;
+                Feedback("已导出 " + effective.Count + " 个标定点到 " + Path.GetFileName(path) + "。", false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Feedback("导出标定表失败：" + ex.Message, true);
+                return false;
+            }
+        }
+
+        internal static bool ParseCalibrationFileContent(string content, int fallbackSpanUm, out int parsedSpanUm, out List<CalibrationPoint> parsedPoints, out string error)
+        {
+            parsedSpanUm = fallbackSpanUm;
+            parsedPoints = new List<CalibrationPoint>();
+            error = null;
+            if (String.IsNullOrWhiteSpace(content))
+            {
+                error = "文件内容为空。";
+                return false;
+            }
+            string[] lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            int fileSpan = 0;
+            bool headerIndicatesMm = false;
+            bool anyDecimalPos = false;
+            decimal maxPosVal = 0m;
+            List<decimal> rawPosVals = new List<decimal>();
+            List<int> rawAdcVals = new List<int>();
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = (lines[i] ?? "").Trim();
+                if (line.Length == 0) continue;
+                if (line.StartsWith("#", StringComparison.Ordinal))
+                {
+                    string comment = line.Substring(1).Trim();
+                    if (comment.StartsWith("SPAN=", StringComparison.OrdinalIgnoreCase))
+                        Int32.TryParse(comment.Substring(5).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out fileSpan);
+                    continue;
+                }
+                if (line.StartsWith("SPAN=", StringComparison.OrdinalIgnoreCase))
+                {
+                    Int32.TryParse(line.Substring(5).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out fileSpan);
+                    continue;
+                }
+                if (line.StartsWith("TIME=", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string[] parts = line.Split(new char[] { ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2)
+                    parts = line.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) continue;
+
+                string pStr = parts[0].Trim();
+                string aStr = parts[1].Trim();
+                decimal pDec;
+                int adc;
+                if (!Decimal.TryParse(pStr, NumberStyles.Float, CultureInfo.InvariantCulture, out pDec) ||
+                    !Int32.TryParse(aStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out adc))
+                {
+                    if (pStr.IndexOf("mm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        pStr.IndexOf("位置", StringComparison.Ordinal) >= 0 ||
+                        pStr.IndexOf("pos", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (pStr.IndexOf("um", StringComparison.OrdinalIgnoreCase) < 0)
+                            headerIndicatesMm = true;
+                    }
+                    continue;
+                }
+                if (pStr.IndexOf('.') >= 0) anyDecimalPos = true;
+                if (pDec > maxPosVal) maxPosVal = pDec;
+                rawPosVals.Add(pDec);
+                rawAdcVals.Add(adc);
+            }
+
+            if (rawPosVals.Count < 2)
+            {
+                error = "未在文件中识别到至少 2 个有效标定点（支持 TXT/CSV 两列格式）。";
+                return false;
+            }
+            if (fileSpan >= 1000) parsedSpanUm = fileSpan;
+            bool treatAsMm = headerIndicatesMm || anyDecimalPos || (maxPosVal > 0m && maxPosVal <= 500m);
+            for (int i = 0; i < rawPosVals.Count; i++)
+            {
+                int posUm = treatAsMm
+                    ? (int)Math.Round(rawPosVals[i] * 1000m, MidpointRounding.AwayFromZero)
+                    : (int)Math.Round(rawPosVals[i], MidpointRounding.AwayFromZero);
+                parsedPoints.Add(new CalibrationPoint(posUm, rawAdcVals[i]));
+            }
+            parsedPoints.Sort(CompareCalibrationPoints);
+            return true;
+        }
+
+        internal bool ImportCalibrationTable()
+        {
+            if (!canEditPoints || AutoCalActive || confirmationActive)
+            {
+                Feedback("请确保设备已连接且处于待机状态后再导入标定表。", true);
+                return false;
+            }
+            bool cancelled;
+            string sourcePath = PickCalibrationImportFile(ResolveDefaultCalibrationFileDir(), out cancelled);
+            if (cancelled || String.IsNullOrWhiteSpace(sourcePath)) return false;
+            return ImportCalibrationTableFromFile(sourcePath);
+        }
+
+        internal bool ImportCalibrationTableFromFile(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                Feedback("找不到要导入的标定文件。", true);
+                return false;
+            }
+            if (!canEditPoints || AutoCalActive || confirmationActive)
+            {
+                Feedback("请确保设备已连接且处于待机状态后再导入标定表。", true);
+                return false;
+            }
+            string content;
+            try
+            {
+                content = File.ReadAllText(path, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                Feedback("读取标定文件失败：" + ex.Message, true);
+                return false;
+            }
+
+            int parsedSpanUm;
+            List<CalibrationPoint> imported;
+            string parseErr;
+            if (!ParseCalibrationFileContent(content, device != null ? device.Span : 0, out parsedSpanUm, out imported, out parseErr))
+            {
+                Feedback("导入失败：" + parseErr, true);
+                return false;
+            }
+
+            // Protect existing calibration table in backup before replacing.
+            SaveAutoCalBackupFromCurrent();
+            CancelTableEdit();
+
+            // Snapshot current editor state so validation failure rolls back cleanly.
+            List<CalibrationPoint> prevPoints = new List<CalibrationPoint>(points.Count);
+            Dictionary<CalibrationPoint, int> prevPos = new Dictionary<CalibrationPoint, int>();
+            Dictionary<CalibrationPoint, int> prevRaw = new Dictionary<CalibrationPoint, int>();
+            for (int i = 0; i < points.Count; i++)
+            {
+                prevPoints.Add(points[i]);
+                prevPos[points[i]] = points[i].Position;
+                prevRaw[points[i]] = points[i].Raw;
+            }
+            HashSet<CalibrationPoint> prevSoftDeleted = new HashSet<CalibrationPoint>(calSoftDeleted);
+
+            calSoftDeleted.Clear();
+            points.Clear();
+            List<CalibrationPoint> usedBaseline = new List<CalibrationPoint>();
+            for (int i = 0; i < imported.Count; i++)
+            {
+                CalibrationPoint ip = imported[i];
+                CalibrationPoint matched = null;
+                foreach (KeyValuePair<CalibrationPoint, CalibrationPoint> kv in calBaseline)
+                {
+                    if (!usedBaseline.Contains(kv.Key) && kv.Value.Position == ip.Position)
+                    {
+                        matched = kv.Key;
+                        usedBaseline.Add(matched);
+                        break;
+                    }
+                }
+                if (matched != null)
+                {
+                    matched.Position = ip.Position;
+                    matched.Raw = ip.Raw;
+                    points.Add(matched);
+                }
+                else
+                {
+                    points.Add(new CalibrationPoint(ip.Position, ip.Raw));
+                }
+            }
+            points.Sort(CompareCalibrationPoints);
+
+            string valErr;
+            int conflictUm;
+            if (!TryValidateEffectiveCalibration(out valErr, out conflictUm))
+            {
+                // Roll back cleanly to pre-import table
+                points.Clear();
+                for (int i = 0; i < prevPoints.Count; i++)
+                {
+                    CalibrationPoint oldPt = prevPoints[i];
+                    oldPt.Position = prevPos[oldPt];
+                    oldPt.Raw = prevRaw[oldPt];
+                    points.Add(oldPt);
+                }
+                calSoftDeleted.Clear();
+                foreach (CalibrationPoint sd in prevSoftDeleted) calSoftDeleted.Add(sd);
+                Feedback("导入失败：" + valErr, true);
+                UpdateControls();
+                RequestFrame();
+                return false;
+            }
+
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!String.IsNullOrEmpty(dir)) lastCalibrationFileDir = dir;
+            }
+            catch { }
+
+            selectedPoint = points.Count > 0 ? 0 : -1;
+            calFirstRow = 0;
+            tableScrollOffset = 0f;
+            Feedback("已导入 " + points.Count + " 个标定点（" + Path.GetFileName(path) + "）" +
+                (HasCalibrationChanges ? "；请点击“保存到控制板”写入控制板。" : "，与控制板当前数据一致。"), false);
+            UpdateControls();
+            RequestFrame();
+            return true;
+        }
+
         internal void StartOrStopAutoCalibration()
         {
             if (AutoCalActive)

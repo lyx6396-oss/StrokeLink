@@ -258,6 +258,14 @@ namespace StrokeController
                         Path(g, p, 3, 18.5f, 5.8f, 11.5f, 21.5f, 11.5f, 18.8f, 18.5f, 3, 18.5f); break;
                     case "undo":
                         DrawUndoIcon(g, color, 12f, 12f, 19f, 1.75f); break;
+                    case "export":
+                        Path(g, p, 4, 15, 4, 19, 20, 19, 20, 15);
+                        Path(g, p, 12, 15, 12, 4);
+                        Path(g, p, 8, 8, 12, 4, 16, 8); break;
+                    case "import":
+                        Path(g, p, 4, 15, 4, 19, 20, 19, 20, 15);
+                        Path(g, p, 12, 4, 12, 15);
+                        Path(g, p, 8, 11, 12, 15, 16, 11); break;
                 }
             }
             g.Restore(state);
