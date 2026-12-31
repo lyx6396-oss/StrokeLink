@@ -876,8 +876,9 @@ static void test_cnc_backoff_and_001mm_tolerance(void)
     }
     assert(g_targetReached && g_fault == FAULT_NONE);
     assert(g_backoffCount >= 1U);
+    assert(g_brakeLeadQ4[1] >= 40U);
     assert(g_positionUm >= 24988 && g_positionUm <= 25012);
-    assert(g_correctionCount <= 5U);
+    assert(g_correctionCount <= 3U);
     puts("PASS 1.1.0 0.010 mm precision convergence, kinetic creep, settle hysteresis & CNC anti-backlash");
 }
 

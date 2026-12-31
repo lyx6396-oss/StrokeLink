@@ -264,6 +264,10 @@ namespace StrokeController
         private readonly List<List<AutoCalSample>> autoCalRetractPasses = new List<List<AutoCalSample>>();
         private List<AutoCalSample> autoCalCurrentSamples = new List<AutoCalSample>();
         internal bool AutoCalActive { get { return autoCalStage != AutoCalStage.None; } }
+        private readonly List<CalibrationPoint> autoCalBackupPoints = new List<CalibrationPoint>();
+        private int autoCalBackupSpanUm;
+        private string autoCalBackupTimeText = "";
+        internal bool HasAutoCalBackup { get { return autoCalBackupPoints.Count >= 2 && (device == null || autoCalBackupSpanUm == device.Span); } }
         private int demoDirty;
         private decimal demoPosition = 28.4m, demoTarget = -1m;
         private string demoState = "IDLE";
@@ -1390,11 +1394,17 @@ namespace StrokeController
             if (!calBaseline.TryGetValue(point, out origin))
             {
                 points.Remove(point);
+                if (points.Count == 0 && calBaseline.Count > 0)
+                {
+                    RestoreFromBoardBaseline();
+                    Feedback("已移除全部未保存新增点，并自动还原控制板原标定表。", false);
+                    UpdateControls(); RequestFrame(); return;
+                }
                 if (selectedPoint >= points.Count) selectedPoint = points.Count - 1;
                 if (selectedPoint < 0) selectedPoint = points.Count > 0 ? 0 : -1;
                 ClampTableScroll(tableScrollOffset, false);
                 CancelTableEdit();
-                Feedback("已移除未保存的新增点。", false);
+                Feedback("已移除未保存的新增点（如需一键还原原标定表，可点上方“恢复备份”）。", false);
                 UpdateControls(); RequestFrame(); return;
             }
             int oldPosition = point.Position, oldRaw = point.Raw;
@@ -1798,9 +1808,87 @@ namespace StrokeController
         internal string AutoCalibrationButtonText()
         {
             if (!AutoCalActive) return "一键校准";
-            if (autoCalStage == AutoCalStage.PrepRetract) return "归位中 · 停止";
+            if (autoCalStage == AutoCalStage.PrepRetract) return "归位中 · 点击停止";
             int shown = Math.Min(AutoCalTotalPasses, autoCalPassIndex + 1);
             return "校准 " + shown + "/" + AutoCalTotalPasses + " · 停止";
+        }
+
+        private void RestoreFromBoardBaseline()
+        {
+            calSoftDeleted.Clear();
+            points.Clear();
+            foreach (KeyValuePair<CalibrationPoint, CalibrationPoint> kv in calBaseline)
+            {
+                kv.Key.Position = kv.Value.Position;
+                kv.Key.Raw = kv.Value.Raw;
+                points.Add(kv.Key);
+            }
+            points.Sort(CompareCalibrationPoints);
+            selectedPoint = points.Count > 0 ? 0 : -1;
+            calFirstRow = 0;
+            tableScrollOffset = 0f;
+            CancelTableEdit();
+        }
+
+        internal void SaveAutoCalBackupFromCurrent()
+        {
+            if (device == null) return;
+            List<CalibrationPoint> eff = EffectivePoints();
+            eff.Sort(CompareCalibrationPoints);
+            if (eff.Count < 2) return;
+            autoCalBackupPoints.Clear();
+            for (int i = 0; i < eff.Count; i++)
+                autoCalBackupPoints.Add(new CalibrationPoint(eff[i].Position, eff[i].Raw));
+            autoCalBackupSpanUm = device.Span;
+            autoCalBackupTimeText = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            PersistAutoCalBackup();
+        }
+
+        internal void RestoreAutoCalBackup()
+        {
+            if (!canEditPoints || !HasAutoCalBackup)
+            {
+                Feedback("当前没有可恢复的标定表备份。", true);
+                return;
+            }
+            CancelTableEdit();
+            calSoftDeleted.Clear();
+            points.Clear();
+            // Re-attach original calBaseline object references when matching so unchanged board points stay clean
+            List<CalibrationPoint> usedBaseline = new List<CalibrationPoint>();
+            for (int i = 0; i < autoCalBackupPoints.Count; i++)
+            {
+                CalibrationPoint bp = autoCalBackupPoints[i];
+                CalibrationPoint matched = null;
+                foreach (KeyValuePair<CalibrationPoint, CalibrationPoint> kv in calBaseline)
+                {
+                    if (!usedBaseline.Contains(kv.Key) && kv.Value.Position == bp.Position)
+                    {
+                        matched = kv.Key;
+                        usedBaseline.Add(matched);
+                        break;
+                    }
+                }
+                if (matched != null)
+                {
+                    matched.Position = bp.Position;
+                    matched.Raw = bp.Raw;
+                    points.Add(matched);
+                }
+                else
+                {
+                    points.Add(new CalibrationPoint(bp.Position, bp.Raw));
+                }
+            }
+            points.Sort(CompareCalibrationPoints);
+            selectedPoint = points.Count > 0 ? 0 : -1;
+            calFirstRow = 0;
+            tableScrollOffset = 0f;
+            Feedback("已从备份恢复 " + points.Count + " 个标定点" +
+                (String.IsNullOrEmpty(autoCalBackupTimeText) ? "" : ("（备份于 " + autoCalBackupTimeText + "）")) +
+                (HasCalibrationChanges ? "；点击“保存到控制板”写入控制板。" : "，与控制板当前数据一致。"), false);
+            UpdateControls();
+            RequestFrame();
         }
 
         internal void StartOrStopAutoCalibration()
@@ -1829,6 +1917,7 @@ namespace StrokeController
             }
 
             CancelField();
+            SaveAutoCalBackupFromCurrent();
             ResetAutoCalibrationState();
             autoCalSpanUm = device.Span;
             autoCalAdcMin = pMin.Raw;
@@ -1952,7 +2041,7 @@ namespace StrokeController
         {
             AutoCalResult result = AutoCalibrationBuilder.BuildTable(
                 autoCalSpanUm, autoCalAdcMin, autoCalAdcMax,
-                autoCalExtendPasses, autoCalRetractPasses, 32);
+                autoCalExtendPasses, autoCalRetractPasses, 1000);
             ResetAutoCalibrationState();
             if (result == null || result.Points == null || result.Points.Count < 3)
             {
@@ -1961,16 +2050,35 @@ namespace StrokeController
                 RequestFrame();
                 return;
             }
+            // Keep existing board endpoint object references so endpoints stay anchored in calBaseline
+            CalibrationPoint existingMin = PointAt(0);
+            CalibrationPoint existingMax = PointAt(autoCalSpanUm);
             calSoftDeleted.Clear();
             points.Clear();
-            points.AddRange(result.Points);
+            for (int i = 0; i < result.Points.Count; i++)
+            {
+                CalibrationPoint rp = result.Points[i];
+                if (i == 0 && existingMin != null && existingMin.Position == 0)
+                {
+                    existingMin.Raw = rp.Raw;
+                    points.Add(existingMin);
+                }
+                else if (i == result.Points.Count - 1 && existingMax != null && existingMax.Position == autoCalSpanUm)
+                {
+                    existingMax.Raw = rp.Raw;
+                    points.Add(existingMax);
+                }
+                else
+                {
+                    points.Add(rp);
+                }
+            }
             selectedPoint = 0;
             calFirstRow = 0;
             tableScrollOffset = 0f;
             Feedback(
-                "一键校准完成（" + result.ExtendPassCount + "伸/" + result.RetractPassCount + "缩融合，生成 " +
-                result.Points.Count + " 点，非线性修正 " + result.MaxNonlinearityMm.ToString("0.00", CultureInfo.InvariantCulture) +
-                " mm）；请核对后点击“保存到控制板”。", false);
+                "一键校准完成（" + result.ExtendPassCount + "伸/" + result.RetractPassCount + "缩融合，按 1.00 mm 生成 " +
+                result.Points.Count + " 点，已自动备份原标定表）；满意请点“保存到控制板”，否则可点“恢复备份”。", false);
             UpdateControls();
             RequestFrame();
         }
@@ -3658,8 +3766,86 @@ namespace StrokeController
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "StrokeLink.settings.ini");
         }
 
+        private string ResolveAutoCalBackupPath()
+        {
+            if (snapshotMode) return null;
+            try
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!String.IsNullOrWhiteSpace(localAppData))
+                    return Path.Combine(Path.Combine(localAppData, "StrokeLink"), "calibration_backup.txt");
+            }
+            catch { }
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "StrokeLink.calibration_backup.txt");
+        }
+
+        private void PersistAutoCalBackup()
+        {
+            string path = ResolveAutoCalBackupPath();
+            if (String.IsNullOrEmpty(path) || autoCalBackupPoints.Count < 2) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("SPAN=" + autoCalBackupSpanUm.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("TIME=" + autoCalBackupTimeText);
+                for (int i = 0; i < autoCalBackupPoints.Count; i++)
+                    sb.AppendLine(autoCalBackupPoints[i].Position.ToString(CultureInfo.InvariantCulture) + "," + autoCalBackupPoints[i].Raw.ToString(CultureInfo.InvariantCulture));
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                if (!MoveFileEx(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                {
+                    File.Copy(tmp, path, true);
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private void LoadAutoCalBackup()
+        {
+            string path = ResolveAutoCalBackupPath();
+            if (String.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                int span = 0;
+                string timeTxt = "";
+                List<CalibrationPoint> loaded = new List<CalibrationPoint>();
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = (lines[i] ?? "").Trim();
+                    if (line.StartsWith("SPAN=", StringComparison.Ordinal))
+                        Int32.TryParse(line.Substring(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out span);
+                    else if (line.StartsWith("TIME=", StringComparison.Ordinal))
+                        timeTxt = line.Substring(5).Trim();
+                    else if (line.IndexOf(',') > 0)
+                    {
+                        string[] parts = line.Split(',');
+                        int pUm, raw;
+                        if (parts.Length == 2 &&
+                            Int32.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out pUm) &&
+                            Int32.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out raw))
+                        {
+                            loaded.Add(new CalibrationPoint(pUm, raw));
+                        }
+                    }
+                }
+                if (span >= 1000 && loaded.Count >= 2)
+                {
+                    autoCalBackupSpanUm = span;
+                    autoCalBackupTimeText = timeTxt;
+                    autoCalBackupPoints.Clear();
+                    autoCalBackupPoints.AddRange(loaded);
+                }
+            }
+            catch { }
+        }
+
         internal void LoadUserPreferences()
         {
+            LoadAutoCalBackup();
             string cfgPath = ResolveUserConfigPath();
             if (String.IsNullOrEmpty(cfgPath)) return;
             try

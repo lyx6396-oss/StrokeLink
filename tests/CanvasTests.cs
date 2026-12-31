@@ -2453,9 +2453,9 @@ internal static class CanvasTests
                 extPasses.Add(ep);
                 retPasses.Add(rp);
             }
-            AutoCalResult res = AutoCalibrationBuilder.BuildTable(spanUm, adcMin, adcMax, extPasses, retPasses, 32);
-            Check(res != null && res.Points.Count == 33 && res.ExtendPassCount == 2 && res.RetractPassCount == 2,
-                "auto-calibration synthesizes 33-point full table from 2 extend + 2 retract passes");
+            AutoCalResult res = AutoCalibrationBuilder.BuildTable(spanUm, adcMin, adcMax, extPasses, retPasses, 1000);
+            Check(res != null && res.Points.Count == 50 && res.ExtendPassCount == 2 && res.RetractPassCount == 2,
+                "auto-calibration synthesizes 50-point 1.00 mm integer grid table from 2 extend + 2 retract passes");
             Check(res.Points[0].Position == 0 && res.Points[0].Raw == adcMin &&
                   res.Points[res.Points.Count - 1].Position == spanUm && res.Points[res.Points.Count - 1].Raw == adcMax,
                 "auto-calibration preserves exact user-measured endpoints");
@@ -2480,7 +2480,12 @@ internal static class CanvasTests
             using (MainForm f = NewConnected(out writes))
             {
                 f.SwitchDrawer(0); Refresh(f); Render(f);
-                Check(HasZone(f, "autoCal"), "calibration header exposes autoCal button when both endpoints are ready");
+                Check(HasZone(f, "autoCal") && Zone(f, "autoCal").Width >= 96f,
+                    "calibration header exposes full-width autoCal button without ellipsis truncation");
+                f.SaveAutoCalBackupFromCurrent();
+                Refresh(f); Render(f);
+                Check(f.HasAutoCalBackup && HasZone(f, "restoreCalBackup"),
+                    "pre-calibration backup exposes restoreCalBackup button on calibration page");
             }
         }
 

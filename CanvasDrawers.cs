@@ -206,10 +206,23 @@ namespace StrokeController
             regionClip = pageClip; clipRegions = true;
 
             float inputY = topY;
-            Dp.Text(g, "标定点录入", UiFonts.Strong, theme.Text, x, inputY, 160f, 28f, Dp.LeftMid);
+            Dp.Text(g, "标定点录入", UiFonts.Strong, theme.Text, x, inputY, 92f, 28f, Dp.LeftMid);
             RectangleF captureR = new RectangleF(x + W - 156f, inputY, 156f, 28f);
             DrawButton(g, "captureAdc", captureR, pending != null && pending.Expected == "CAL_MEASURED" ? "正在测量…" : "测量该位置 ADC", "activity", BtnTone.PrimaryOutline, captureEnabled, MeasureCalibrationPoint,
                 999f, UiFonts.Small, false, null, false, null, theme.Panel);
+            if (HasAutoCalBackup && !AutoCalActive)
+            {
+                string restoreLabel = "恢复备份";
+                float restoreW = Math.Max(92f, Dp.Measure(g, restoreLabel, UiFonts.Small).Width + 40f);
+                float maxRestoreW = Math.Max(0f, captureR.X - (x + 90f) - 10f);
+                if (maxRestoreW >= 82f)
+                {
+                    restoreW = Math.Min(restoreW, maxRestoreW);
+                    RectangleF restoreR = new RectangleF(captureR.X - 6f - restoreW, inputY, restoreW, 28f);
+                    DrawButton(g, "restoreCalBackup", restoreR, restoreLabel, "undo", BtnTone.Quiet, canEditPoints, RestoreAutoCalBackup,
+                        999f, UiFonts.Small, false, null, false, null, theme.Panel);
+                }
+            }
 
             float fieldsY = topY + 35f;
             float addW = 98f, gap = 8f;
@@ -478,6 +491,15 @@ namespace StrokeController
             bool hasMax = PointAt(device.Span) != null;
             if (hasMin && hasMax)
             {
+                string autoLabel = AutoCalibrationButtonText();
+                if (AutoCalActive)
+                {
+                    float runW = Math.Min(Math.Max(136f, Dp.Measure(g, autoLabel, UiFonts.Small).Width + 46f), Math.Max(120f, W - 70f));
+                    RectangleF runR = new RectangleF(x + W - runW, titleY - 1f, runW, 26f);
+                    DrawButton(g, "autoCal", runR, autoLabel, "stop", BtnTone.SoftDanger, true, StartOrStopAutoCalibration,
+                        999f, UiFonts.Small, false, null, false, null, theme.Panel);
+                    return;
+                }
                 string readyLabel = "首尾端点已就绪";
                 float tw = Dp.Measure(g, readyLabel, UiFonts.Small).Width;
                 float pillW = tw + 24f;
@@ -487,12 +509,9 @@ namespace StrokeController
                     g.FillEllipse(dot, pill.X + 8f, pill.Y + (pill.Height - 5.5f) / 2f, 5.5f, 5.5f);
                 Dp.Text(g, readyLabel, UiFonts.Small, theme.Success, new RectangleF(pill.X + 17f, pill.Y, pill.Width - 21f, pill.Height), Dp.LeftMid);
 
-                string autoLabel = AutoCalibrationButtonText();
-                float autoW = Math.Min(Math.Max(78f, Dp.Measure(g, autoLabel, UiFonts.Small).Width + 28f), Math.Max(78f, pill.X - (x + 76f) - 8f));
+                float autoW = Math.Min(Math.Max(96f, Dp.Measure(g, autoLabel, UiFonts.Small).Width + 44f), Math.Max(96f, pill.X - (x + 62f) - 8f));
                 RectangleF autoR = new RectangleF(pill.X - 6f - autoW, titleY - 1f, autoW, 25f);
-                bool autoEnabled = AutoCalActive || canEditPoints;
-                DrawButton(g, "autoCal", autoR, autoLabel, AutoCalActive ? "stop" : "refresh",
-                    AutoCalActive ? BtnTone.SoftDanger : BtnTone.PrimaryOutline, autoEnabled, StartOrStopAutoCalibration,
+                DrawButton(g, "autoCal", autoR, autoLabel, "refresh", BtnTone.PrimaryOutline, canEditPoints, StartOrStopAutoCalibration,
                     999f, UiFonts.Small, false, null, false, null, theme.Panel);
                 return;
             }

@@ -113,16 +113,31 @@ namespace StrokeController
             int adcMax,
             IList<List<AutoCalSample>> extendPasses,
             IList<List<AutoCalSample>> retractPasses,
-            int targetSegments)
+            int targetStepUm = 1000)
         {
             if (spanUm < 1000) return null;
             int totalAdcSpan = Math.Abs(adcMax - adcMin);
             if (totalAdcSpan < FirmwareMinAdcStep * 2) return null;
 
             bool ascending = adcMax > adcMin;
-            int maxByPos = Math.Max(2, spanUm / 600);
-            int maxByAdc = Math.Max(2, totalAdcSpan / 16);
-            int seg = Math.Max(2, Math.Min(Math.Max(2, targetSegments), Math.Min(maxByPos, maxByAdc)));
+            // Choose a clean integer-mm step (default 1.00 mm; auto-widens for very long spans or low ADC density)
+            int stepUm = Math.Max(FirmwareMinPosStepUm, targetStepUm <= 0 ? 1000 : targetStepUm);
+            if (spanUm > 80000 && stepUm < 2000) stepUm = 2000;
+            if (spanUm > 200000 && stepUm < 5000) stepUm = 5000;
+            double adcPerMm = totalAdcSpan / Math.Max(1.0, spanUm / 1000.0);
+            int minStepByAdc = (int)Math.Ceiling(16.0 / Math.Max(1.0, adcPerMm) * 1000.0);
+            if (minStepByAdc > stepUm) stepUm = ((minStepByAdc + 499) / 500) * 500;
+
+            List<int> gridPositions = new List<int>();
+            gridPositions.Add(0);
+            for (int pos = stepUm; pos <= spanUm - FirmwareMinPosStepUm; pos += stepUm)
+            {
+                gridPositions.Add(pos);
+            }
+            gridPositions.Add(spanUm);
+
+            int count = gridPositions.Count;
+            if (count < 3) return null;
             double uMargin = Math.Min(0.05, FirmwareJogMarginUm / Math.Max(1000.0, (double)spanUm));
 
             List<double[]> extResampled = new List<double[]>();
@@ -130,7 +145,7 @@ namespace StrokeController
             {
                 for (int i = 0; i < extendPasses.Count; i++)
                 {
-                    double[] arr = ResamplePass(extendPasses[i], seg, uMargin, false);
+                    double[] arr = ResamplePass(extendPasses[i], gridPositions, spanUm, uMargin, false);
                     if (arr != null) extResampled.Add(arr);
                 }
             }
@@ -139,19 +154,19 @@ namespace StrokeController
             {
                 for (int i = 0; i < retractPasses.Count; i++)
                 {
-                    double[] arr = ResamplePass(retractPasses[i], seg, uMargin, true);
+                    double[] arr = ResamplePass(retractPasses[i], gridPositions, spanUm, uMargin, true);
                     if (arr != null) retResampled.Add(arr);
                 }
             }
             if (extResampled.Count == 0 && retResampled.Count == 0) return null;
 
-            double[] fused = new double[seg + 1];
+            double[] fused = new double[count];
             fused[0] = adcMin;
-            fused[seg] = adcMax;
+            fused[count - 1] = adcMax;
             int maxBiDiff = 0;
             double maxNonlinAdc = 0.0;
 
-            for (int k = 1; k < seg; k++)
+            for (int k = 1; k < count - 1; k++)
             {
                 bool hasExt = extResampled.Count > 0;
                 bool hasRet = retResampled.Count > 0;
@@ -170,18 +185,18 @@ namespace StrokeController
                 }
                 fused[k] = val;
 
-                double linearAdc = adcMin + (adcMax - adcMin) * (k / (double)seg);
+                double u = gridPositions[k] / (double)spanUm;
+                double linearAdc = adcMin + (adcMax - adcMin) * u;
                 double nonlin = Math.Abs(val - linearAdc);
                 if (nonlin > maxNonlinAdc) maxNonlinAdc = nonlin;
             }
 
-            // Enforce monotonicity & endpoint bounds using bidirectional isotonic clamp
-            int[] rawInt = new int[seg + 1];
+            int[] rawInt = new int[count];
             rawInt[0] = adcMin;
-            rawInt[seg] = adcMax;
+            rawInt[count - 1] = adcMax;
             int lowBound = Math.Min(adcMin, adcMax);
             int highBound = Math.Max(adcMin, adcMax);
-            for (int k = 1; k < seg; k++)
+            for (int k = 1; k < count - 1; k++)
             {
                 int r = (int)Math.Round(fused[k]);
                 if (r < lowBound) r = lowBound;
@@ -189,15 +204,14 @@ namespace StrokeController
                 rawInt[k] = r;
             }
 
-            // Build strictly valid CalibrationPoint list obeying >= 500 um and >= 8 ADC spacing
             List<CalibrationPoint> points = new List<CalibrationPoint>();
             points.Add(new CalibrationPoint(0, adcMin));
             int lastPos = 0;
             int lastRaw = adcMin;
 
-            for (int k = 1; k < seg; k++)
+            for (int k = 1; k < count - 1; k++)
             {
-                int posUm = (int)Math.Round(spanUm * (k / (double)seg));
+                int posUm = gridPositions[k];
                 if (posUm - lastPos < FirmwareMinPosStepUm || spanUm - posUm < FirmwareMinPosStepUm)
                     continue;
                 int raw = rawInt[k];
@@ -217,7 +231,6 @@ namespace StrokeController
             }
             points.Add(new CalibrationPoint(spanUm, adcMax));
 
-            double adcPerMm = totalAdcSpan / Math.Max(1.0, spanUm / 1000.0);
             return new AutoCalResult
             {
                 Points = points,
@@ -228,7 +241,7 @@ namespace StrokeController
             };
         }
 
-        private static double[] ResamplePass(List<AutoCalSample> samples, int seg, double uMargin, bool reversed)
+        private static double[] ResamplePass(List<AutoCalSample> samples, List<int> gridPositions, int spanUm, double uMargin, bool reversed)
         {
             if (samples == null || samples.Count < 4) return null;
             int startRaw = samples[0].RawAdc;
@@ -259,16 +272,35 @@ namespace StrokeController
             double dur = t1 - t0;
             if (dur < 250.0) return null;
 
+            // Trapezoidal startup acceleration profile (DC gearmotor ramp ~140 ms)
+            double ta = Math.Min(140.0, dur * 0.10);
+            double totalArea = dur - 0.5 * ta; // Normalized distance integral with v_cruise = 1
+
             double activeSpan = Math.Max(0.5, 1.0 - 2.0 * uMargin);
-            double[] grid = new double[seg + 1];
-            for (int k = 1; k < seg; k++)
+            int count = gridPositions.Count;
+            double[] grid = new double[count];
+            for (int k = 1; k < count - 1; k++)
             {
-                double u = k / (double)seg;
+                double u = gridPositions[k] / (double)spanUm;
                 double s = reversed ? ((1.0 - u) - uMargin) / activeSpan : (u - uMargin) / activeSpan;
                 if (s < 0.0) s = 0.0;
                 if (s > 1.0) s = 1.0;
-                double targetT = t0 + s * dur;
-                grid[k] = InterpolateAtTime(samples, i0, i1, targetT);
+
+                // Invert trapezoidal distance integral: find elapsed time dt in [0, dur] matching area = s * totalArea
+                double targetArea = s * totalArea;
+                double accelArea = 0.5 * ta;
+                double dt;
+                if (targetArea <= accelArea && ta > 1e-3)
+                {
+                    dt = Math.Sqrt(2.0 * ta * targetArea);
+                }
+                else
+                {
+                    dt = ta + (targetArea - accelArea);
+                }
+                if (dt < 0.0) dt = 0.0;
+                if (dt > dur) dt = dur;
+                grid[k] = InterpolateAtTime(samples, i0, i1, t0 + dt);
             }
             return grid;
         }
