@@ -268,6 +268,7 @@ namespace StrokeController
         private int autoCalBackupSpanUm;
         private string autoCalBackupTimeText = "";
         internal bool HasAutoCalBackup { get { return autoCalBackupPoints.Count >= 2 && (device == null || autoCalBackupSpanUm == device.Span); } }
+        internal bool CanRestoreOriginalCalibration { get { return !AutoCalActive && (HasCalibrationChanges || HasAutoCalBackup); } }
         private int demoDirty;
         private decimal demoPosition = 28.4m, demoTarget = -1m;
         private string demoState = "IDLE";
@@ -1394,7 +1395,9 @@ namespace StrokeController
             if (!calBaseline.TryGetValue(point, out origin))
             {
                 points.Remove(point);
-                if (points.Count == 0 && calBaseline.Count > 0)
+                bool hasAnyNew = false;
+                for (int i = 0; i < points.Count; i++) { if (!calBaseline.ContainsKey(points[i])) { hasAnyNew = true; break; } }
+                if ((!hasAnyNew && calBaseline.Count > points.Count) || (points.Count == 0 && calBaseline.Count > 0))
                 {
                     RestoreFromBoardBaseline();
                     Feedback("已移除全部未保存新增点，并自动还原控制板原标定表。", false);
@@ -1404,7 +1407,7 @@ namespace StrokeController
                 if (selectedPoint < 0) selectedPoint = points.Count > 0 ? 0 : -1;
                 ClampTableScroll(tableScrollOffset, false);
                 CancelTableEdit();
-                Feedback("已移除未保存的新增点（如需一键还原原标定表，可点上方“恢复备份”）。", false);
+                Feedback("已移除未保存的新增点（如需一键还原原标定表，可点上方“恢复原标定”）。", false);
                 UpdateControls(); RequestFrame(); return;
             }
             int oldPosition = point.Position, oldRaw = point.Raw;
@@ -1572,6 +1575,8 @@ namespace StrokeController
             calSoftDeleted.Clear();
             foreach (CalibrationPoint p in points)
                 calBaseline[p] = new CalibrationPoint(p.Position, p.Raw);
+            if (device != null && points.Count > 2 && !HasAutoCalBackup)
+                SaveAutoCalBackupFromCurrent();
             selectedPoint = points.Count > 0 ? 0 : -1;
             float previousOffset = firstSync ? 0f : tableScrollOffset;
             if (firstSync) calFirstRow = 0;
@@ -1612,6 +1617,8 @@ namespace StrokeController
             List<CalibrationPoint> effective = EffectivePoints();
             effective.Sort(CompareCalibrationPoints);
             string saveErr; int saveConflictUm;
+            if (calBaseline.Count > 2 && effective.Count <= 2)
+                SaveAutoCalBackupFromCurrent();
             if (!TryValidateEffectiveCalibration(out saveErr, out saveConflictUm))
             { MarkCalibrationConflict(saveConflictUm); Feedback(saveErr, true); UpdateControls(); RequestFrame(); return; }
             if (!HasCalibrationChanges)
@@ -1833,12 +1840,26 @@ namespace StrokeController
         internal void SaveAutoCalBackupFromCurrent()
         {
             if (device == null) return;
-            List<CalibrationPoint> eff = EffectivePoints();
-            eff.Sort(CompareCalibrationPoints);
-            if (eff.Count < 2) return;
+            // Prefer the board's real saved baseline over a partially edited draft.
+            List<CalibrationPoint> source = new List<CalibrationPoint>();
+            if (calBaseline.Count >= 2)
+            {
+                foreach (CalibrationPoint origin in calBaseline.Values)
+                    source.Add(new CalibrationPoint(origin.Position, origin.Raw));
+            }
+            else
+            {
+                List<CalibrationPoint> eff = EffectivePoints();
+                for (int i = 0; i < eff.Count; i++)
+                    source.Add(new CalibrationPoint(eff[i].Position, eff[i].Raw));
+            }
+            source.Sort(CompareCalibrationPoints);
+            if (source.Count < 2) return;
+            // Never overwrite an existing multi-point backup (>2 points) with a 2-endpoint-only table!
+            if (HasAutoCalBackup && autoCalBackupPoints.Count > 2 && source.Count <= 2) return;
             autoCalBackupPoints.Clear();
-            for (int i = 0; i < eff.Count; i++)
-                autoCalBackupPoints.Add(new CalibrationPoint(eff[i].Position, eff[i].Raw));
+            for (int i = 0; i < source.Count; i++)
+                autoCalBackupPoints.Add(source[i]);
             autoCalBackupSpanUm = device.Span;
             autoCalBackupTimeText = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             PersistAutoCalBackup();
@@ -1846,9 +1867,27 @@ namespace StrokeController
 
         internal void RestoreAutoCalBackup()
         {
-            if (!canEditPoints || !HasAutoCalBackup)
+            if (!canEditPoints || (!HasCalibrationChanges && !HasAutoCalBackup))
             {
-                Feedback("当前没有可恢复的标定表备份。", true);
+                Feedback("当前没有可恢复的原标定表。", true);
+                return;
+            }
+            // If unsaved draft exists and the board still holds a richer (>2) table, restore directly from board baseline in 1 click.
+            if (HasCalibrationChanges && calBaseline.Count > 2 &&
+                (!HasAutoCalBackup || calBaseline.Count >= autoCalBackupPoints.Count))
+            {
+                RestoreFromBoardBaseline();
+                Feedback("已一键恢复控制板原有的 " + points.Count + " 个标定点。", false);
+                UpdateControls();
+                RequestFrame();
+                return;
+            }
+            if (!HasAutoCalBackup)
+            {
+                RestoreFromBoardBaseline();
+                Feedback("已一键恢复控制板原有的 " + points.Count + " 个标定点。", false);
+                UpdateControls();
+                RequestFrame();
                 return;
             }
             CancelTableEdit();
@@ -1884,9 +1923,9 @@ namespace StrokeController
             selectedPoint = points.Count > 0 ? 0 : -1;
             calFirstRow = 0;
             tableScrollOffset = 0f;
-            Feedback("已从备份恢复 " + points.Count + " 个标定点" +
-                (String.IsNullOrEmpty(autoCalBackupTimeText) ? "" : ("（备份于 " + autoCalBackupTimeText + "）")) +
-                (HasCalibrationChanges ? "；点击“保存到控制板”写入控制板。" : "，与控制板当前数据一致。"), false);
+            Feedback("已一键恢复原标定表（" + points.Count + " 个标定点" +
+                (String.IsNullOrEmpty(autoCalBackupTimeText) ? "" : ("，备份于 " + autoCalBackupTimeText)) + "）" +
+                (HasCalibrationChanges ? "；请点击“保存到控制板”写回控制板。" : "，与控制板当前数据一致。"), false);
             UpdateControls();
             RequestFrame();
         }
@@ -2078,7 +2117,7 @@ namespace StrokeController
             tableScrollOffset = 0f;
             Feedback(
                 "一键校准完成（" + result.ExtendPassCount + "伸/" + result.RetractPassCount + "缩融合，按 1.00 mm 生成 " +
-                result.Points.Count + " 点，已自动备份原标定表）；满意请点“保存到控制板”，否则可点“恢复备份”。", false);
+                result.Points.Count + " 点，已自动备份原标定表）；满意请点“保存到控制板”，否则可点上方“恢复原标定”一键还原。", false);
             UpdateControls();
             RequestFrame();
         }

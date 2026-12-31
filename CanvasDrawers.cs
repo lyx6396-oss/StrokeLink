@@ -210,10 +210,10 @@ namespace StrokeController
             RectangleF captureR = new RectangleF(x + W - 156f, inputY, 156f, 28f);
             DrawButton(g, "captureAdc", captureR, pending != null && pending.Expected == "CAL_MEASURED" ? "正在测量…" : "测量该位置 ADC", "activity", BtnTone.PrimaryOutline, captureEnabled, MeasureCalibrationPoint,
                 999f, UiFonts.Small, false, null, false, null, theme.Panel);
-            if (HasAutoCalBackup && !AutoCalActive)
+            if (CanRestoreOriginalCalibration)
             {
-                string restoreLabel = "恢复备份";
-                float restoreW = Math.Max(92f, Dp.Measure(g, restoreLabel, UiFonts.Small).Width + 40f);
+                string restoreLabel = "恢复原标定";
+                float restoreW = Math.Max(104f, Dp.Measure(g, restoreLabel, UiFonts.Small).Width + 40f);
                 float maxRestoreW = Math.Max(0f, captureR.X - (x + 90f) - 10f);
                 if (maxRestoreW >= 82f)
                 {
