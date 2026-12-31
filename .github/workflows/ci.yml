@@ -101,12 +101,18 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
+          FW_VER=$(sed -nE 's/^#define[[:space:]]+FIRMWARE_VERSION[[:space:]]+"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' AP_Control_3Terminal/Core/Inc/control.h | head -n 1)
+          if [ -z "${FW_VER}" ]; then
+            echo "control.h missing FIRMWARE_VERSION" >&2
+            exit 1
+          fi
+          echo "Host version: ${VER}; Firmware version: ${FW_VER}"
           mkdir -p release-assets
           cp dist-raw/desktop-artifacts/StrokeLink.exe "release-assets/StrokeLink-${VER}.exe"
-          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.elf "release-assets/AP_Control_3Terminal-${VER}.elf"
-          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.hex "release-assets/AP_Control_3Terminal-${VER}.hex"
-          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.bin "release-assets/AP_Control_3Terminal-${VER}.bin"
-          (cd release-assets && sha256sum "StrokeLink-${VER}.exe" "AP_Control_3Terminal-${VER}.elf" "AP_Control_3Terminal-${VER}.hex" "AP_Control_3Terminal-${VER}.bin" > SHA256SUMS.txt)
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.elf "release-assets/AP_Control_3Terminal-${FW_VER}.elf"
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.hex "release-assets/AP_Control_3Terminal-${FW_VER}.hex"
+          cp dist-raw/firmware-artifacts/AP_Control_3Terminal.bin "release-assets/AP_Control_3Terminal-${FW_VER}.bin"
+          (cd release-assets && sha256sum "StrokeLink-${VER}.exe" "AP_Control_3Terminal-${FW_VER}.elf" "AP_Control_3Terminal-${FW_VER}.hex" "AP_Control_3Terminal-${FW_VER}.bin" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           python3 - "$VER" << 'PY'
@@ -117,7 +123,7 @@ jobs:
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           assert f'Version = "{ver}"' in prog, f"Program.cs AppInfo.Version mismatch for {ver}"
           assert f'AssemblyVersion("{ver}.0")' in prog, f"Program.cs AssemblyVersion mismatch for {ver}"
-          assert f'FIRMWARE_VERSION      "{ver}"' in ctrl, f"control.h FIRMWARE_VERSION mismatch for {ver}"
+          assert re.search(r'#define\s+FIRMWARE_VERSION\s+"\d+\.\d+\.\d+"', ctrl), "control.h missing FIRMWARE_VERSION"
           pattern = rf"^##\s+{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)"
           m = re.search(pattern, text, flags=re.M | re.S)
           assert m is not None, f"CHANGELOG.md missing section ## {ver}"
